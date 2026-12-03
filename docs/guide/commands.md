@@ -8,10 +8,12 @@ Global flags available on every command:
 ## `keel init`
 
 ```sh
-keel init [-f | --force] [--reset-config] [--no-skills] [--no-detect]
+keel init [-f | --force] [--reset-config] [--no-skills] [--no-detect] [--claude]
 ```
 
 Creates `.keel/`, auto-detects verification scripts (`package.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`), upserts the `AGENTS.md` managed block (with strict paired-marker checks), and installs 5 skills (`keel-plan`, `keel-verify`, `keel-distill`, `keel-mem`, `keel-migrate`). Even with `--force`, an existing `.keel/config.yaml` is preserved unless `--reset-config` is passed.
+
+An existing `CLAUDE.md` gets the same managed block, preserving its text and LF or CRLF line endings. Use `--claude` to create the file if it is missing.
 
 ## `keel update`
 
@@ -19,7 +21,7 @@ Creates `.keel/`, auto-detects verification scripts (`package.json`, `Cargo.toml
 keel update [--dry-run] [--no-skills]
 ```
 
-Refreshes only Keel-managed guidance files (`AGENTS.md` block, `.keel/rules/index.md`, `.agents/skills/keel-*/SKILL.md`). Never modifies `.keel/config.yaml`, user rules, or tasks.
+Refreshes Keel-managed guidance: the `AGENTS.md` block, the `CLAUDE.md` block if already present, `.keel/rules/index.md`, and `.agents/skills/keel-*/SKILL.md`. Never modifies `.keel/config.yaml`, user rules, or tasks.
 
 ## `keel doctor`
 
@@ -27,7 +29,7 @@ Refreshes only Keel-managed guidance files (`AGENTS.md` block, `.keel/rules/inde
 keel doctor
 ```
 
-Validates `.keel/` structure, parses `.keel/config.yaml` strictly (reporting unknown keys, bad types, empty commands, and duplicate gate names), checks `AGENTS.md` marker pairing, confirms `git` is available on `PATH`, and runs `rules check --stale`. Exits non-zero on errors.
+Validates `.keel/` structure and `.keel/config.yaml`, checks managed markers in `AGENTS.md` and in `CLAUDE.md` when present, confirms `git` is on `PATH`, and runs `rules check --stale`. Malformed or overlapping markers cause a nonzero exit.
 
 ## `keel rules`
 
@@ -51,7 +53,7 @@ keel task reopen <id>
 keel task archive <id>
 ```
 
-Archived tasks move to `.keel/tasks/archive/<id>/` and remain readable via `keel task show archive/<id>`.
+`create` uses today's date in the ID. If the normalized slug already has a date prefix, that prefix is stripped before the body is shortened to 48 characters; a date-only slug falls back to `task`. `done` returns a `distillHint` with the next step for preserving a hard-won fix and up to three relevant Git hotspots when available. Archived tasks move to `.keel/tasks/archive/<id>/` and remain readable via `keel task show archive/<id>`.
 
 ## `keel verify`
 
@@ -74,11 +76,13 @@ Ranks existing files by recent commit churn and bugfix/revert frequency (`score 
 ```sh
 keel mem sources [--source <name>]
 keel mem sessions [--source <name>] [--scope project|all] [-n | --limit <count>]
-keel mem search <query> [--source <name>] [--scope project|all] [-n | --limit <count>]
+keel mem search <query> [--source <name>] [--scope project|all] [-n | --limit <count>] [--exclude-session <ID>]... [--include-active]
 keel mem show <sessionId> [-n | --limit <count>]
 ```
 
-Streaming read-only search across `keel`, `claude`, `codex`, `opencode`, `antigravity`, `gemini`, and `custom` directories.
+Valid sources: `keel` (tasks and rules), `claude`, `codex`, `opencode`, `antigravity`, `gemini`, and `custom`. Unknown names are errors.
+
+Search returns one best match per session. The default `--scope all` boosts every project match, including Keel and custom documents. Search skips search-command echoes and auto-excludes transcripts identified by `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. Repeat `--exclude-session <ID>` to match a full ID, an ID suffix, or part of a transcript filename stem; `--include-active` disables only the environment-based exclusion. `show` reads the original turns.
 
 ## `keel migrate`
 
@@ -99,7 +103,7 @@ keel ablate status [--state-dir <dir>]
 keel restore [--dry-run] [--force] [--state-dir <dir>]
 ```
 
-Temporarily removes Keel surfaces into a SHA-256 verified external snapshot for A/B benchmarking and restores byte-for-byte.
+Temporarily removes Keel surfaces into a SHA-256 verified external snapshot for A/B benchmarking and restores byte-for-byte. For `AGENTS.md` and `CLAUDE.md`, ablation removes only the Keel block and deletes the file if nothing remains.
 
 ## `keel mcp`
 

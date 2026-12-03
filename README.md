@@ -47,7 +47,7 @@ Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), an
 
 ```sh
 # 1. Initialize .keel/, AGENTS.md block, and standard .agents/skills/
-keel init
+keel init                         # use keel init --claude to create a Claude Code entry file
 
 # 2. Record a path-scoped rule
 keel rules add auth-rotation \
@@ -68,8 +68,8 @@ keel verify --git
 
 ```sh
 keel hotspots                    # rank existing files by recent bugfix churn
-keel doctor                      # check config.yaml, AGENTS.md markers, git, and stale rules
-keel update                      # refresh AGENTS.md block & skills without touching config.yaml
+keel doctor                      # check config, managed markers, git, and stale rules
+keel update --dry-run            # preview updates to managed blocks and skills
 keel migrate scan                # inventory Trellis, .cursorrules, CLAUDE.md, etc.
 keel migrate cleanup --dry-run   # preview safe removal (backed up; undo with `keel migrate rollback`)
 ```
@@ -80,17 +80,19 @@ Global flags: `-C, --root <PATH>` and `--json`.
 
 | Command | Description |
 | --- | --- |
-| `keel init` | Creates `.keel/`, detects project scripts, updates `AGENTS.md`, installs 5 skills (never overwrites `config.yaml` unless `--reset-config`). |
-| `keel update` | Safely refreshes managed templates (`AGENTS.md` block, `rules/index.md`, `keel-*` skills) without touching user config, rules, or tasks. |
-| `keel doctor` | Validates `.keel/config.yaml` strictly, checks `AGENTS.md` markers, `git`, and stale rules. |
+| `keel init` | Creates `.keel/`, detects scripts, installs 5 skills, and updates `AGENTS.md` and any existing `CLAUDE.md`. Pass `--claude` to create `CLAUDE.md` if missing; `--reset-config` to replace existing config. |
+| `keel update` | Refreshes managed blocks and templates; use `--dry-run` to preview. |
+| `keel doctor` | Validates `.keel/config.yaml`, managed `AGENTS.md` and `CLAUDE.md` markers, `git`, and stale rules. |
 | `keel rules` | `list`, `match [paths...] [--git \| --staged \| --base <ref>]`, `add <id>`, `check [--stale \| --strict]`. |
-| `keel task` | `create`, `list`, `show`, `done`, `reopen`, `archive` — optional single-file `spec.md` per task. |
+| `keel task` | `create`, `list`, `show`, `done`, `reopen`, `archive`. Task IDs use today's date, replacing any date prefix in the slug; `done` suggests a gate or rule and can name relevant Git hotspots. |
 | `keel verify` | Runs gates in `.keel/config.yaml` (`--gate`, `--git`, `--staged`, `--base <ref>`, `--fail-fast`) with timeout and output-cap protection. |
 | `keel hotspots` | Ranks existing files by recent churn and bugfix commits (`--commits`, `--limit`). |
 | `keel mem` | `sources`, `sessions`, `search`, `show` (`--scope project \| all`) across `.keel/`, Claude Code, Codex, OpenCode, Antigravity, Gemini, and custom dirs. |
 | `keel migrate` | `scan`, `plan`, `cleanup [--dry-run]`, `rollback` backed by SHA-256 external snapshots. |
-| `keel ablate` / `restore` | Temporarily removes Keel surfaces for A/B benchmarking and restores byte-for-byte. |
+| `keel ablate` / `restore` | Temporarily removes Keel surfaces, including the managed blocks in both guidance files, and restores byte-for-byte. |
 | `keel mcp` | Starts the stdio MCP server (13 tools, multi-repo per-call `root`, optional `--lock-root`). |
+
+`keel mem search` returns the best match per session and boosts all project matches in `--scope all`. Use `--source keel` for `.keel/` tasks and rules; unknown sources are errors. Search skips command echoes and excludes active transcripts identified by `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. Pass `--include-active` to ignore those environment variables, or repeat `--exclude-session <ID>` to exclude specific sessions. Use `keel mem show <ID>` to read the transcript.
 
 ## MCP Server
 
@@ -117,6 +119,8 @@ codex mcp add keel -- keel mcp
 
 Pass `--root <path> --lock-root` if you want to pin an instance to a single repository.
 
+`keel_mem_search` accepts `excludeSession` and `includeActive`. `keel_task_update` with `action: "done"` returns `distillHint` without writing it to `meta.json`.
+
 <details>
 <summary>Exposed MCP tools (13)</summary>
 
@@ -135,6 +139,7 @@ Pass `--root <path> --lock-root` if you want to pin an instance to a single repo
   rules/             # path-scoped markdown rules (YAML frontmatter)
   tasks/             # optional task specs (meta.json + spec.md)
 AGENTS.md            # managed block (<!-- KEEL:START --> ... <!-- KEEL:END -->)
+CLAUDE.md            # optional Claude Code entry with the same managed block
 .agents/skills/      # keel-plan, keel-verify, keel-distill, keel-mem, keel-migrate
 ```
 

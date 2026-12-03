@@ -42,6 +42,8 @@ AGENTS.md            # managed block (<!-- KEEL:START --> ... <!-- KEEL:END -->)
 
 `keel init` preserves user text outside the managed `AGENTS.md` markers and never overwrites an existing `.keel/config.yaml` unless you explicitly pass `--reset-config`.
 
+For Claude Code, run `keel init --claude` to create its `CLAUDE.md` entry file. If the file already exists, plain `keel init` adds the block while keeping your notes.
+
 ### Prompt for your coding agent (new repository)
 
 ```text

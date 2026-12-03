@@ -53,6 +53,16 @@ impl Fixture {
     }
 
     fn launch(&self, cwd: &Path, explicit_root: bool, lock: bool) -> Server {
+        self.launch_with_env(cwd, explicit_root, lock, &[])
+    }
+
+    fn launch_with_env(
+        &self,
+        cwd: &Path,
+        explicit_root: bool,
+        lock: bool,
+        env: &[(&str, &str)],
+    ) -> Server {
         let mut cmd = Command::new(BIN);
         cmd.arg("mcp");
         if lock {
@@ -66,6 +76,10 @@ impl Fixture {
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("KEEL_MEM_DIRS", &self.env_dir)
+            .env_remove("KEEL_MEM_EXCLUDE_SESSION")
+            .env_remove("CLAUDE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -218,7 +232,15 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
         &["root", "slug", "title"],
         &["id", "root"],
         &["failFast", "gates", "git", "root"],
-        &["limit", "query", "root", "scope", "source"],
+        &[
+            "excludeSession",
+            "includeActive",
+            "limit",
+            "query",
+            "root",
+            "scope",
+            "source",
+        ],
         &["limit", "root", "scope", "source"],
         &["limit", "root", "sessionId"],
         &[
@@ -245,6 +267,31 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
         tools[3]["inputSchema"]["properties"]["status"]["enum"],
         json!(["open", "done"])
     );
+    for tool in &tools[7..9] {
+        let source = &tool["inputSchema"]["properties"]["source"];
+        assert_eq!(
+            source["enum"],
+            json!([
+                "keel",
+                "claude",
+                "codex",
+                "opencode",
+                "antigravity",
+                "gemini",
+                "custom"
+            ])
+        );
+        assert!(
+            source["description"]
+                .as_str()
+                .unwrap()
+                .contains("tasks and rules")
+        );
+    }
+    let search = &tools[7]["inputSchema"]["properties"];
+    assert_eq!(search["excludeSession"]["type"], "string");
+    assert_eq!(search["includeActive"]["type"], "boolean");
+    assert_eq!(search["includeActive"]["default"], false);
     assert_eq!(
         server.request("tools/call", json!({}))["error"],
         json!({"code":-32602,"message":"Missing tool name"})
@@ -392,15 +439,15 @@ fn tasks_round_trip_archive_filter_and_root_discovery() {
     let mut server = fixture.server(&nested, false);
     let created = server.data(
         "keel_task_create",
-        json!({"title":"  My task  ","slug":" Long / TASK! "}),
+        json!({"title":"  My task  ","slug":" 2026-12-02 / Long / TASK! "}),
     );
     let id = created["id"].as_str().unwrap();
-    assert!(id.ends_with("-long-task"));
+    assert_eq!(&id[10..], "-long-task");
     assert_eq!(created["title"], "My task");
     assert_eq!(created["createdAt"], created["updatedAt"]);
     assert_eq!(created["specFile"], format!(".keel/tasks/{id}/spec.md"));
     let task_dir = root.join(created["dir"].as_str().unwrap());
-    let mut meta: Value =
+    let meta: Value =
         serde_json::from_slice(&fs::read(task_dir.join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta["status"], "open");
     assert!(meta.get("dir").is_none());
@@ -413,11 +460,34 @@ fn tasks_round_trip_archive_filter_and_root_discovery() {
         json!({"title":"New", "slug":"long-task"}),
     );
     assert_eq!(next["id"], format!("{id}-2"));
-    let archive = root.join(".keel/tasks/archive");
-    fs::create_dir(&archive).unwrap();
-    meta["status"] = json!("done");
-    put(&task_dir.join("meta.json"), meta.to_string());
-    fs::rename(&task_dir, archive.join(id)).unwrap();
+    let done = server.data("keel_task_update", json!({"id":id,"action":"done"}));
+    let hint = done["distillHint"].as_str().unwrap();
+    assert!(hint.contains("`keel verify`") && hint.contains("`keel rules add --paths`"));
+    assert!(!hint.contains("Hotspots:"));
+    let still_on_disk: Value =
+        serde_json::from_slice(&fs::read(task_dir.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(still_on_disk["status"], "done");
+    assert!(still_on_disk.get("distillHint").is_none());
+    assert!(created.get("distillHint").is_none());
+    assert!(
+        server
+            .data("keel_task_show", json!({"id":id}))
+            .get("distillHint")
+            .is_none()
+    );
+    assert!(
+        server.data("keel_task_list", json!({"status":"done"}))[0]
+            .get("distillHint")
+            .is_none()
+    );
+    for action in ["reopen", "archive"] {
+        assert!(
+            server
+                .data("keel_task_update", json!({"id":id,"action":action}))
+                .get("distillHint")
+                .is_none()
+        );
+    }
     assert_eq!(
         server.data("keel_task_list", json!({"status":"ignored"})),
         json!([next])
@@ -439,6 +509,39 @@ fn tasks_round_trip_archive_filter_and_root_discovery() {
         server.data("keel_task_show", json!({"id":format!("archive/{id}")}))["spec"],
         spec
     );
+    server.finish();
+}
+
+#[test]
+fn stdio_tools_keep_working_across_claude_init_ablate_and_restore() {
+    let fixture = Fixture::new();
+    let run = |args: &[&str]| {
+        let output = Command::new(BIN)
+            .current_dir(&fixture.root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let mut server = fixture.start();
+    run(&["init", "--claude", "--no-skills"]);
+    let claude = fixture.root.join("CLAUDE.md");
+    assert!(claude.is_file());
+    let before = server.data("keel_rules_list", json!({}));
+    let task = server.data("keel_task_create", json!({"title":"Claude entry test"}));
+    let state = fixture._temp.path().join("state");
+    let state = state.to_str().unwrap();
+    run(&["ablate", "--state-dir", state]);
+    assert!(!claude.exists());
+    assert_eq!(server.data("keel_task_list", json!({})), json!([]));
+    run(&["restore", "--state-dir", state]);
+    assert!(claude.is_file());
+    assert_eq!(server.data("keel_rules_list", json!({})), before);
+    assert_eq!(server.data("keel_task_list", json!({})), json!([task]));
     server.finish();
 }
 
@@ -582,12 +685,11 @@ fn memory_scans_only_valid_turns_all_sources_and_keeps_stable_top_k() {
     let hits = hits.as_array().unwrap();
     assert_eq!(hits.len(), 4);
     assert_eq!(hits[0]["source"], "custom");
-    assert_eq!(hits[0]["score"], 11.5);
-    assert_eq!(hits[1]["sessionId"], sessions[0]["id"]);
-    assert_eq!(hits[1]["snippet"], "alpha beta codex");
-    assert_eq!(hits[1]["timestamp"], "X");
-    assert_eq!(hits[2]["snippet"], "alpha beta second");
-    assert!(hits[2].get("timestamp").is_none());
+    assert_eq!(hits[0]["score"], 16.5);
+    assert_eq!(hits[1]["snippet"], "Alpha beta env");
+    assert_eq!(hits[2]["sessionId"], sessions[0]["id"]);
+    assert_eq!(hits[2]["snippet"], "alpha beta codex");
+    assert_eq!(hits[2]["timestamp"], "X");
     assert_eq!(hits[3]["snippet"], "alpha beta claude");
     assert_eq!(
         server.data("keel_mem_search", json!({"source":"custom","query":"env"}))[0]["timestamp"],
@@ -597,13 +699,82 @@ fn memory_scans_only_valid_turns_all_sources_and_keeps_stable_top_k() {
         server.data("keel_mem_sessions", json!({"source":"keel","limit":1})),
         json!([sessions[5]])
     );
-    assert_eq!(
-        server.data("keel_mem_sessions", json!({"source":"absent"})),
-        json!([])
-    );
+    for (name, args) in [
+        (
+            "keel_mem_search",
+            json!({"query":"alpha","source":"task","limit":0}),
+        ),
+        ("keel_mem_sessions", json!({"source":"docs","limit":0})),
+    ] {
+        let error = server.text(name, args, true);
+        assert!(error.contains("keel, claude, codex, opencode, antigravity, gemini, custom"));
+        assert!(error.contains("Tasks and rules use `keel`"));
+    }
     assert_eq!(
         server.data("keel_mem_search", json!({"query":"alpha","limit":-2})),
         json!([])
+    );
+    server.finish();
+}
+
+#[test]
+fn memory_search_session_exclusions_are_per_call_over_stdio() {
+    let fixture = Fixture::new();
+    let cwd = &fixture.root;
+    put(
+        &fixture
+            .home
+            .join(".codex/sessions/rollout-active-thread.jsonl"),
+        json!({"role":"user","text":"needle needle active","cwd":cwd}).to_string(),
+    );
+    let history = [
+        json!({"role":"user","text":"needle historical","cwd":cwd}),
+        json!({"role":"assistant","text":r#"Tool input: {"name":"keel_mem_search","arguments":{"query":"needle"}} echoes needle needle needle"#}),
+        json!({"role":"assistant","text":"needle needle evidence"}),
+    ].map(|value| value.to_string()).join("\n");
+    put(&fixture.home.join(".codex/sessions/history.jsonl"), history);
+    put(&cwd.join(".keel/rules/kept.md"), "needle repository rule");
+    let mut server = fixture.launch_with_env(
+        &fixture.home,
+        true,
+        false,
+        &[
+            ("CODEX_THREAD_ID", "active-thread"),
+            ("KEEL_MEM_EXCLUDE_SESSION", "kept"),
+        ],
+    );
+    let defaults = server.data("keel_mem_search", json!({"query":"needle"}));
+    assert_eq!(defaults.as_array().unwrap().len(), 2);
+    assert_eq!(defaults[0]["snippet"], "needle needle evidence");
+    assert_eq!(defaults[1]["score"], 15.5);
+    assert_eq!(defaults[1]["source"], "keel");
+    let id = defaults[0]["sessionId"].as_str().unwrap();
+    let suffix = id.rsplit_once('-').unwrap().1;
+    for exclusion in [id, suffix] {
+        assert_eq!(
+            server.data(
+                "keel_mem_search",
+                json!({"query":"needle","source":"codex","excludeSession":exclusion})
+            ),
+            json!([])
+        );
+    }
+    let included = server.data(
+        "keel_mem_search",
+        json!({"query":"needle","source":"codex","includeActive":true}),
+    );
+    assert_eq!(included.as_array().unwrap().len(), 2);
+    assert!(
+        included
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["snippet"] == "needle needle active")
+    );
+    assert_eq!(server.data("keel_mem_search", json!({"query":"needle","source":"codex","includeActive":true,"excludeSession":"active-thread"})), json!([defaults[0]]));
+    assert_eq!(
+        server.data("keel_mem_show", json!({"sessionId":id}))["summary"]["turnCount"],
+        3
     );
     server.finish();
 }
@@ -843,12 +1014,10 @@ fn bounded_results_across_many_files_and_a_large_transcript() {
     );
     assert_eq!(hits.as_array().unwrap().len(), 15);
     assert_eq!(hits[0]["snippet"], "needle second term");
-    assert_eq!(hits[0]["score"], 11);
-    assert!(
-        hits.as_array().unwrap()[1..]
-            .iter()
-            .all(|hit| hit["snippet"] == "needle 63")
-    );
+    assert_eq!(hits[0]["score"], 16);
+    for (hit, index) in hits.as_array().unwrap()[1..].iter().zip((50..=63).rev()) {
+        assert_eq!(hit["snippet"], format!("needle {index}"));
+    }
     server.finish();
 }
 

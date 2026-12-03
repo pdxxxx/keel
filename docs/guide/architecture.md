@@ -44,6 +44,7 @@ Explain why this invariant exists.
 - `spec.md`: single living document (Goal, Non-Goals, Acceptance Criteria, Decisions).
 - `research/`: optional notes directory.
 - Archived tasks live at `.keel/tasks/archive/<id>/`. Task IDs with `..` or absolute paths are rejected.
+- `distillHint` belongs to the `done` response only; it never goes into `meta.json`.
 
 ### Verification gates (`.keel/config.yaml`)
 
@@ -71,5 +72,5 @@ Both `keel ablate` (`~/.keel-ablate/<repo-hash>/`) and `keel migrate cleanup` (`
 
 1. Rejects symlinks anywhere along workspace or backup paths.
 2. Writes and SHA-256 verifies every backup byte outside the repository before mutating any file.
-3. Strips managed marker blocks in `AGENTS.md` / `CLAUDE.md` and Trellis entries in JSON hook settings without touching unrelated user content.
+3. Ablation strips Keel blocks in `AGENTS.md` and `CLAUDE.md`. Migration cleanup preserves those blocks and removes Trellis blocks and Trellis entries in JSON hook settings.
 4. On `restore` / `migrate rollback`, verifies every managed path against post-operation hashes before writing anything back (refusing conflicts unless `--force` is passed).

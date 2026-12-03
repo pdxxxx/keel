@@ -28,12 +28,14 @@ Safety guards:
 | `keel_task_list` | `{ status?, includeArchived?, root? }` | List active (and optionally archived) tasks |
 | `keel_task_create` | `{ title, slug?, root? }` | Create task directory with `meta.json` and `spec.md` |
 | `keel_task_show` | `{ id, root? }` | Read task metadata and full `spec.md` |
-| `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive", root? }` | Update task status or archive a task |
+| `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive", root? }` | Update or archive a task; `done` returns `distillHint` |
 | `keel_verify` | `{ gates?, git?, failFast?, root? }` | Run configured gates with timeout and output-cap protection |
 | `keel_hotspots` | `{ commits?, limit?, root? }` | Rank existing files by recent bugfix churn |
-| `keel_mem_search` | `{ query, source?, scope?, limit?, root? }` | Streaming search across 7 local memory sources |
+| `keel_mem_search` | `{ query, source?, scope?, limit?, excludeSession?, includeActive?, root? }` | Find the best match per session across 7 local sources |
 | `keel_mem_sessions` | `{ source?, scope?, limit?, root? }` | List recent local sessions sorted by mtime |
 | `keel_mem_show` | `{ sessionId, limit?, root? }` | Read turns from a specific memory session |
+
+For search and session listing, `source: "keel"` selects `.keel/` tasks and rules. An unknown source returns a tool error. In search, `excludeSession` matches a full session ID, its suffix, or part of a transcript filename stem. `includeActive: true` ignores the MCP process's `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, and `CODEX_THREAD_ID` environment variables without overriding `excludeSession`.
 
 ## Client configuration
 

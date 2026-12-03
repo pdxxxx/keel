@@ -29,18 +29,23 @@ impl Repo {
             state,
         }
     }
-    fn exec(&self, args: &[&str]) -> Output {
-        Command::new(BIN)
+    fn command(&self) -> Command {
+        let mut command = Command::new(BIN);
+        command
             .current_dir(&self.home)
             .arg("-C")
             .arg(&self.root)
-            .args(args)
             .arg("--json")
             .env("USERPROFILE", &self.home)
             .env("HOME", &self.home)
             .env_remove("KEEL_MEM_DIRS")
-            .output()
-            .unwrap()
+            .env_remove("KEEL_MEM_EXCLUDE_SESSION")
+            .env_remove("CLAUDE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID");
+        command
+    }
+    fn exec(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
     }
     fn ok(&self, args: &[&str]) -> Value {
         let out = self.exec(args);
@@ -122,6 +127,7 @@ fn init_detects_all_manifests_and_only_explicit_reset_replaces_config() {
     }
     let output = repo.ok(&["init"]);
     assert_eq!(output["created"].as_array().unwrap().len(), 9);
+    assert!(!repo.root.join("CLAUDE.md").exists());
     let cmds = output["detectedGates"]
         .as_array()
         .unwrap()
@@ -186,6 +192,115 @@ fn update_is_dry_run_aware_idempotent_and_touches_only_managed_templates() {
     assert_eq!(repo.read(".keel/tasks/task/spec.md"), b"task");
     assert_eq!(repo.read(".keel/rules/user.md"), b"manual");
     assert_eq!(repo.read(".keel/config.yaml"), config);
+}
+
+#[test]
+fn claude_init_adopts_existing_files_and_update_refreshes_only_managed_blocks() {
+    let repo = Repo::new();
+    repo.ok(&["init", "--no-skills"]);
+    repo.ok(&["update", "--no-skills"]);
+    assert!(!repo.root.join("CLAUDE.md").exists());
+    let body = "\u{feff}Team notes\r\nTail without newline";
+    repo.put("CLAUDE.md", body);
+    repo.ok(&["update", "--no-skills"]);
+    assert_eq!(repo.read("CLAUDE.md"), body.as_bytes());
+    assert_eq!(repo.ok(&["doctor"])["errors"], json!([]));
+    assert_eq!(
+        repo.ok(&["init", "--no-skills"])["updated"],
+        json!(["CLAUDE.md"])
+    );
+    let adopted = String::from_utf8(repo.read("CLAUDE.md")).unwrap();
+    assert!(adopted.starts_with(&format!("{body}\r\n\r\n<!-- KEEL:START -->\r\n")));
+    assert!(!adopted.replace("\r\n", "").contains('\n'));
+    assert_eq!(repo.ok(&["init", "--no-skills"])["updated"], json!([]));
+
+    let stale = "Team\r\n<!-- KEEL:START -->\r\nold\r\n<!-- KEEL:END -->\r\nTail";
+    repo.put("CLAUDE.md", stale);
+    let preview = repo.ok(&["update", "--dry-run", "--no-skills"]);
+    assert_eq!(preview["updated"], json!(["CLAUDE.md"]));
+    assert_eq!(repo.read("CLAUDE.md"), stale.as_bytes());
+    assert_eq!(
+        repo.ok(&["update", "--no-skills"])["updated"],
+        preview["updated"]
+    );
+    let refreshed = String::from_utf8(repo.read("CLAUDE.md")).unwrap();
+    let template = String::from_utf8(repo.read("AGENTS.md"))
+        .unwrap()
+        .replace('\n', "\r\n");
+    assert_eq!(refreshed, format!("Team\r\n{template}Tail"));
+    assert!(refreshed.contains("`keel rules add`"));
+    assert_eq!(repo.ok(&["doctor"])["errors"], json!([]));
+}
+
+#[test]
+fn setup_rejects_linked_claude_guidance_before_reading_or_writing() {
+    let repo = Repo::new();
+    let outside = repo.temp.path().join("outside");
+    let guidance = outside.join("CLAUDE.md");
+    let link = repo.root.join("CLAUDE.md");
+    put(&guidance, b"\xff");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&guidance, &link).unwrap();
+    #[cfg(windows)]
+    if let Err(err) = std::os::windows::fs::symlink_file(&guidance, &link) {
+        // Without file-symlink privileges, a junction exercises the same preflight check.
+        assert_eq!(err.raw_os_error(), Some(1314), "{err}");
+        link_dir(&link, &outside);
+    }
+
+    for command in ["init", "update"] {
+        if command == "update" {
+            repo.put(".keel/config.yaml", "version: 1\n");
+        }
+        let out = repo.fail(&[command]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("Refusing symbolic link in Keel write path: CLAUDE.md"),
+            "{err}"
+        );
+        assert!(!repo.root.join("AGENTS.md").exists());
+        assert!(!repo.root.join(".agents").exists());
+        assert!(!repo.root.join(".keel/rules").exists());
+        assert_eq!(repo.root.join(".keel").exists(), command == "update");
+    }
+    assert_eq!(fs::read(guidance).unwrap(), b"\xff");
+}
+
+#[test]
+fn bad_claude_markers_stop_init_update_and_ablation_before_mutation() {
+    let repo = Repo::new();
+    for invalid in ["<!-- KEEL:START -->", "<!-- TRELLIS:START -->"] {
+        repo.put("CLAUDE.md", invalid);
+        repo.fail(&["init", "--claude"]);
+        assert_eq!(repo.read("CLAUDE.md"), invalid.as_bytes());
+        assert!(!repo.root.join("AGENTS.md").exists());
+        assert!(!repo.root.join(".keel").exists());
+    }
+    repo.put("CLAUDE.md", "Team");
+    repo.ok(&["init", "--no-skills"]);
+    let agents = "<!-- KEEL:START -->\nold\n<!-- KEEL:END -->\n";
+    repo.put("AGENTS.md", agents);
+    for (invalid, error) in [
+        ("<!-- KEEL:START -->", "Unpaired"),
+        ("<!-- KEEL:STRT -->", "Malformed"),
+        (
+            "<!-- KEEL:START --><!-- TRELLIS:START --><!-- KEEL:END --><!-- TRELLIS:END -->",
+            "Overlapping",
+        ),
+    ] {
+        repo.put("CLAUDE.md", invalid);
+        let out = repo.fail(&["doctor"]);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let message = report["errors"][0].as_str().unwrap();
+        assert!(message.contains(error) && message.contains("CLAUDE.md"));
+        repo.fail(&["update"]);
+        repo.fail(&["ablate", "--state-dir", repo.st()]);
+        assert_eq!(repo.read("CLAUDE.md"), invalid.as_bytes());
+        assert_eq!(repo.read("AGENTS.md"), agents.as_bytes());
+        assert!(repo.root.join(".keel/config.yaml").is_file());
+        assert!(!repo.root.join(".agents").exists());
+        assert!(!repo.state.exists());
+    }
 }
 
 #[test]
@@ -273,24 +388,34 @@ fn tasks_and_rules_round_trip_via_real_cli_and_reject_bad_ids() {
         repo.ok(&["rules", "match", "src/file", "--no-global"])["matched"],
         json!([rule])
     );
-    let created = repo.ok(&["task", "create", "A task", "--slug", "Unique"]);
+    let created = repo.ok(&["task", "create", "A task", "--slug", "2026-12-02-Unique"]);
     let id = created["id"].as_str().unwrap();
+    assert_eq!(&id[10..], "-unique");
+    assert!(created.get("distillHint").is_none());
     assert!(
         repo.ok(&["task", "show", id])["spec"]
             .as_str()
             .unwrap()
             .contains("A task")
     );
-    repo.ok(&["task", "done", id]);
-    assert_eq!(
-        repo.ok(&["task", "list", "--status", "done"])
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+    let done = repo.ok(&["task", "done", id]);
+    let hint = done["distillHint"].as_str().unwrap();
+    assert!(hint.contains("`keel verify`") && hint.contains("`keel rules add --paths`"));
+    assert!(!hint.contains("Hotspots:"));
+    let listed = repo.ok(&["task", "list", "--status", "done"]);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert!(listed[0].get("distillHint").is_none());
+    assert_eq!(repo.ok(&["task", "show", id]).get("distillHint"), None);
+    assert!(
+        repo.ok(&["task", "reopen", id])
+            .get("distillHint")
+            .is_none()
     );
-    repo.ok(&["task", "reopen", id]);
-    repo.ok(&["task", "archive", id]);
+    assert!(
+        repo.ok(&["task", "archive", id])
+            .get("distillHint")
+            .is_none()
+    );
     assert_eq!(repo.ok(&["task", "list"]), json!([]));
     assert_eq!(repo.ok(&["task", "list", "--all"])[0]["status"], "done");
     repo.ok(&["task", "show", &format!("archive/{id}")]);
@@ -299,6 +424,47 @@ fn tasks_and_rules_round_trip_via_real_cli_and_reject_bad_ids() {
             assert!(repo.fail(&["task", command, id]).stdout.is_empty());
         }
     }
+}
+
+#[test]
+fn task_done_suggests_hotspots_from_working_changes_or_the_latest_commit() {
+    let repo = Repo::new();
+    let root = &repo.root;
+    git(root, &["init", "-q"]);
+    let files = [
+        "hotspot-1.rs",
+        "hotspot-2.rs",
+        "hotspot-3.rs",
+        "hotspot-4.rs",
+        "hotspot-5.rs",
+    ];
+    for file in files {
+        repo.put(file, "before");
+    }
+    git(root, &["add", "."]);
+    let first = revision(root, None, "fix: baseline");
+    repo.put(files[0], "after");
+    git(root, &["add", files[0]]);
+    revision(root, Some(&first), "fix: regression");
+    let created = repo.ok(&["task", "create", "Hotspot test"]);
+    let id = created["id"].as_str().unwrap();
+    let assert_hotspots = |expected: &str| {
+        let done = repo.ok(&["task", "done", id]);
+        let hint = done["distillHint"].as_str().unwrap();
+        assert!(hint.ends_with(expected), "{hint}");
+    };
+
+    assert_eq!(repo.ok(&["hotspots"])[3]["file"], files[3]);
+    repo.put(files[3], "unstaged edit");
+    assert_hotspots("Hotspots: hotspot-4.rs");
+    for file in &files[1..] {
+        repo.put(file, "unstaged edit");
+    }
+    assert_hotspots("Hotspots: hotspot-2.rs, hotspot-3.rs, hotspot-4.rs");
+    for file in &files[1..] {
+        repo.put(file, "before");
+    }
+    assert_hotspots("Hotspots: hotspot-1.rs");
 }
 
 #[test]
@@ -408,6 +574,16 @@ fn memory_filters_all_seven_sources_and_streams_gemini_without_partial_results()
     let hits = repo.ok(&["mem", "search", query, "--scope", "all"]);
     assert_eq!(hits.as_array().unwrap().len(), 8);
     assert_eq!(hits[0]["score"], 15.5);
+    for source in ["keel", "custom"] {
+        assert_eq!(
+            hits.as_array()
+                .unwrap()
+                .iter()
+                .find(|hit| hit["source"] == source)
+                .unwrap()["score"],
+            15.5
+        );
+    }
     let gemini = repo.ok(&[
         "mem", "search", query, "--source", "gemini", "--scope", "project",
     ]);
@@ -420,6 +596,80 @@ fn memory_filters_all_seven_sources_and_streams_gemini_without_partial_results()
         json!([{"role":"assistant","text":"needle"}])
     );
     repo.fail(&["mem", "show", "not-found"]);
+}
+
+#[test]
+fn memory_search_excludes_active_sessions_and_echoes_but_leaves_show_intact() {
+    let repo = Repo::new();
+    for (stem, text) in [
+        ("rollout-long-thread-1111", "needle active codex"),
+        ("claude-2222", "needle active claude"),
+        ("manual-3333", "needle active override"),
+        ("history", "needle historical"),
+    ] {
+        let mut turns = json!({"role":"user","text":text}).to_string();
+        if stem == "history" {
+            for text in [
+                "needle needle useful",
+                "Ran `keel mem search --scope project -n 5 'needle'` (needle needle needle)",
+            ] {
+                turns.push('\n');
+                turns.push_str(&json!({"role":"assistant","text":text}).to_string());
+            }
+        }
+        put(
+            &repo.home.join(format!(".codex/sessions/{stem}.jsonl")),
+            turns,
+        );
+    }
+    let run = |extra: &[&str]| -> Value {
+        let out = repo
+            .command()
+            .args(["mem", "search", "needle", "--source", "codex"])
+            .args(extra)
+            .env("CODEX_THREAD_ID", "thread-1111")
+            .env("CLAUDE_SESSION_ID", "claude-2222")
+            .env("KEEL_MEM_EXCLUDE_SESSION", "manual-3333")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let default = run(&[]);
+    assert_eq!(default.as_array().unwrap().len(), 1);
+    assert_eq!(default[0]["snippet"], "needle needle useful");
+    let id = default[0]["sessionId"].as_str().unwrap();
+    let suffix = id.rsplit_once('-').unwrap().1;
+    assert_eq!(run(&["--exclude-session", suffix]), json!([]));
+    assert_eq!(repo.ok(&["mem", "show", id])["summary"]["turnCount"], 3);
+    assert_eq!(run(&["--include-active"]).as_array().unwrap().len(), 4);
+    let included = run(&[
+        "--include-active",
+        "--exclude-session",
+        id,
+        "--exclude-session",
+        "thread-1111",
+    ]);
+    assert_eq!(included.as_array().unwrap().len(), 2);
+    assert!(included.as_array().unwrap().iter().all(|hit| matches!(
+        hit["snippet"].as_str(),
+        Some("needle active claude" | "needle active override")
+    )));
+    for args in [
+        vec!["mem", "search", "needle", "--source", "task"],
+        vec!["mem", "sessions", "--source", "docs", "--limit", "0"],
+        vec!["mem", "sources", "--source", "rules"],
+    ] {
+        let err = repo.fail(&args);
+        assert!(err.stdout.is_empty());
+        let err = String::from_utf8(err.stderr).unwrap();
+        assert!(err.contains("keel, claude, codex, opencode, antigravity, gemini, custom"));
+        assert!(err.contains("Tasks and rules use `keel`"));
+    }
 }
 
 #[test]
@@ -445,9 +695,21 @@ fn migrate_scan_plan_and_cleanup_preserve_mixed_hooks_and_restore_exact_bytes() 
     let legacy = "<!-- TRELLIS:START -->\r\nlegacy\r\n<!-- TRELLIS:END -->\r\n";
     let keep = "<!-- KEEL:START -->\r\nactive\r\n<!-- KEEL:END -->\r\n";
     let agents = format!("Prose\r\n{legacy}{keep}{legacy}Tail");
+    repo.put("CLAUDE.md", keep);
+    assert!(
+        repo.ok(&["migrate", "scan"])["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["path"] != "CLAUDE.md" || item["category"] == "rule-source")
+    );
+    assert_eq!(
+        repo.ok(&["migrate", "cleanup", "--dry-run", "--state-dir", repo.st()])["entries"],
+        json!([])
+    );
     for (name, text) in [
         ("AGENTS.md", agents.as_str()),
-        ("CLAUDE.md", &format!("Hi\r\n{legacy}Bye")),
+        ("CLAUDE.md", &format!("Hi\r\n{legacy}{keep}Bye")),
         (".claude/agents/trellis-old/AGENT.md", "old"),
         (".codex/agents/trellis-old.toml", "old"),
         (".cursor/commands/trellis-old.md", "old"),
@@ -517,7 +779,10 @@ fn migrate_scan_plan_and_cleanup_preserve_mixed_hooks_and_restore_exact_bytes() 
         repo.read("AGENTS.md"),
         format!("Prose\r\n{keep}Tail").as_bytes()
     );
-    assert_eq!(repo.read("CLAUDE.md"), b"Hi\r\nBye");
+    assert_eq!(
+        repo.read("CLAUDE.md"),
+        format!("Hi\r\n{keep}Bye").as_bytes()
+    );
     for name in settings {
         assert_eq!(
             serde_json::from_slice::<Value>(&repo.read(name)).unwrap(),
@@ -628,6 +893,58 @@ fn ablate_status_restore_preview_and_conflict_handling_use_the_same_external_sto
         repo.ok(&["ablate", "status", "--state-dir", repo.st()])["ablated"],
         false
     );
+}
+
+#[test]
+fn claude_ablation_strips_only_its_block_and_restore_checks_its_conflicts() {
+    let repo = Repo::new();
+    let created = repo.ok(&["init", "--claude", "--no-skills"]);
+    assert!(
+        created["created"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("CLAUDE.md"))
+    );
+    let generated = repo.read("CLAUDE.md");
+    assert_eq!(generated, repo.read("AGENTS.md"));
+    let report = repo.ok(&["ablate", "--state-dir", repo.st()]);
+    assert!(
+        report["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["relativePath"] == "CLAUDE.md" && entry["postSha256"].is_null() })
+    );
+    assert!(!repo.root.join("CLAUDE.md").exists());
+    repo.ok(&["restore", "--state-dir", repo.st()]);
+    assert_eq!(repo.read("CLAUDE.md"), generated);
+
+    let block = String::from_utf8(generated).unwrap().replace('\n', "\r\n");
+    let body = format!("Team\r\n{block}Tail without newline");
+    repo.put("CLAUDE.md", &body);
+    let preview = repo.ok(&["ablate", "--dry-run", "--state-dir", repo.st()]);
+    assert_eq!(repo.read("CLAUDE.md"), body.as_bytes());
+    let applied = repo.ok(&["ablate", "--state-dir", repo.st()]);
+    assert_eq!(preview["entries"], applied["entries"]);
+    assert_eq!(repo.read("CLAUDE.md"), b"Team\r\nTail without newline");
+    let snapshot = Path::new(applied["snapshotDir"].as_str().unwrap());
+    let backup = snapshot.join("files/CLAUDE.md");
+    assert_eq!(fs::read(&backup).unwrap(), body.as_bytes());
+    repo.put("CLAUDE.md", "edited after ablation");
+    let out = repo.fail(&["restore", "--state-dir", repo.st()]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CLAUDE.md"));
+    assert_eq!(repo.read("CLAUDE.md"), b"edited after ablation");
+    assert!(!repo.root.join(".keel").exists());
+    fs::write(&backup, "corrupt copy").unwrap();
+    let out = repo.fail(&["restore", "--force", "--state-dir", repo.st()]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("Snapshot integrity check failed for CLAUDE.md")
+    );
+    assert!(!repo.root.join(".keel").exists());
+    fs::write(backup, &body).unwrap();
+    repo.ok(&["restore", "--force", "--state-dir", repo.st()]);
+    assert_eq!(repo.read("CLAUDE.md"), body.as_bytes());
 }
 
 #[test]

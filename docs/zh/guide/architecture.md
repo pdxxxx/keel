@@ -44,6 +44,7 @@ paths:
 - `spec.md`：单份活文档（目标、Non-Goals、验收标准、关键决策）。
 - `research/`：可选调研笔记目录。
 - 归档任务位于 `.keel/tasks/archive/<id>/`，拒绝含 `..` 或绝对路径的非法 ID。
+- `distillHint` 只出现在 `done` 的响应中，不写入 `meta.json`。
 
 ### 校验门禁（`.keel/config.yaml`）
 
@@ -71,5 +72,5 @@ memory:
 
 1. 拒绝工作区或备份路径中的任何符号链接。
 2. 改动仓库前先将全部目标文件写入外部备份并校验 SHA-256。
-3. 剥离 `AGENTS.md` / `CLAUDE.md` 托管块与 JSON Hook 配置中的 Trellis 项，完整保留用户的其他内容。
+3. `ablate` 剥离 `AGENTS.md` 和 `CLAUDE.md` 中的 Keel 块。迁移清理保留 Keel 块，只剥离 Trellis 块及 JSON Hook 配置中的 Trellis 项。
 4. 恢复前全量检测冲突，若期间路径被改动则拒绝覆盖（除非显式传入 `--force`）。

@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, ops::Range, path::Path};
 
-const BLOCK: &str = "<!-- KEEL:START -->\n# Keel Engineering Context\n\nUse `keel rules match <paths...>` before non-trivial edits. Record multi-step contracts with `keel task create` and retrieve past decisions with `keel mem search`.\nWhen calling `keel_*` MCP tools, pass the target repository path as `root` whenever known.\nRun `keel verify` before finishing. Prefer executable gates over prose; keep rules scoped to non-obvious invariants. Keel does not prescribe how your agent schedules work.\n<!-- KEEL:END -->";
+const BLOCK: &str = "<!-- KEEL:START -->\n# Keel Engineering Context\n\nUse `keel rules match <paths...>` before non-trivial edits. Record multi-step contracts with `keel task create` and retrieve past decisions with `keel mem search`.\nWhen calling `keel_*` MCP tools, pass the target repository path as `root` whenever known.\nRun `keel verify` before finishing. After fixing a non-obvious cause, prefer a verification gate; otherwise record a scoped rule with `keel rules add`. Keel does not prescribe how your agent schedules work.\n<!-- KEEL:END -->";
 const INDEX: &str = include_str!("../.keel/rules/index.md");
 const SKILLS: &[(&str, &str)] = &[
     (
@@ -87,17 +87,23 @@ fn check_overlap(text: &str, label: &str, file: &str, ranges: &[Range<usize>]) -
     Ok(())
 }
 
-pub(crate) fn agents_range(text: &str) -> Result<Option<Range<usize>>> {
-    let mut ranges = blocks(text, "KEEL", "AGENTS.md")?;
-    check_overlap(text, "KEEL", "AGENTS.md", &ranges)?;
+pub(crate) fn managed_range(
+    text: &str,
+    file: &str,
+    optional: bool,
+) -> Result<Option<Range<usize>>> {
+    let mut ranges = blocks(text, "KEEL", file)?;
+    if !optional || !ranges.is_empty() {
+        check_overlap(text, "KEEL", file, &ranges)?;
+    }
     Ok(ranges.pop())
 }
 
-fn agents(text: &str) -> Result<String> {
+fn guidance(text: &str, range: Option<Range<usize>>) -> String {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let block = BLOCK.replace('\n', newline);
     let mut result = text.to_owned();
-    if let Some(range) = agents_range(text)? {
+    if let Some(range) = range {
         result.replace_range(range, &block);
     } else {
         if !text.trim_start_matches('\u{feff}').is_empty() {
@@ -109,7 +115,7 @@ fn agents(text: &str) -> Result<String> {
         result.push_str(&block);
         result.push_str(newline);
     }
-    Ok(result)
+    result
 }
 
 #[derive(Serialize)]
@@ -177,6 +183,7 @@ pub(crate) enum Setup {
         force: bool,
         reset: bool,
         detect: bool,
+        claude: bool,
     },
     Update {
         dry_run: bool,
@@ -209,14 +216,26 @@ pub(crate) fn setup(root: &Path, mode: Setup, no_skills: bool) -> Result<Report>
         ..Default::default()
     };
     let mut targets = Vec::new();
-    let path = root.join("AGENTS.md");
-    check_write(root, &path)?;
-    let text = if path.try_exists()? {
-        fs::read_to_string(&path).context("Cannot read AGENTS.md")?
-    } else {
-        String::new()
-    };
-    targets.push(("AGENTS.md".to_owned(), agents(&text)?, true));
+    let new_claude = matches!(mode, Setup::Init { claude: true, .. });
+    for file in ["AGENTS.md", "CLAUDE.md"] {
+        let path = root.join(file);
+        // Reject links before checking or reading either guidance file.
+        check_write(root, &path)?;
+        let exists = path.try_exists()?;
+        if file == "CLAUDE.md" && !new_claude && !path.is_file() {
+            continue;
+        }
+        let text = if exists {
+            fs::read_to_string(&path).with_context(|| format!("Cannot read {file}"))?
+        } else {
+            String::new()
+        };
+        let add_block = file == "AGENTS.md" || matches!(mode, Setup::Init { .. });
+        let range = managed_range(&text, file, !add_block)?;
+        if add_block || range.is_some() {
+            targets.push((file.to_owned(), guidance(&text, range), true));
+        }
+    }
     if let Setup::Init {
         reset,
         detect: auto,
@@ -268,4 +287,50 @@ pub(crate) fn setup(root: &Path, mode: Setup, no_skills: bool) -> Result<Report>
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_block_replacement_preserves_surrounding_bytes_and_newlines() {
+        for nl in ["\n", "\r\n"] {
+            let before =
+                format!("\u{feff}Team{nl}<!-- KEEL:START -->{nl}old{nl}<!-- KEEL:END -->{nl}Tail");
+            let after = guidance(&before, managed_range(&before, "CLAUDE.md", true).unwrap());
+            let block = BLOCK.replace('\n', nl);
+            assert_eq!(after, format!("\u{feff}Team{nl}{block}{nl}Tail"));
+            assert_eq!(
+                strip(&after, "KEEL", "CLAUDE.md").unwrap().unwrap(),
+                format!("\u{feff}Team{nl}Tail")
+            );
+        }
+        assert_eq!(
+            strip(BLOCK, "KEEL", "CLAUDE.md").unwrap(),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn optional_claude_markers_are_checked_only_when_present() {
+        assert!(
+            managed_range("<!-- TRELLIS:START -->", "CLAUDE.md", true)
+                .unwrap()
+                .is_none()
+        );
+        for (text, error) in [
+            ("<!-- KEEL:START -->", "Unpaired"),
+            ("<!-- KEEL:STOP -->", "Malformed"),
+            (
+                "<!-- KEEL:START --><!-- TRELLIS:START --><!-- KEEL:END --><!-- TRELLIS:END -->",
+                "Overlapping",
+            ),
+        ] {
+            let err = managed_range(text, "CLAUDE.md", true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(error) && err.contains("CLAUDE.md"), "{err}");
+        }
+    }
 }

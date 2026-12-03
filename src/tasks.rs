@@ -1,4 +1,7 @@
-use crate::paths::{ascii_slug, read_text, relative, trim};
+use crate::{
+    git,
+    paths::{ascii_slug, read_text, relative, trim},
+};
 use anyhow::{Result, bail};
 use chrono::{Local, SecondsFormat, Utc};
 use serde::Serialize;
@@ -24,6 +27,8 @@ pub(crate) struct Record {
     meta: Meta,
     dir: String,
     spec_file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distill_hint: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -38,6 +43,7 @@ fn record(root: &Path, dir: &Path, meta: Meta) -> Record {
         meta,
         dir: relative(root, dir),
         spec_file: relative(root, &dir.join("spec.md")),
+        distill_hint: None,
     }
 }
 
@@ -69,6 +75,17 @@ pub(crate) fn create(root: &Path, title: &str, slug: Option<&str>) -> Result<Rec
         "",
     );
     let slug = slug.trim_matches('-');
+    let mut parts = slug.splitn(4, '-');
+    let dated = [4, 2, 2].into_iter().all(|len| {
+        parts
+            .next()
+            .is_some_and(|part| part.len() == len && part.bytes().all(|byte| byte.is_ascii_digit()))
+    });
+    let slug = if dated {
+        parts.next().unwrap_or_default()
+    } else {
+        slug
+    };
     let slug = if slug.is_empty() {
         "task"
     } else {
@@ -165,6 +182,34 @@ fn task(root: &Path, id: &str) -> Result<(std::path::PathBuf, Meta)> {
     Ok((dir, meta))
 }
 
+fn distill_hint(root: &Path) -> String {
+    let mut hint = String::from(
+        "Fixed a non-obvious cause or recurring regression? Add a gate for `keel verify` if it can be checked automatically; otherwise capture it with `keel rules add --paths`.",
+    );
+    let hotspots = git::hotspots(root, 100, 10);
+    if hotspots.is_empty() {
+        return hint;
+    }
+    let matching = |selection| {
+        let changes = git::changed_files(root, selection).unwrap_or_default();
+        hotspots
+            .iter()
+            .filter(|hotspot| changes.contains(&hotspot.file))
+            .take(3)
+            .map(|hotspot| hotspot.file.as_str())
+            .collect::<Vec<_>>()
+    };
+    let mut paths = matching(git::Changes::Working);
+    if paths.is_empty() {
+        paths = matching(git::Changes::Head);
+    }
+    if !paths.is_empty() {
+        hint.push_str(" Hotspots: ");
+        hint.push_str(&paths.join(", "));
+    }
+    hint
+}
+
 pub(crate) fn update(root: &Path, id: &str, action: &str) -> Result<Record> {
     if !matches!(action, "done" | "reopen" | "archive") {
         bail!("Invalid action: expected done, reopen or archive")
@@ -198,7 +243,11 @@ pub(crate) fn update(root: &Path, id: &str, action: &str) -> Result<Record> {
         Ok(record(root, &dest, meta))
     } else {
         crate::paths::write_bytes(&dir.join("meta.json"), bytes.as_bytes(), true)?;
-        Ok(record(root, &dir, meta))
+        let mut record = record(root, &dir, meta);
+        if action == "done" {
+            record.distill_hint = Some(distill_hint(root));
+        }
+        Ok(record)
     }
 }
 
@@ -241,6 +290,67 @@ mod tests {
             fs::read_to_string(repo.path().join(&record.spec_file)).unwrap()
         );
         assert!(show(repo.path(), "../outside").is_err());
+    }
+
+    #[test]
+    fn dated_slugs_use_todays_prefix_and_give_the_full_budget_to_the_body() {
+        let repo = tempfile::tempdir().unwrap();
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let dated = create(repo.path(), "same date", Some(&format!("{today}-Foo"))).unwrap();
+        let day = &dated.meta.id[..10];
+        assert_eq!(dated.meta.id, format!("{day}-foo"));
+        assert_eq!(
+            create(repo.path(), "other date", Some("2000-01-02-foo"))
+                .unwrap()
+                .meta
+                .id,
+            format!("{day}-foo-2")
+        );
+        assert_eq!(
+            create(repo.path(), "date only", Some("2000-01-02"))
+                .unwrap()
+                .meta
+                .id,
+            format!("{day}-task")
+        );
+        assert_eq!(
+            create(
+                repo.path(),
+                "long",
+                Some(&format!("2000-01-02-{}", "X".repeat(60)))
+            )
+            .unwrap()
+            .meta
+            .id,
+            format!("{day}-{}", "x".repeat(48))
+        );
+    }
+
+    #[test]
+    fn distill_hint_is_returned_on_done_and_never_persisted() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let created = create(root, "verify its record", None).unwrap();
+        let id = &created.meta.id;
+        assert!(created.distill_hint.is_none());
+        let done = update(root, id, "done").unwrap();
+        let hint = done.distill_hint.unwrap();
+        assert!(hint.contains("`keel verify`"));
+        assert!(hint.contains("`keel rules add --paths`"));
+        assert!(!hint.contains("Hotspots:"));
+        assert!(
+            !fs::read_to_string(root.join(&created.dir).join("meta.json"))
+                .unwrap()
+                .contains("distillHint")
+        );
+        assert!(show(root, id).unwrap().record.distill_hint.is_none());
+        assert!(
+            list(root, Some("done"), false).unwrap()[0]
+                .distill_hint
+                .is_none()
+        );
+        assert!(update(root, id, "reopen").unwrap().distill_hint.is_none());
+        assert!(update(root, id, "archive").unwrap().distill_hint.is_none());
     }
 
     #[test]

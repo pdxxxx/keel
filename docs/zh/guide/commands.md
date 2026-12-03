@@ -8,10 +8,12 @@
 ## `keel init`
 
 ```sh
-keel init [-f | --force] [--reset-config] [--no-skills] [--no-detect]
+keel init [-f | --force] [--reset-config] [--no-skills] [--no-detect] [--claude]
 ```
 
 创建 `.keel/`、自动探测常见校验脚本（`package.json`、`Cargo.toml`、`go.mod`、`pyproject.toml`）、严格成对校验并更新 `AGENTS.md` 托管块，以及安装 5 个标准 skills（`keel-plan`、`keel-verify`、`keel-distill`、`keel-mem`、`keel-migrate`）。即使传 `--force`，除非显式 `--reset-config`，不会覆盖已有 `.keel/config.yaml`。
+
+已有 `CLAUDE.md` 会写入同样的托管块，保留正文及 LF 或 CRLF 换行。若文件不存在，可用 `--claude` 创建。
 
 ## `keel update`
 
@@ -19,7 +21,7 @@ keel init [-f | --force] [--reset-config] [--no-skills] [--no-detect]
 keel update [--dry-run] [--no-skills]
 ```
 
-仅刷新 Keel 托管模板（`AGENTS.md` 托管块、`.keel/rules/index.md`、`.agents/skills/keel-*/SKILL.md`），绝不触碰 `.keel/config.yaml`、用户规则或任务。
+刷新 `AGENTS.md` 托管块、`CLAUDE.md` 中已有的托管块、`.keel/rules/index.md` 和 `.agents/skills/keel-*/SKILL.md`，不修改 `.keel/config.yaml`、用户规则或任务。
 
 ## `keel doctor`
 
@@ -27,7 +29,7 @@ keel update [--dry-run] [--no-skills]
 keel doctor
 ```
 
-严格校验 `.keel/` 结构与 `.keel/config.yaml`（捕获拼写错误字段、非法类型、空命令与重名门禁），检查 `AGENTS.md` 标记成对完整性、检查 `git` 可用性，并运行 `rules check --stale`。有错误时返回非零退出码。
+校验 `.keel/` 结构与 `.keel/config.yaml`，检查 `AGENTS.md` 和 `CLAUDE.md` 中的托管标记及 `git` 可用性，并运行 `rules check --stale`。标记缺半边、格式错误或与 Trellis 块重叠时返回非零退出码。
 
 ## `keel rules`
 
@@ -51,7 +53,7 @@ keel task reopen <id>
 keel task archive <id>
 ```
 
-归档任务位于 `.keel/tasks/archive/<id>/`，可用 `keel task show archive/<id>` 读取。
+`create` 用当天日期生成 ID。归一化后的 slug 若已有日期前缀，先剥离，再把正文截到 48 字符；只有日期则回退为 `task`。`done` 返回 `distillHint`，提示如何把本次经验固化成门禁或规则，有交集时附上最多三个 Git 热点路径。归档任务位于 `.keel/tasks/archive/<id>/`，可用 `keel task show archive/<id>` 读取。
 
 ## `keel verify`
 
@@ -74,11 +76,13 @@ keel hotspots [--commits <n>] [--limit <n>]
 ```sh
 keel mem sources [--source <name>]
 keel mem sessions [--source <name>] [--scope project|all] [-n | --limit <count>]
-keel mem search <query> [--source <name>] [--scope project|all] [-n | --limit <count>]
+keel mem search <query> [--source <name>] [--scope project|all] [-n | --limit <count>] [--exclude-session <ID>]... [--include-active]
 keel mem show <sessionId> [-n | --limit <count>]
 ```
 
-原地流式只读检索 `keel`、`claude`、`codex`、`opencode`、`antigravity`、`gemini` 与 `custom` 共 7 类本地数据源。
+合法来源为 `keel`（任务和规则）、`claude`、`codex`、`opencode`、`antigravity`、`gemini` 和 `custom`。其他非空值会报错。
+
+每个会话只返回得分最高的一条；默认 `--scope all` 会统一给本仓库命中加权，包括 Keel 与自定义文档。检索跳过搜索命令的回显，并按 `KEEL_MEM_EXCLUDE_SESSION`、`CLAUDE_SESSION_ID`、`CODEX_THREAD_ID` 自动排除会话。`--exclude-session <ID>` 可重复使用，支持完整 ID、ID 后缀或 transcript 文件名 stem 的一部分；`--include-active` 只关闭自动排除。`show` 仍读取原始轮次。
 
 ## `keel migrate`
 
@@ -99,7 +103,7 @@ keel ablate status [--state-dir <dir>]
 keel restore [--dry-run] [--force] [--state-dir <dir>]
 ```
 
-将 Keel 相关文件临时移入外部 SHA-256 校验快照以做 A/B 对比，随后逐字节无损恢复。
+将 Keel 相关文件临时移入外部 SHA-256 校验快照以做 A/B 对比，随后逐字节恢复。`AGENTS.md` 和 `CLAUDE.md` 只剥离 Keel 块，剥离后为空才删除文件。
 
 ## `keel mcp`
 

@@ -47,7 +47,7 @@ Linux（`x86_64`、`aarch64`）、macOS（`arm64`、`x86_64`）与 Windows（`x8
 
 ```sh
 # 1. 初始化 .keel/、AGENTS.md 托管块与标准 .agents/skills/
-keel init
+keel init                         # 使用 Claude Code 时可加 --claude 创建入口文件
 
 # 2. 添加一条按路径生效的规则
 keel rules add auth-rotation \
@@ -68,8 +68,8 @@ keel verify --git
 
 ```sh
 keel hotspots                    # 找出高频修复文件，优先给暗坑补规则
-keel doctor                      # 检查 config.yaml 字段错误、AGENTS.md 标记、git 与失效规则
-keel update                      # 安全刷新 AGENTS.md 块与内置 skills，不动你的 config.yaml
+keel doctor                      # 检查配置、托管标记、git 与失效规则
+keel update --dry-run            # 预览托管块和 skills 的更新
 keel migrate scan                # 盘点 Trellis、.cursorrules、CLAUDE.md 等旧配置
 keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel migrate rollback` 回滚）
 ```
@@ -80,17 +80,19 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 
 | 命令 | 说明 |
 | --- | --- |
-| `keel init` | 创建 `.keel/`、自动探测校验脚本、更新 `AGENTS.md` 并安装 5 个标准 skills（除非显式 `--reset-config`，绝不覆盖已有 `config.yaml`）。 |
-| `keel update` | 安全刷新托管模板（`AGENTS.md` 块、`rules/index.md`、`keel-*` skills），不碰用户配置、规则和任务。 |
-| `keel doctor` | 严格校验 `.keel/config.yaml` 字段与类型、检查 `AGENTS.md` 标记、`git` 及过期规则。 |
+| `keel init` | 创建 `.keel/`、探测脚本、安装 5 个标准 skills，更新 `AGENTS.md` 和已有的 `CLAUDE.md`。用 `--claude` 创建缺失的 `CLAUDE.md`，用 `--reset-config` 替换已有配置。 |
+| `keel update` | 刷新托管块和模板，可用 `--dry-run` 预览。 |
+| `keel doctor` | 严格检查 `.keel/config.yaml`、`AGENTS.md` 和 `CLAUDE.md` 的托管标记、`git` 及过期规则。 |
 | `keel rules` | `list`、`match [paths...] [--git \| --staged \| --base <ref>]`、`add <id>`、`check [--stale \| --strict]`。 |
-| `keel task` | `create`、`list`、`show`、`done`、`reopen`、`archive`，按需用单个 `spec.md` 记录复杂任务。 |
+| `keel task` | `create`、`list`、`show`、`done`、`reopen`、`archive`。任务 ID 用当天日期替换 slug 自带的日期前缀；`done` 提示补门禁或规则，有交集时列出 Git 热点。 |
 | `keel verify` | 运行 `.keel/config.yaml` 中的门禁（支持 `--gate`、`--git`、`--staged`、`--base <ref>`、`--fail-fast`），自带超时强杀与输出截断。 |
 | `keel hotspots` | 按近期改动与 bugfix 频率列出高风险现存文件（`--commits`、`--limit`）。 |
 | `keel mem` | `sources`、`sessions`、`search`、`show`（支持 `--scope project \| all`），跨 `.keel/`、Claude Code、Codex、OpenCode、Antigravity、Gemini 与自定义目录流式检索。 |
 | `keel migrate` | `scan`、`plan`、`cleanup [--dry-run]`、`rollback`，由外部 SHA-256 快照保护。 |
-| `keel ablate` / `restore` | 临时移出 Keel 文件做 A/B 对比，随后逐字节无损恢复。 |
+| `keel ablate` / `restore` | 临时移出 Keel 文件及两份入口文件里的托管块，随后逐字节恢复。 |
 | `keel mcp` | 启动 stdio MCP 服务（13 个工具，支持按次 `root` 切换多仓库与 `--lock-root`）。 |
+
+`keel mem search` 每个会话只返回得分最高的一条；`--scope all` 给所有本仓库命中统一加权。查 `.keel/` 下的任务和规则用 `--source keel`，无效来源会报错。检索会跳过命令回显，并根据 `KEEL_MEM_EXCLUDE_SESSION`、`CLAUDE_SESSION_ID`、`CODEX_THREAD_ID` 排除当前会话。用 `--include-active` 关闭自动排除，用可重复的 `--exclude-session <ID>` 手动排除。查看会话原文用 `keel mem show <ID>`。
 
 ## MCP 接入
 
@@ -117,6 +119,8 @@ codex mcp add keel -- keel mcp
 
 如需强制锁死在单个仓库目录，传入 `--root <path> --lock-root`。
 
+`keel_mem_search` 支持 `excludeSession` 和 `includeActive`；`keel_task_update` 的 `action: "done"` 响应包含 `distillHint`，不会写进 `meta.json`。
+
 <details>
 <summary>暴露的 MCP 工具（13 个）</summary>
 
@@ -135,6 +139,7 @@ codex mcp add keel -- keel mcp
   rules/             # 带 YAML frontmatter 的按路径规则
   tasks/             # 可选任务目录（meta.json + spec.md）
 AGENTS.md            # 托管块（<!-- KEEL:START --> ... <!-- KEEL:END -->）
+CLAUDE.md            # 可选 Claude Code 入口，使用相同的托管块
 .agents/skills/      # keel-plan, keel-verify, keel-distill, keel-mem, keel-migrate
 ```
 

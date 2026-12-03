@@ -16,8 +16,24 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 use walkdir::WalkDir;
+
+pub(crate) const SOURCES: [&str; 7] = [
+    "keel",
+    "claude",
+    "codex",
+    "opencode",
+    "antigravity",
+    "gemini",
+    "custom",
+];
+const ACTIVE_SESSION_VARS: [&str; 3] = [
+    "KEEL_MEM_EXCLUDE_SESSION",
+    "CLAUDE_SESSION_ID",
+    "CODEX_THREAD_ID",
+];
 
 struct Document {
     source: &'static str,
@@ -52,6 +68,18 @@ impl Document {
             display(&self.path)
         }
     }
+}
+
+fn validate_source(source: Option<&str>) -> Result<()> {
+    if let Some(source) = source.filter(|source| !source.is_empty())
+        && !SOURCES.contains(&source)
+    {
+        bail!(
+            "Invalid memory source {source:?}: expected {}. Tasks and rules use `keel`.",
+            SOURCES.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn locations(root: &Path, source: Option<&str>) -> Result<Vec<(&'static str, PathBuf)>> {
@@ -184,6 +212,7 @@ pub(crate) struct Source {
 }
 
 pub(crate) fn sources(root: &Path, source: Option<&str>) -> Result<Vec<Source>> {
+    validate_source(source)?;
     let mut stats: Vec<Source> = Vec::new();
     for (name, dir) in locations(root, source)? {
         if stats.last().is_none_or(|stats| stats.source != name) {
@@ -793,6 +822,7 @@ pub(crate) fn sessions(
     limit: usize,
     project: bool,
 ) -> Result<Vec<Session>> {
+    validate_source(source)?;
     let mut best: Vec<(i64, Session)> = Vec::new();
     if limit == 0 {
         return Ok(Vec::new());
@@ -1056,13 +1086,91 @@ impl PartialEq for RankedHit {
 }
 impl Eq for RankedHit {}
 
-pub(crate) fn search(
-    root: &Path,
-    query: &str,
-    source: Option<&str>,
-    limit: usize,
-    project_only: bool,
-) -> Result<Vec<Hit>> {
+fn skip_search_options(args: &str) -> (&str, bool) {
+    // Echo detection works on lowercase text, including the CLI's `-C`.
+    static OPTION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"^(?:--json|--include-active|(?:-c|-n|--root|--scope|--source|--limit|--exclude-session)"#,
+            r#"(?:=|[ \t]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^ \t\r\n`"']+))[ \t]+"#,
+        ))
+        .unwrap()
+    });
+    let mut args = args.trim_start_matches([' ', '\t']);
+    while let Some(option) = OPTION.find(args) {
+        args = &args[option.end()..];
+    }
+    if let Some(rest) = args
+        .strip_prefix("--")
+        .filter(|rest| rest.starts_with([' ', '\t']))
+    {
+        (rest.trim_start_matches([' ', '\t']), true)
+    } else {
+        (args, false)
+    }
+}
+
+// Match command-shaped turns or invocations of this query, not bare mentions in prose.
+fn search_echo(lower: &str, terms: &[&str]) -> bool {
+    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?-u)\b(?:keel(?:\.exe)?[ \t]+mem[ \t]+search|[\w-]*keel_mem_search)\b")
+            .unwrap()
+    });
+    let same_query = |value: &str| {
+        value
+            .split(js_whitespace)
+            .filter(|term| !term.is_empty())
+            .eq(terms.iter().copied())
+    };
+    CALL.find_iter(lower).any(|call| {
+        let prefix = &lower[..call.start()];
+        let args = &lower[call.end()..];
+        let starts_turn = prefix
+            .chars()
+            .all(|ch| js_whitespace(ch) || "`$>\"'".contains(ch));
+        if call.as_str().ends_with("keel_mem_search") {
+            return (starts_turn && args.trim_start().starts_with(['(', '{']))
+                || args
+                    .split_once("\"query\"")
+                    .and_then(|(_, field)| field.trim_start().strip_prefix(':'))
+                    .and_then(|value| {
+                        serde_json::Deserializer::from_str(value)
+                            .into_iter::<String>()
+                            .next()?
+                            .ok()
+                    })
+                    .is_some_and(|query| same_query(&query.to_lowercase()));
+        }
+        let (args, positional_only) = skip_search_options(args);
+        if let Some(quote @ ('\'' | '"')) = args.chars().next() {
+            return args[1..].split_once(quote).is_some_and(|(query, tail)| {
+                let tail = trim(tail).trim_end_matches('`');
+                same_query(query) || (starts_turn && (tail.is_empty() || tail.starts_with('-')))
+            });
+        }
+        let (args, after) = args.split_once(['`', '\r', '\n']).unwrap_or((args, ""));
+        let query = if positional_only {
+            trim(args)
+        } else {
+            trim(args.split(" -").next().unwrap_or(args))
+        };
+        same_query(query)
+            || (starts_turn
+                && !query.is_empty()
+                && !query.contains(js_whitespace)
+                && trim(after).is_empty())
+    })
+}
+
+pub(crate) struct SearchOptions<'a> {
+    pub source: Option<&'a str>,
+    pub limit: usize,
+    pub project_only: bool,
+    pub exclude_sessions: &'a [&'a str],
+    pub include_active: bool,
+}
+
+pub(crate) fn search(root: &Path, query: &str, options: SearchOptions<'_>) -> Result<Vec<Hit>> {
+    validate_source(options.source)?;
     let query = query.to_lowercase();
     let terms: Vec<_> = query
         .split(js_whitespace)
@@ -1071,61 +1179,112 @@ pub(crate) fn search(
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let mut best: BinaryHeap<RankedHit> = BinaryHeap::new();
-    let mut order = 0;
+    let documents = documents(root, options.source)?;
+    if options.limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let active = if options.include_active {
+        Vec::new()
+    } else {
+        ACTIVE_SESSION_VARS
+            .into_iter()
+            .filter_map(|var| env::var(var).ok())
+            .collect::<Vec<_>>()
+    };
+    let explicit = options
+        .exclude_sessions
+        .iter()
+        .copied()
+        .map(trim)
+        .filter(|id| !id.is_empty())
+        .collect::<Vec<_>>();
+    let mut transcripts = explicit.clone();
+    transcripts.extend(active.iter().map(|id| trim(id)).filter(|id| !id.is_empty()));
+
+    let mut best = BinaryHeap::<RankedHit>::new();
+    let mut retained = HashSet::new();
     let normalized = canonical_normalized_path(root).unwrap_or_default();
-    for doc in documents(root, source)? {
-        if limit == 0 {
-            break;
-        }
-        let mut identity = None;
-        let mut add =
-            |role, mut score: Score, snippet: String, timestamp: Option<&str>, project: bool| {
-                if project_only && !project {
-                    return;
-                }
-                if !project_only && project && !matches!(doc.source, "keel" | "custom") {
-                    score.0 += 500;
-                }
-                let (id, file) = identity.get_or_insert_with(|| (doc.id(), doc.file(root)));
-                let hit = Hit {
-                    session_id: id.clone(),
-                    source: doc.source,
-                    file: file.clone(),
-                    role,
-                    score,
-                    snippet,
-                    timestamp: timestamp.map(str::to_owned),
-                };
-                let candidate = RankedHit {
-                    hit,
-                    order,
-                    modified_ms: doc.modified_ms,
-                };
-                order += 1;
-                if best.len() == limit {
-                    if best.peek().is_some_and(|worst| candidate >= *worst) {
-                        return;
-                    }
-                    best.pop();
-                }
-                best.push(candidate);
-            };
-        if doc.path.extension().is_some_and(|ext| ext == "md") {
-            if let Some((score, snippet)) = artifact_hit(&doc.path, &terms) {
-                add("artifact", score, snippet, None, true);
+    for (order, doc) in documents.enumerate() {
+        let artifact = doc.path.extension().is_some_and(|ext| ext == "md");
+        let selectors = if artifact { &explicit } else { &transcripts };
+        let id = (!selectors.is_empty()).then(|| doc.id());
+        if let Some(id) = &id {
+            let stem = doc.path.file_stem().unwrap_or_default().to_string_lossy();
+            if selectors
+                .iter()
+                .any(|selector| id.ends_with(selector) || (!artifact && stem.contains(selector)))
+            {
+                continue;
             }
+        }
+
+        let (role, mut score, snippet, timestamp, project) = if artifact {
+            let Some((score, snippet)) = artifact_hit(&doc.path, &terms) else {
+                continue;
+            };
+            ("artifact", score, snippet, None, true)
         } else {
+            let mut representative = None;
+            let mut best_score = Score(0);
             visit_document(&doc, &normalized, false, |role, text, stamp, project| {
-                if project_only && !project {
+                if options.project_only && !project {
                     return;
                 }
                 let lower = text.to_lowercase();
-                if let Some((score, first)) = rank(&lower, &terms) {
-                    add(role, score, snippet(text, &lower, first), stamp, project);
+                if let Some((score, first)) = rank(&lower, &terms)
+                    && (representative.is_none() || score > best_score)
+                    && !search_echo(&lower, &terms)
+                {
+                    best_score = score;
+                    representative = Some((
+                        role,
+                        score,
+                        snippet(text, &lower, first),
+                        stamp.map(str::to_owned),
+                        project,
+                    ));
                 }
             });
+            let Some(hit) = representative else { continue };
+            hit
+        };
+        if !options.project_only && project {
+            score.0 += 500;
         }
+        let candidate = RankedHit {
+            hit: Hit {
+                session_id: id.unwrap_or_else(|| doc.id()),
+                source: doc.source,
+                file: doc.file(root),
+                role,
+                score,
+                snippet,
+                timestamp,
+            },
+            modified_ms: doc.modified_ms,
+            order,
+        };
+        let id = &candidate.hit.session_id;
+        // Overlapping custom directories can yield the same session more than once.
+        if retained.contains(id) {
+            if best
+                .iter()
+                .any(|hit| hit.hit.session_id == *id && *hit <= candidate)
+            {
+                continue;
+            }
+            best.retain(|hit| hit.hit.session_id != *id);
+        } else {
+            if best.len() == options.limit {
+                if best.peek().is_some_and(|worst| candidate >= *worst) {
+                    continue;
+                }
+                retained.remove(&best.pop().unwrap().hit.session_id);
+            }
+            retained.insert(id.clone());
+        }
+        best.push(candidate);
     }
     Ok(best
         .into_sorted_vec()
@@ -1187,6 +1346,95 @@ mod tests {
         assert_eq!(rank(&"aa".repeat(40), &["aa"]).unwrap().0.0, 1500);
         assert_eq!(rank("term", &["term", "term"]).unwrap().0.0, 1100);
         assert!(rank("missing", &["x"]).is_none());
+    }
+
+    #[test]
+    fn source_validation_names_the_project_source_even_for_empty_searches() {
+        let root = Path::new(".");
+        let options = SearchOptions {
+            source: Some("task"),
+            limit: 0,
+            project_only: false,
+            exclude_sessions: &[],
+            include_active: false,
+        };
+        let message = search(root, "", options).err().unwrap().to_string();
+        assert!(message.contains(&SOURCES.join(", ")));
+        assert!(message.contains("Tasks and rules use `keel`"));
+        assert!(sessions(root, Some("docs"), 0, false).is_err());
+        assert!(validate_source(Some("")).is_ok());
+    }
+
+    #[test]
+    fn search_echoes_are_filtered_without_losing_discussion_of_the_tool() {
+        let terms = ["alpha", "beta"];
+        for echo in [
+            "$ keel mem search 'alpha beta' --limit 4",
+            "keel_mem_search({\"query\":\"anything\"})",
+            "I ran `keel mem search alpha beta -n 4` yesterday",
+            "Shell input: `keel.exe mem search \"alpha  beta\"`",
+            "I ran `keel mem search --scope project -n 5 'alpha beta'` yesterday",
+            r#"Shell input: `keel mem search -C 'D:/repo' --scope project --limit=5 "alpha beta"`"#,
+            "keel mem search --json --include-active alpha beta",
+            r#"Ran `keel mem search --root="D:/repo with spaces" --source codex --exclude-session=active -- alpha beta`"#,
+            r#"Tool input: {"name":"mcp__keel__keel_mem_search", "arguments":{"query":"Alpha\tBeta"}}"#,
+        ] {
+            assert!(search_echo(&echo.to_lowercase(), &terms), "{echo}");
+        }
+        for useful in [
+            "Compared with grep, `keel mem search` finds alpha beta in older transcripts.",
+            "The `keel_mem_search` response includes a score for alpha beta.",
+            "`keel mem search` ranks alpha beta by coverage.",
+            "keel mem search ranks alpha beta by coverage.",
+            "`keel_mem_search` returns alpha beta from three sessions.",
+            "I used `keel mem search 'other'` to investigate alpha beta.",
+            "I Used `keel mem search --scope project 'other'` to investigate Alpha Beta.",
+            "The `keel mem search --source` option helps narrow Alpha Beta results.",
+        ] {
+            assert!(!search_echo(&useful.to_lowercase(), &terms), "{useful}");
+        }
+        assert!(search_echo(
+            "ran `keel mem search -- alpha -beta`",
+            &["alpha", "-beta"]
+        ));
+    }
+
+    #[test]
+    fn top_k_uses_each_sessions_best_turn_even_across_overlapping_locations() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::create_dir_all(root.join("notes/child")).unwrap();
+        fs::create_dir(root.join(".keel")).unwrap();
+        fs::write(
+            root.join(".keel/config.yaml"),
+            "memory: {sources: [notes, notes/child]}",
+        )
+        .unwrap();
+        fs::write(
+            root.join("notes/child/session.jsonl"),
+            r#"{"role":"user","text":"alpha beta"}
+{"role":"assistant","text":"alpha beta beta best"}
+{"role":"assistant","text":"Logged `keel mem search 'alpha beta'` for alpha beta beta beta beta"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("notes/doc.md"), "alpha beta artifact").unwrap();
+        let hits = search(
+            root,
+            "alpha beta",
+            SearchOptions {
+                source: Some("custom"),
+                limit: 2,
+                project_only: false,
+                exclude_sessions: &[],
+                include_active: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].snippet, "alpha beta beta best");
+        assert_eq!(hits[0].score.0, 1650);
+        assert_eq!(hits[1].role, "artifact");
+        assert_eq!(hits[1].score.0, 1600);
     }
 
     #[test]

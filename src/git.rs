@@ -46,6 +46,7 @@ pub(crate) enum Changes<'a> {
     Working,
     Staged,
     Base(&'a str),
+    Head,
 }
 
 pub(crate) fn changed_files(
@@ -80,6 +81,18 @@ pub(crate) fn changed_files(
             ])?;
             collect(&["diff", "--name-only", "-z"])?;
         }
+        Changes::Head => collect(&[
+            "diff-tree",
+            "--root",
+            "--first-parent",
+            "-m",
+            "-r",
+            "--no-commit-id",
+            "--name-only",
+            "-z",
+            "HEAD",
+            "--",
+        ])?,
     }
     Ok(paths)
 }
@@ -93,7 +106,7 @@ struct Fix {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Hotspot {
-    file: String,
+    pub(crate) file: String,
     score: usize,
     touches: usize,
     fix_touches: usize,

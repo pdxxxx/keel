@@ -22,6 +22,7 @@ fn tool(name: &str, description: &str, mut properties: Value, required: &[&str])
 
 fn tools() -> Value {
     let scope = json!({"type":"string", "enum":["project","all"], "default":"all"});
+    let source = json!({"type":"string", "enum":mem::SOURCES, "description":"Filter by memory source; use keel for .keel tasks and rules. Omit to include all sources."});
     json!({"tools": [
         tool("keel_rules_list", "List all engineering rules, invariants, and ADRs in .keel/rules/.", json!({}), &[]),
         tool("keel_rules_match", "Match scoped engineering invariants for target repository paths or current git changes.", json!({
@@ -45,14 +46,16 @@ fn tools() -> Value {
             "git": {"type":"boolean", "description":"Filter by uncommitted changes unless gate names are supplied."}
         }), &[]),
         tool("keel_mem_search", "Search across local AI coding transcripts and repository Keel task/rule artifacts.", json!({
-            "query": {"type": "string"}, "source": {"type": "string"}, "limit": {"type": "number"}, "scope": scope
+            "query": {"type": "string"}, "source": source, "limit": {"type": "number"}, "scope": scope,
+            "excludeSession": {"type": "string", "description": "Exclude a session by full ID, ID suffix, or part of its transcript filename stem."},
+            "includeActive": {"type": "boolean", "default": false, "description": "Ignore environment-based session exclusions; still apply excludeSession."}
         }), &["query"]),
         tool("keel_mem_sessions", "List recent local AI coding sessions and repository artifacts.", json!({
-            "source": {"type": "string"}, "limit": {"type": "number"}, "scope":scope
+            "source": source, "limit": {"type": "number"}, "scope":scope
         }), &[]),
         tool("keel_mem_show", "Read a memory session by full ID or unique suffix.", json!({"sessionId":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":30}}), &["sessionId"]),
         tool("keel_rules_add", "Create or replace a scoped engineering rule.", json!({"id":{"type":"string"},"summary":{"type":"string"},"severity":{"type":"string","enum":["invariant","guideline","adr"]},"paths":{"type":"array","items":{"type":"string"}},"body":{"type":"string"},"force":{"type":"boolean"}}), &["id","summary"]),
-        tool("keel_task_update", "Mark a task done, reopen it, or archive it.", json!({"id":{"type":"string"},"action":{"type":"string","enum":["done","reopen","archive"]}}), &["id","action"]),
+        tool("keel_task_update", "Mark a task done, reopen it, or archive it. The done response includes a distillHint for capturing lessons as a gate or rule.", json!({"id":{"type":"string"},"action":{"type":"string","enum":["done","reopen","archive"]}}), &["id","action"]),
         tool("keel_hotspots", "Rank existing project files by recent changes and bugfix commits.", json!({"commits":{"type":"integer","minimum":1,"default":100},"limit":{"type":"integer","minimum":1,"default":10}}), &[])
     ]})
 }
@@ -155,9 +158,13 @@ fn call(root: &Path, name: &str, args: &Value) -> Result<Value> {
             mem::search(
                 root,
                 required(args, "query")?,
-                args["source"].as_str(),
-                limit(args, 15),
-                project()?,
+                mem::SearchOptions {
+                    source: args["source"].as_str(),
+                    limit: limit(args, 15),
+                    project_only: project()?,
+                    exclude_sessions: args["excludeSession"].as_str().as_slice(),
+                    include_active: args["includeActive"] == true,
+                },
             )?,
             false,
         ),

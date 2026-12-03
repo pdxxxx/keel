@@ -23,12 +23,15 @@ pub(crate) fn run(root: &Path, state: Option<&Path>, dry_run: bool) -> Result<Va
             }
         }
     }
-    let path = safe_path(root, "AGENTS.md")?;
-    if path.try_exists()? {
+    for file in ["AGENTS.md", "CLAUDE.md"] {
+        let path = safe_path(root, file)?;
+        if !path.try_exists()? || (file == "CLAUDE.md" && !path.is_file()) {
+            continue;
+        }
         let text = fs::read_to_string(path)?;
-        if let Some(body) = init::strip(&text, "KEEL", "AGENTS.md")? {
+        if let Some(body) = init::strip(&text, "KEEL", file)? {
             plan.edit(
-                "AGENTS.md",
+                file,
                 text.as_bytes(),
                 (!body.is_empty()).then(|| body.into_bytes()),
             );

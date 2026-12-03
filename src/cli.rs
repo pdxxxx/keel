@@ -46,6 +46,11 @@ enum Action {
         no_skills: bool,
         #[arg(long)]
         no_detect: bool,
+        #[arg(
+            long,
+            help = "Create CLAUDE.md with Keel guidance if it does not exist"
+        )]
+        claude: bool,
     },
     #[command(about = "Refresh managed templates, leaving config, tasks and rules alone")]
     Update {
@@ -203,6 +208,17 @@ enum Memory {
         filter: Filter,
         #[arg(short = 'n', long, default_value_t = 15)]
         limit: usize,
+        #[arg(
+            long,
+            value_name = "ID",
+            help = "Exclude a session by ID, suffix, or transcript filename stem; repeatable"
+        )]
+        exclude_session: Vec<String>,
+        #[arg(
+            long,
+            help = "Ignore automatic session exclusions from the environment"
+        )]
+        include_active: bool,
     },
     Show {
         session_id: String,
@@ -312,12 +328,14 @@ pub(crate) fn run() -> Result<()> {
             reset_config,
             no_skills,
             no_detect,
+            claude,
         } => cli.print(&init::setup(
             root,
             init::Setup::Init {
                 force: *force,
                 reset: *reset_config,
                 detect: !*no_detect,
+                claude: *claude,
             },
             *no_skills,
         )?),
@@ -412,12 +430,18 @@ pub(crate) fn run() -> Result<()> {
                 query,
                 filter,
                 limit,
+                exclude_session,
+                include_active,
             } => cli.print(&mem::search(
                 root,
                 query,
-                filter.source.as_deref(),
-                *limit,
-                filter.scope == "project",
+                mem::SearchOptions {
+                    source: filter.source.as_deref(),
+                    limit: *limit,
+                    project_only: filter.scope == "project",
+                    exclude_sessions: &refs(exclude_session),
+                    include_active: *include_active,
+                },
             )?),
             Memory::Show { session_id, limit } => cli.print(&mem::show(root, session_id, *limit)?),
         },

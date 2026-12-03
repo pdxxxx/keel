@@ -28,15 +28,21 @@ pub(crate) fn check(root: &Path) -> Health {
         Ok((_, errors)) => report.errors.extend(errors),
         Err(err) => report.errors.push(format!(".keel/config.yaml: {err}")),
     }
-    match fs::read_to_string(root.join("AGENTS.md"))
-        .map_err(anyhow::Error::from)
-        .and_then(|text| init::agents_range(&text))
-    {
-        Ok(None) => report
-            .errors
-            .push("AGENTS.md: missing Keel managed block".into()),
-        Err(err) => report.errors.push(format!("AGENTS.md: {err}")),
-        _ => (),
+    for (file, required) in [("AGENTS.md", true), ("CLAUDE.md", false)] {
+        let path = root.join(file);
+        if !required && !path.is_file() {
+            continue;
+        }
+        match fs::read_to_string(path) {
+            Ok(text) => match init::managed_range(&text, file, !required) {
+                Ok(None) if required => report
+                    .errors
+                    .push(format!("{file}: missing Keel managed block")),
+                Err(err) => report.errors.push(format!("{file}: {err}")),
+                _ => (),
+            },
+            Err(err) => report.errors.push(format!("{file}: {err}")),
+        }
     }
     if !Command::new("git")
         .arg("--version")

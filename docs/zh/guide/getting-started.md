@@ -44,6 +44,8 @@ AGENTS.md            # 托管块（<!-- KEEL:START --> ... <!-- KEEL:END -->）
 
 `keel init` 完整保留 `AGENTS.md` 托管块之外的用户正文，并且除非显式传入 `--reset-config`，绝不会覆盖已有的 `.keel/config.yaml`。
 
+使用 Claude Code 时，可用 `keel init --claude` 创建它读取的 `CLAUDE.md`。如果文件已存在，直接运行 `keel init` 就会加上托管块并保留原有正文。
+
 ### 交给 AI 一键初始化（新项目）
 
 ```text

@@ -18,7 +18,7 @@ Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity
   - `main.rs` / `cli.rs` — CLI parser (`-C/--root`, `--json`, clean single-line `stderr` diagnostics)
   - `mcp.rs` & `mcp_root.rs` — stdio JSON-RPC 2.0 MCP server (`2024-11-05`, 13 tools, per-call `root`, `initialize` `rootUri`/`workspaceFolders`, homeless-cwd write guard, `--lock-root`)
   - `init.rs` & `doctor.rs` — non-destructive `init`, template-only `update`, strict config & marker `doctor`
-  - `rules.rs`, `tasks.rs`, `verify.rs`, `hotspots.rs`, `mem.rs`, `migrate.rs`, `ablate.rs`, `snapshot.rs`, `config.rs`, `git.rs`, `paths.rs`
+  - `rules.rs`, `tasks.rs`, `verify.rs`, `mem.rs`, `migrate.rs`, `ablate.rs`, `snapshot.rs`, `config.rs`, `git.rs`, `paths.rs`
 - `tests/` — real child-process CLI (`tests/cli.rs`) and stdio MCP (`tests/stdio.rs`) integration suites.
 - `npm/` — zero-dependency npm wrapper (`npm/install.js`, `npm/bin/keel.js`, `npm/test.mjs`).
 - `docs/` — standalone VitePress documentation site deployed to GitHub Pages.
@@ -50,6 +50,8 @@ Explain why this invariant exists.
 - `spec.md`: single living document for goals, non-goals, acceptance criteria, and decisions.
 - `research/`: optional persisted notes.
 - Archived tasks live under `.keel/tasks/archive/<id>/`. Task IDs with `..` or absolute paths are rejected.
+- Creation replaces a leading date in the normalized slug with today's date and gives the slug body up to 48 characters. Atomic directory creation still resolves collisions with `-2`, `-3`, and so on.
+- Only a `done` response includes `distillHint`. It recommends an executable verification gate or a path-scoped rule and may list up to three of the top Git hotspots, preferring matches in uncommitted changes and falling back to the latest commit. Git inspection is best effort; the hint is not part of `meta.json`.
 
 ### Verification gates (`.keel/config.yaml`)
 
@@ -83,7 +85,13 @@ Streaming, read-only scan across seven sources:
 - `gemini`: `~/.gemini/tmp/*/chats/*.json`
 - `custom`: directories in `.keel/config.yaml` (`memory.sources`) and `KEEL_MEM_DIRS`
 
-Supports `--scope project | all`: `project` restricts results to sessions matching the active repository path; `all` searches everything while boosting current-project matches.
+`--scope project` restricts results to project matches. Search in `--scope all` adds the same 5-point boost to project hits, including Keel and custom documents. Search selects the highest-scoring turn per session before ranking the bounded top results. Unknown `source` values are errors.
+
+Search ignores obvious search invocations and echoes of its current query in transcripts. CLI `--exclude-session <ID>` (repeatable) and MCP `excludeSession` match a full ID, an ID suffix, or part of a transcript filename stem. Unless `--include-active` / `includeActive` is set, search also excludes transcripts matched by nonempty `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. These filters are search-only; `mem show` still reads the original turns.
+
+### Managed guidance
+
+`init` upserts the Keel block in `AGENTS.md` and an existing `CLAUDE.md`; `init --claude` also creates a missing `CLAUDE.md`. `update` refreshes the Claude file only if it already has the block, including in previews. Edits preserve the surrounding prose and newline style. `doctor` checks both files for malformed, unpaired, or overlapping markers when a Keel block is present, and requires the block in `AGENTS.md`.
 
 ### External SHA-256 snapshots (`src/snapshot.rs`)
 
@@ -91,7 +99,7 @@ Supports `--scope project | all`: `project` restricts results to sessions matchi
 
 1. Rejects symlinks anywhere along workspace or backup paths.
 2. Writes and SHA-256 verifies every backup file before mutating the repository.
-3. Strips managed blocks in `AGENTS.md` / `CLAUDE.md` and Trellis hooks in JSON settings without disturbing unrelated user content.
+3. Ablation strips Keel blocks in `AGENTS.md` and `CLAUDE.md` (removing files that become empty). Migration cleanup preserves Keel blocks while stripping Trellis blocks and Trellis entries in JSON hook settings.
 4. Verifies every path against post-operation hashes before restoring (refusing conflicts unless `--force` is passed).
 
 ### Multi-repo MCP root resolution (`src/mcp_root.rs`)
