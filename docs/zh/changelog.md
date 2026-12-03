@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2.1.0 — 2026-12-03
+
+- **实时会话记忆检索增强**：修复 `--scope all` 下 `keel`/`custom` 文档评分倒挂，统一本仓库加权；按会话去重仅保留最高分代表轮次；跳过 `keel mem search` / `keel_mem_search` 回显（兼容前置 CLI 选项）；新增 `--exclude-session` / `excludeSession`、`--include-active` / `includeActive` 与活跃会话环境变量自动排除；校验无效 `source` 并补全 MCP `enum`。
+- **任务 Slug 日期去重**：`keel task create --slug` 自动剥离前导 `YYYY-MM-DD` 日期前缀后再拼接当天日期，避免双重日期并把完整 48 字符留给正文。
+- **Claude Code 入口支持（`CLAUDE.md`）**：新增 `keel init --claude` 并自动纳管已有 `CLAUDE.md`，同步打通 `keel update` 刷新、`keel doctor` 标记校验与基于 SHA-256 快照的 `keel ablate` / `restore`。
+- **知识蒸馏闭环**：`keel task done` 与 `keel_task_update(done)` 返回不落盘的 `distillHint`（优先匹配未提交变更或 `HEAD` 中命中的前 10 热点文件，最多列出 3 个），并微调托管块引导及时沉淀门禁或规则。
+
 ## 2.0.1 — 2026-11-24
 
 - **Windows 二进制图标与元数据**：通过 `build.rs` 将 `assets/keel.ico`（16–256 多尺寸）与 PE 版本信息内嵌至 `keel.exe`。

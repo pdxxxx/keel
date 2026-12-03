@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0 - 2026-12-03
+
+- Improved `keel mem search` relevance and live-session hygiene: equal project boost for `keel`/`custom` docs in `--scope all`, best-turn-per-session deduplication, command-echo filtering (including leading CLI options), `--exclude-session` / `excludeSession`, `--include-active` / `includeActive`, automatic active-session exclusion via environment variables, and explicit validation + MCP enum for `source`.
+- Deduplicated leading `YYYY-MM-DD` date prefixes in `keel task create --slug` so today's date is prepended once and the full 48-character budget goes to the slug body.
+- Added opt-in Claude Code repository guidance support (`keel init --claude`, automatic adoption of existing `CLAUDE.md`, `keel update` refresh, `keel doctor` marker checks, and transaction-safe `keel ablate` / `restore`).
+- Added an ephemeral `distillHint` to `keel task done` / `keel_task_update(action: "done")` responses (highlighting up to three intersecting top-10 Git hotspots without writing to `meta.json`) and updated the managed guidance block to prompt distilling lessons into gates or rules.
+
 ## 2.0.1 - 2026-11-24
 
 - Embedded `assets/keel.ico` (16–256px) and Windows PE version metadata into `keel.exe` via `build.rs` and `winresource`.

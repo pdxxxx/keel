@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0 — 2026-12-03
+
+- **Live-session memory search**: equalized `--scope all` project boosting across `keel`, `custom`, and transcript sources; deduplicated results to the best turn per session; filtered search command echoes (including leading CLI options); added `--exclude-session` / `excludeSession`, `--include-active` / `includeActive`, and automatic active-session env exclusions; validated `source` with explicit errors and MCP enum metadata.
+- **Task slug normalization**: stripped leading `YYYY-MM-DD` date prefixes in `keel task create --slug` before prepending today's date, preserving the full 48-character slug budget.
+- **Claude Code entry file (`CLAUDE.md`)**: added `keel init --claude` and automatic adoption of existing `CLAUDE.md`, plus `keel update`, `keel doctor`, and SHA-256 snapshot `keel ablate` / `restore` support.
+- **Distillation feedback loop**: added an ephemeral `distillHint` to `keel task done` / `keel_task_update(done)` responses (with up to three intersecting top-10 Git hotspots, never persisted to `meta.json`) and tightened the managed guidance block.
+
 ## 2.0.1 — 2026-11-24
 
 - **Windows executable icon & metadata**: embedded `assets/keel.ico` (16–256px) and PE version metadata into `keel.exe` via `build.rs`.
