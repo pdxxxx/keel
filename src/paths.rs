@@ -279,22 +279,23 @@ mod tests {
     #[test]
     fn keel_ancestor_precedes_nearer_git_file() {
         let temp = tempfile::tempdir().unwrap();
-        let nested = temp.path().join("worktree/deep");
+        let root = canonicalize(temp.path()).unwrap();
+        let nested = root.join("worktree/deep");
         fs::create_dir_all(&nested).unwrap();
         assert_eq!(discover(&nested).unwrap(), nested);
         fs::write(nested.parent().unwrap().join(".git"), "gitdir: elsewhere").unwrap();
         assert_eq!(discover(&nested).unwrap(), nested.parent().unwrap());
-        fs::create_dir(temp.path().join(".keel")).unwrap();
+        fs::create_dir(root.join(".keel")).unwrap();
         assert_eq!(discover(&nested).unwrap(), nested.parent().unwrap());
-        fs::write(temp.path().join(".keel/config.yaml"), "version: 1").unwrap();
-        assert_eq!(discover(&nested).unwrap(), temp.path());
+        fs::write(root.join(".keel/config.yaml"), "version: 1").unwrap();
+        assert_eq!(discover(&nested).unwrap(), root);
         assert_eq!(
             select_root(&nested, true, true).unwrap().path,
             nested.parent().unwrap()
         );
         assert_eq!(
             resolve(&nested, Path::new(".././file")).unwrap(),
-            temp.path().join("worktree/file")
+            root.join("worktree/file")
         );
     }
 

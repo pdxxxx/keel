@@ -573,14 +573,45 @@ mod tests {
     }
 
     #[test]
-    fn parallel_runs_finish_faster_and_preserve_config_order() {
-        let slow = delay(900);
-        let repo = test_repo(&format!(
-            "verify:\n  jobs: 3\n  gates:\n  - {{name: slow, command: '{slow}'}}\n  - {{name: quick, command: 'echo quick'}}\n  - {{name: other, command: '{slow}'}}\n"
+    fn parallel_runs_overlap_and_preserve_config_order() {
+        let rendezvous = |own: &str, peer: &str| {
+            if cfg!(windows) {
+                format!(
+                    "powershell -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '{own}' 'ready'; while (-not (Test-Path -LiteralPath '{peer}')) {{ Start-Sleep -Milliseconds 25 }}\""
+                )
+            } else {
+                format!("printf ready > {own}; while [ ! -f {peer} ]; do sleep 0.025; done")
+            }
+        };
+        let first = rendezvous("first.ready", "second.ready");
+        let second = rendezvous("second.ready", "first.ready");
+        let parallel_repo = test_repo(&format!(
+            "verify:\n  jobs: 2\n  gates:\n  - name: first\n    timeoutMs: 45000\n    command: >-\n      {first}\n  - name: second\n    timeoutMs: 45000\n    command: >-\n      {second}\n"
         ));
-        let parallel = run(repo.path(), &[], false, None, None, None).unwrap();
-        let sequential = run(
-            repo.path(),
+        // Each gate needs the other to start before it can finish. A serial
+        // scheduler deadlocks until the safety timeout, regardless of CPU load.
+        let parallel = run(parallel_repo.path(), &[], false, None, None, None).unwrap();
+        assert!(parallel.passed);
+        assert_eq!(parallel.jobs, 2);
+        assert_eq!(
+            parallel
+                .gates
+                .iter()
+                .map(|gate| gate.name.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"],
+        );
+
+        let check_marker = if cfg!(windows) {
+            "if not exist finished.marker exit /b 1"
+        } else {
+            "test -f finished.marker"
+        };
+        let serial_repo = test_repo(&format!(
+            "verify:\n  jobs: 2\n  gates:\n  - {{name: first, command: 'echo done > finished.marker'}}\n  - {{name: second, command: '{check_marker}'}}\n"
+        ));
+        let serial = run(
+            serial_repo.path(),
             &[],
             false,
             None,
@@ -588,22 +619,14 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(parallel.passed && sequential.passed);
-        assert_eq!(parallel.jobs, 3);
-        assert_eq!(sequential.jobs, 1);
+        assert!(serial.passed);
+        assert_eq!(serial.jobs, 1);
+        assert_eq!(serial.gates.len(), 2);
+        assert_eq!(serial.gates[0].name, "first");
+        assert_eq!(serial.gates[1].name, "second");
         assert!(
-            parallel.wall_ms + 300 < sequential.wall_ms,
-            "parallel {}, sequential {}",
-            parallel.wall_ms,
-            sequential.wall_ms
-        );
-        assert_eq!(
-            parallel
-                .gates
-                .iter()
-                .map(|gate| gate.name.as_str())
-                .collect::<Vec<_>>(),
-            ["slow", "quick", "other"],
+            serial.gates[0].started_at_ms + serial.gates[0].duration_ms
+                <= serial.gates[1].started_at_ms
         );
     }
 

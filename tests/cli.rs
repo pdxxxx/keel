@@ -1095,6 +1095,7 @@ fn snapshot_refuses_unrepresentable_filenames_instead_of_backup_under_an_alias()
     #[cfg(not(target_os = "macos"))]
     use std::os::unix::ffi::OsStringExt;
     let repo = Repo::new();
+    repo.put(".keel/config.yaml", "version: 1\n");
     repo.put(".trellis/sub/name", "keep");
     #[allow(unused_mut)]
     let mut names = vec![std::ffi::OsString::from(r"sub\name")];
@@ -1103,7 +1104,13 @@ fn snapshot_refuses_unrepresentable_filenames_instead_of_backup_under_an_alias()
     for name in names {
         let path = repo.root.join(".trellis").join(name);
         put(&path, "separate");
-        repo.fail(&["migrate", "cleanup", "--state-dir", repo.st()]);
+        let error = repo.fail(&["migrate", "cleanup", "--state-dir", repo.st()]);
+        let expected = if name.to_str().is_some() {
+            "Cannot represent a backslash"
+        } else {
+            "Cannot snapshot a non-UTF-8 filename"
+        };
+        assert!(String::from_utf8_lossy(&error.stderr).contains(expected));
         assert!(!repo.state.exists());
         assert_eq!(repo.read(".trellis/sub/name"), b"keep");
         assert_eq!(fs::read(&path).unwrap(), b"separate");
@@ -1297,6 +1304,7 @@ fn linked_cli_operates_on_arbitrary_repositories_and_skips_partial_checkouts() {
 fn rollback_restores_original_unix_permissions_and_empty_directories() {
     use std::os::unix::fs::PermissionsExt;
     let repo = Repo::new();
+    repo.put(".keel/config.yaml", "version: 1\n");
     repo.put(".trellis/run", "exec");
     let dir = repo.root.join(".trellis/empty");
     fs::create_dir(&dir).unwrap();
