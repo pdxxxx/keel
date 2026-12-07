@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.1.0 - 2026-12-07
+
+- Added read-only `keel context` / `keel_context`, opt-in rule bodies with `rules match --body`, and exact `rules show`.
+- `task link` / `unlink` changes linked repositories without rewriting the task spec. MCP now exposes 15 tools.
+- Added ignored `config.local.yaml` overrides for repo paths and jobs, and additional memory directories; ablate keeps the original local file. Gates accept `env` and `os` for portable execution.
+- Remember sessions across sibling Git worktrees by default, with an opt-out. Attribution uses faster prefiltering, more command fields, and safe local path alias fallback.
+
 ## 3.0.0 - 2026-12-07
 
 - Ctrl-C exits the MCP process after cleaning up active gates; cancelling a request still leaves subsequent requests usable.
@@ -8,7 +15,6 @@
 - Added general repository selection: optional config links, repeatable `--repo`, and path inference; one-hop expansion, canonical deduplication, skipped partial checkouts, and lock-root enforcement.
 - Linked any number of repositories to a single task contract, with cross-repository task lookup and task-driven verification. Rule matching groups absolute paths and evaluates each repository's Git changes independently.
 - Added cross-workspace transcript ownership using structured metadata and tool inputs, and `--scope linked` for memory across selected repositories.
-
 - **Breaking:** Machine output includes `root` and `rootFallback`; former top-level arrays are under `items`. Writes and verification now require a valid repository marker; ambiguous workspaces require an explicit root. Applying ablation requires a Git marker so removing `.keel/` does not leave a root that cannot be restored.
 - MCP supports multi-workspace root refresh, memory adds mixed-language ranking and filters, and gates add bounded parallelism, cancellation, and timing.
 
