@@ -44,12 +44,15 @@ keel doctor
 
 ```sh
 keel rules list
-keel rules match [paths...] [--git | --staged | --base <ref>] [--linked] [--repo <name|path>]... [--no-global]
+keel rules match [paths...] [--git | --staged | --base <ref>] [--linked] [--repo <name|path>]... [--no-global] [--body]
+keel rules show <id>
 keel rules add <id> --summary <text> [--severity invariant|guideline|adr] [--paths <glob...>] [-f]
 keel rules check [--stale] [--strict]
 ```
 
 `check --stale` 告警死路径 glob、超过 80 行的过长规则与超过 5 条的全局规则（`--strict` 遇告警即返回非零退出码）。
+
+`rules match --body`（MCP `includeBody: true`）返回去掉 YAML frontmatter 和首尾空白的规则正文，跨仓分组也适用。省略时保持简短摘要。`rules show <id>` 按精确 ID 返回元数据和正文，找不到或 ID 不唯一时报错。
 
 ## `keel task`
 
@@ -60,9 +63,13 @@ keel task show <id|repo:id> [--linked] [--repo <name|path>]...
 keel task done <id>
 keel task reopen <id>
 keel task archive <id>
+keel task link <id> --repo <name|path> [--repo <name|path>]...
+keel task unlink <id> --repo <name|path> [--repo <name|path>]...
 ```
 
 `create` 用当天日期生成 ID。归一化后的 slug 若已有日期前缀，先剥离，再把正文截到 48 字符；只有日期则回退为 `task`。`done` 返回 `distillHint`，提示如何把本次经验固化成门禁或规则，有交集时附上最多三个 Git 热点路径。归档任务位于 `.keel/tasks/archive/<id>/`，可用 `keel task show archive/<id>` 读取。
+
+`link` 和 `unlink` 都需要至少一个 `--repo`。关联时验证仓库、遵守 MCP 的锁定根，并按规范仓库路径去重。解除关联可按已保存的别名或匹配路径执行，即使本机已没有该检出。二者只更新 `meta.json`，不改用户编辑的 `spec.md`。
 
 ## `keel verify`
 
@@ -75,6 +82,9 @@ keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fa
 `serial: true` 让单个门禁按配置顺序独占执行；同一 `group` 的门禁在一次验证内不会重叠。`--fail-fast` 在发现失败后停止启动新门禁，并取消当前仍运行的其他门禁进程组。取消项标记为 `cancelled: true`、`passed: false`。
 
 结果仍按配置顺序排列，并报告 `jobs`、`wallMs` 和每项的 `startedAtMs`。原有 `paths` 增量筛选（`--git` / `--staged` / `--base`）、门禁 `timeoutMs`（默认 120s，结束该进程组并返回 `exitCode: 124`）以及 `maxOutputChars`（默认 16,000，保留日志末尾）仍适用。
+
+`env` 为单个门禁注入字符串环境变量；键不能为空，且不得含 `=` 或 NUL。`os` 可列 `windows`、`macos`、`linux` 或 `unix`（匹配 macOS 和 Linux）。平台不匹配的门禁列到 `skipped`，不算失败。
+
 ## `keel hotspots`
 
 ```sh
@@ -87,14 +97,24 @@ keel hotspots [--commits <n>] [--limit <n>]
 
 ```sh
 keel mem sources [--source <name>]
-keel mem sessions [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>]
-keel mem search <query> [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>] [--exclude-session <ID>]... [--include-active] [--since <date|duration>] [--role <user|assistant|artifact>] [--per-session <N>]
+keel mem sessions [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>] [--no-worktrees]
+keel mem search <query> [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>] [--exclude-session <ID>]... [--include-active] [--since <date|duration>] [--role <user|assistant|artifact>] [--per-session <N>] [--no-worktrees]
 keel mem show <sessionId> [-n | --limit <count>]
 ```
 
 合法来源为 `keel`（任务和规则）、`claude`、`codex`、`opencode`、`antigravity`、`gemini` 和 `custom`。其他非空值会报错。
 
 每个会话只返回得分最高的一条；默认 `--scope all` 会统一给本仓库命中加权，包括 Keel 与自定义文档。检索跳过搜索命令的回显，并按 `KEEL_MEM_EXCLUDE_SESSION`、`CLAUDE_SESSION_ID`、`CODEX_THREAD_ID` 自动排除会话。`--exclude-session <ID>` 可重复使用，支持完整 ID、ID 后缀或 transcript 文件名 stem 的一部分；`--include-active` 只关闭自动排除。`show` 仍读取原始轮次。
+
+`mem search` 和 `mem sessions` 默认将 Git 兄弟 worktree 计入 transcript 归属，适用于 `project`、`linked` 及 `all` 中的项目加权；不会重复扫描兄弟 worktree 的 Keel 规则和任务。用 `--no-worktrees`（MCP `includeWorktrees: false`）关闭；MCP 启用 `--lock-root` 时，锁定根外的 worktree 不纳入。
+
+## `keel context`
+
+```sh
+keel context [--git | --staged | --base <ref>] [--linked] [--repo <name|path>]... [--no-body] [--sessions <N>] [--hotspots <N>]
+```
+
+只读开局摘要包括 `openTasks`、`changedFiles`、`matchedRules`、`recentSessions`、`hotspots`，以及 `root` / `rootFallback` 和关联仓的跳过信息或警告。默认取工作树变更并带规则正文；`--no-body` 只返回摘要。最近会话和热点默认各 5 条，热点只属于本仓。联动时 `changedFiles` 以 `{root, files}` 分组，`matchedRules` 与 `rules match` 同形。有仓库标记但不在 Git 工作树内，Git 结果为空。无仓库标记时按只读回退返回 `rootFallback: true` 和空集合，不扫描 transcript。
 
 ## `keel migrate`
 
@@ -123,4 +143,4 @@ keel restore [--dry-run] [--force] [--state-dir <dir>]
 keel mcp [--root <path>] [--lock-root]
 ```
 
-启动内置 stdio JSON-RPC 2.0 MCP 服务，暴露全部 13 个工具。
+启动内置 stdio JSON-RPC 2.0 MCP 服务，暴露全部 15 个工具。

@@ -1,6 +1,6 @@
 # Architecture & Formats
 
-Keel is a single pure-Rust executable (`keel`) serving both the CLI and the 13-tool stdio MCP server from one codebase.
+Keel is a single pure-Rust executable (`keel`) serving both the CLI and the 15-tool stdio MCP server from one codebase.
 
 ## Design boundaries
 
@@ -61,6 +61,22 @@ repos:
 
 Tasks with linked repositories keep one authoritative `spec.md` in the owning repository, and optional `repos` references in `meta.json`. A configured alias is stored by name; temporary explicit paths are made relative where possible.
 
+### Private local config
+
+Create `.keel/config.local.yaml` for machine-specific overrides and add it to `.gitignore`.
+
+```yaml
+repos:
+  - name: sdk
+    path: ../sdk-worktree
+verify:
+  jobs: 2
+memory:
+  sources: [../private-exports]
+```
+
+Only `repos`, `verify.jobs` and `memory.sources` are allowed. Repository entries replace paths by matching alias or append new aliases; `jobs` overrides the tracked config; memory sources append with de-duplication. `keel doctor` reports invalid local fields and warns when this file is not ignored in a Git worktree. The local file alone is not a repository marker and cannot bypass `--lock-root`. It stays local: don't commit or archive it. `ablate` and `restore` do not move, archive, or overwrite it.
+
 ### Verification gates (`.keel/config.yaml`)
 
 ```yaml
@@ -81,6 +97,8 @@ memory:
 
 Invalid or unknown config keys are surfaced by `keel doctor` and fail closed before running gates.
 
+`env` injects a per-gate map of string values into the process environment; names cannot be empty or contain `=` or NUL. `os` may list `windows`, `macos`, `linux`, or `unix` (`macos` and `linux`). A gate that does not match the platform is listed in `skipped` and does not count as a failure.
+
 ### Memory search (`src/mem.rs`)
 
 `keel mem search` and `keel_mem_search` read selected source documents in a bounded pool of standard-library threads. Eligible turns contribute term frequencies and lengths, then matching turns receive BM25-style IDF and length-normalized scores with small bonuses for terms close together, exact quoted phrases, and recency. All-scope searches retain the project boost and existing echo/active-session exclusions. Sorting uses stable document and turn tie-breakers; no persistent index, embeddings, or network calls are used.
@@ -90,6 +108,10 @@ Matching starts at words (prefixes are allowed), splits identifiers and paths wh
 Use CLI `--since` (UTC date, RFC 3339, or a duration with one of `s/m/h/d/w`), `--role user|assistant|artifact`, and `--per-session N`; the MCP equivalents are `since`, `role`, and `perSession`. Missing transcript timestamps fall back to the source file modification time. The default remains one result per session.
 
 Linked memory searches the selected repository set and de-duplicates sessions. Project attribution can use session metadata and structured evidence such as a tool's working directory or file paths; simply mentioning a repository in chat does not make it a match. One session is not duplicated for each attributed project.
+
+`mem search` and `mem sessions` include Git sibling worktrees for transcript attribution by default. This affects `project`, `linked`, and project boosting in `all`, without scanning sibling worktrees' Keel rule/task artifacts a second time. Use `--no-worktrees` (MCP `includeWorktrees: false`) to turn off the extension. Worktrees outside an MCP `--lock-root` are always excluded.
+
+`keel_context` defaults to `git: true`, `includeBody: true`, `sessionLimit: 5`, and `hotspotLimit: 5`. Set `git: false` to omit Git changes while retaining global rules. The read-only result includes `openTasks`, `changedFiles`, `matchedRules`, `recentSessions`, and `hotspots`; linked `changedFiles` is grouped as `{root, files}`, while `matchedRules` follows `keel_rules_match`. Hotspots belong to the base repository. Without a repository marker it returns `rootFallback: true` and empty collections, without scanning transcripts. Root metadata uses the same JSON and standard `_meta` convention as the other tools.
 
 ### External SHA-256 snapshots (`ablate` & `migrate cleanup`)
 

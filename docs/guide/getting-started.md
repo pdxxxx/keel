@@ -81,6 +81,8 @@ keel doctor
 
 `keel update` updates only the `AGENTS.md` block, `.keel/rules/index.md`, and `.agents/skills/keel-*` files — it never touches your `.keel/config.yaml`, `.keel/rules/*.md`, or `.keel/tasks/`.
 
+Put private paths, local checkout aliases, and machine-specific parallelism in [local overrides](./architecture), not in tracked `.keel/config.yaml`.
+
 ### Prompt for your coding agent (upgrade to Keel 3.x)
 
 ```text
@@ -94,6 +96,9 @@ Upgrade this repository's Keel setup to the installed Keel 3.x binary (`keel --v
 ```
 
 ## Day-to-day usage
+
+Start a session with `keel context` (or `keel context --linked` for directly associated repositories). It is read-only and includes open tasks, Git changes, relevant rule bodies, recent sessions, and hotspots. When you need just one rule, run `keel rules show <id>`.
+
 
 - **Small edits**: check `keel rules match --git`, make the edit, run `keel verify --git`. No task folder needed.
 - **Multi-step work**: run `keel task create "Refactor session refresh" --slug session-refresh`, keep goals and acceptance criteria in `spec.md`, and `keel task archive <id>` when done.

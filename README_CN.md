@@ -24,7 +24,7 @@
 
 ---
 
-Keel 是一个单文件纯 Rust 可执行程序（约 3.6 MiB），把项目规则、可选任务文档和校验命令以纯文本存在 `.keel/` 下，跨 7 类本地数据源检索历史会话，并通过 stdio MCP 暴露 13 个工具。
+Keel 是一个单文件纯 Rust 可执行程序（约 3.6 MiB），把项目规则、可选任务文档和校验命令以纯文本存在 `.keel/` 下，跨 7 类本地数据源检索历史会话，并通过 stdio MCP 暴露 15 个工具。
 
 它不接管子 Agent 调度，不往编辑器里装私有 Hook，也不绑定特定 AI 工具。
 
@@ -83,16 +83,19 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 | `keel init` | 创建 `.keel/`、探测脚本、安装 5 个标准 skills，更新 `AGENTS.md` 和已有的 `CLAUDE.md`。用 `--claude` 创建缺失的 `CLAUDE.md`，用 `--reset-config` 替换已有配置。 |
 | `keel update` | 刷新托管块和模板，可用 `--dry-run` 预览。 |
 | `keel doctor` | 严格检查 `.keel/config.yaml`、`AGENTS.md` 和 `CLAUDE.md` 的托管标记、`git` 及过期规则。 |
-| `keel rules` | `list`、`match [paths...] [--git \| --staged \| --base <ref>]`、`add <id>`、`check [--stale \| --strict]`。 |
-| `keel task` | `create`、`list`、`show`、`done`、`reopen`、`archive`。任务 ID 用当天日期替换 slug 自带的日期前缀；`done` 提示补门禁或规则，有交集时列出 Git 热点。 |
+| `keel rules` | `list`、`match [paths...] [--body] [--git \| --staged \| --base <ref>]`、`show <id>`、`add <id>`、`check [--stale \| --strict]`。 |
+| `keel task` | `create`、`list`、`show`、`link`、`unlink`、`done`、`reopen`、`archive`。任务 ID 用当天日期替换 slug 自带的日期前缀；`done` 提示补门禁或规则，有交集时列出 Git 热点。 |
 | `keel verify` | 运行 `.keel/config.yaml` 中的门禁（支持 `--gate`、`--git`、`--staged`、`--base <ref>`、`--jobs N\|auto`、`--fail-fast`），自带超时强杀与输出截断。 |
+| `keel context` | 一次只读返回开放任务、当前变更、完整命中规则、相关会话与 Git 热点。 |
 | `keel hotspots` | 按近期改动与 bugfix 频率列出高风险现存文件（`--commits`、`--limit`）。 |
 | `keel mem` | `sources`、`sessions`、`search`、`show`（支持 `--scope project \| linked \| all`），跨 `.keel/`、Claude Code、Codex、OpenCode、Antigravity、Gemini 与自定义目录流式检索。 |
 | `keel migrate` | `scan`、`plan`、`cleanup [--dry-run]`、`rollback`，由外部 SHA-256 快照保护。 |
 | `keel ablate` / `restore` | 临时移出 Keel 文件及两份入口文件里的托管块，随后逐字节恢复。 |
-| `keel mcp` | 启动 stdio MCP 服务（13 个工具，支持按次 `root` 切换多仓库与 `--lock-root`）。 |
+| `keel mcp` | 启动 stdio MCP 服务（15 个工具，支持按次 `root` 切换多仓库与 `--lock-root`）。 |
 
 `keel mem search` 支持中英文词边界、标识符和引号短语，默认每会话返回一条，可用 `--per-session`、`--since`、`--role` 调整；`--scope all` 给所有本仓库命中统一加权。查 `.keel/` 下的任务和规则用 `--source keel`，无效来源会报错。检索会跳过命令回显，并根据 `KEEL_MEM_EXCLUDE_SESSION`、`CLAUDE_SESSION_ID`、`CODEX_THREAD_ID` 排除当前会话。用 `--include-active` 关闭自动排除，用可重复的 `--exclude-session <ID>` 手动排除。查看会话原文用 `keel mem show <ID>`。
+
+新会话可先运行 `keel context`。门禁可配置 `env` 和 `os`；机器专属的仓库路径、并发度、记忆目录放在 `.keel/config.local.yaml`，并加入 `.gitignore`。项目记忆默认包含同一仓库的其他 Git worktree 会话，不重复读取它们的规则或任务；用 `--no-worktrees` 仅看当前检出。
 
 ## 跨仓库使用
 
@@ -109,7 +112,7 @@ keel -C app mem search "接口变更计划" --scope linked
 
 ## MCP 接入
 
-单个常驻 `keel mcp` 进程即可安全服务多个仓库（完美适配 MCP 聚合服务）。全部 13 个工具均支持最高优先级可选参数 `root`。
+单个常驻 `keel mcp` 进程即可安全服务多个仓库（完美适配 MCP 聚合服务）。全部 15 个工具均支持最高优先级可选参数 `root`。
 
 **Codex CLI 全局安装**
 
@@ -135,11 +138,11 @@ codex mcp add keel -- keel mcp
 `keel_mem_search` 支持 `excludeSession` 和 `includeActive`；`keel_task_update` 的 `action: "done"` 响应包含 `distillHint`，不会写进 `meta.json`。
 
 <details>
-<summary>暴露的 MCP 工具（13 个）</summary>
+<summary>暴露的 MCP 工具（15 个）</summary>
 
-- `keel_rules_list` · `keel_rules_match` · `keel_rules_add` · `keel_rules_check`
+- `keel_rules_list` · `keel_rules_match` · `keel_rules_show` · `keel_rules_add` · `keel_rules_check`
 - `keel_task_list` · `keel_task_create` · `keel_task_show` · `keel_task_update`
-- `keel_verify` · `keel_hotspots`
+- `keel_verify` · `keel_hotspots` · `keel_context`
 - `keel_mem_search` · `keel_mem_sessions` · `keel_mem_show`
 
 </details>

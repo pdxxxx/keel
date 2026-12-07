@@ -61,6 +61,22 @@ repos:
 
 跨仓任务仍在所属仓保存唯一的 `spec.md`，并在 `meta.json` 可选记录 `repos`。配置别名保存为名称，临时显式路径尽可能保存为相对路径。
 
+### 本机私有配置
+
+把本机覆盖写入 `.keel/config.local.yaml`，并加入 `.gitignore`。
+
+```yaml
+repos:
+  - name: sdk
+    path: ../sdk-worktree
+verify:
+  jobs: 2
+memory:
+  sources: [../private-exports]
+```
+
+只允许 `repos`、`verify.jobs` 和 `memory.sources`。同名仓库覆盖路径，新别名追加；并发度覆盖项目配置；记忆目录追加去重。`keel doctor` 会报告非法字段，并在 Git 工作树未忽略该文件时发出警告。只有本机配置不是仓库根标记，也不能绕过 `--lock-root`。它只留本机，不提交、不归档；`ablate` 和 `restore` 不迁移、归档或覆盖它。
+
 ### 校验门禁（`.keel/config.yaml`）
 
 ```yaml
@@ -81,6 +97,8 @@ memory:
 
 非法字段或类型错误会由 `keel doctor` 报出，并在执行门禁前 fail-closed 拦截。
 
+`env` 为单个门禁注入字符串环境变量；键不能为空，且不得含 `=` 或 NUL。`os` 可列 `windows`、`macos`、`linux` 或 `unix`（匹配 macOS 和 Linux）。平台不匹配的门禁列到 `skipped`，不算失败。
+
 ### 记忆检索（`src/mem.rs`）
 
 `keel mem search` 与 `keel_mem_search` 使用有界的标准库线程池扫描指定来源。符合筛选条件的对话轮次提供词频和长度统计；命中轮次按包含 IDF 和长度归一化的 BM25 风格打分，再为词语邻近、带引号短语精确命中和最近内容少量加分。全局搜索保留项目内加权，并沿用原有的搜索回声和活跃会话排除策略；结果按文件和轮次稳定排序。不建立持久索引，不使用向量、嵌入模型或网络。
@@ -90,6 +108,10 @@ memory:
 CLI 提供 `--since`（UTC 日期、RFC 3339 或以 `s/m/h/d/w` 为单一单位的时长）、`--role user|assistant|artifact` 和 `--per-session N`；MCP 对应字段为 `since`、`role`、`perSession`。缺少轮次时间戳时使用源文件修改时间。每个会话默认仍只返回一条。
 
 联动检索对目标仓库集合统一查找并去重，可用会话头信息和结构化的路径、工作目录或工具活动证据确定项目归属。它不会把普通对话提到一个路径自动当成执行证据，也不把每个归属复制成一条会话。
+
+`mem search` 和 `mem sessions` 默认将 Git 兄弟 worktree 计入 transcript 归属，适用于 `project`、`linked` 及 `all` 中的项目加权；不会重复扫描兄弟 worktree 的 Keel 规则和任务。用 `--no-worktrees`（MCP `includeWorktrees: false`）关闭；MCP 启用 `--lock-root` 时，锁定根外的 worktree 不纳入。
+
+`keel_context` 默认 `git: true`、`includeBody: true`、`sessionLimit: 5`、`hotspotLimit: 5`。用 `git: false` 关闭 Git 变更但保留全局规则。只读结果含 `openTasks`、`changedFiles`、`matchedRules`、`recentSessions`、`hotspots`；联动时 `changedFiles` 是 `{root, files}` 分组，`matchedRules` 与 `keel_rules_match` 同形。热点属于本仓。没有仓库标记时返回 `rootFallback: true` 及空集合，不扫描 transcript。根目录元数据沿用 JSON 正文和标准 `_meta`。
 
 ### 外部 SHA-256 快照（`ablate` 与 `migrate cleanup`）
 

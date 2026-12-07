@@ -30,6 +30,10 @@ Use `keel verify --git` during development so only gates matching changed files 
 
 For an interface shared by separate repositories, register only recurring dependencies under top-level `repos` and keep each repo's gates in its own config. Use `keel verify --linked --git` for local cross-repo changes, or `keel verify --task <id>` for a shared acceptance contract. Use `--repo <path>` to include extra local worktrees without changing the checked-in config.
 
+`env` injects a per-gate map of string values into the process environment; names cannot be empty or contain `=` or NUL. `os` may list `windows`, `macos`, `linux`, or `unix` (`macos` and `linux`). A gate that does not match the platform is listed in `skipped` and does not count as a failure.
+
+Use [local config overrides](./architecture) for machine-specific parallelism or private directories, not shared config or archives.
+
 ### 2. Mine real traps with `keel hotspots`
 
 ```sh

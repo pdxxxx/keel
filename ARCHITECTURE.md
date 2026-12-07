@@ -16,9 +16,10 @@ Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity
 
 - `Cargo.toml`, `src/` — single Rust crate producing `keel`:
   - `main.rs` / `cli.rs` — CLI parser (`-C/--root`, `--json`, clean single-line `stderr` diagnostics)
-  - `mcp.rs` & `mcp_root.rs` — stdio JSON-RPC 2.0 MCP server (`2024-11-05`, 13 tools, per-call `root`, `initialize` `rootUri`/`workspaceFolders`, homeless-cwd write guard, `--lock-root`)
+  - `mcp.rs` & `mcp_root.rs` — stdio JSON-RPC 2.0 MCP server (`2024-11-05`, 15 tools, per-call `root`, `initialize` `rootUri`/`workspaceFolders`, homeless-cwd write guard, `--lock-root`)
   - `init.rs` & `doctor.rs` — non-destructive `init`, template-only `update`, strict config & marker `doctor`
   - `repos.rs` & `linked.rs` — canonical, bounded one-hop repository selection shared by CLI and MCP
+  - `context.rs` — read-only aggregation of tasks, changes, body-aware rules, project memory, and current-root hotspots
   - `rules.rs`, `tasks.rs`, `verify.rs`, `mem.rs`, `migrate.rs`, `ablate.rs`, `snapshot.rs`, `config.rs`, `git.rs`, `paths.rs`
 - `tests/` — real child-process CLI (`tests/cli.rs`) and stdio MCP (`tests/stdio.rs`) integration suites.
 - `npm/` — zero-dependency npm wrapper (`npm/install.js`, `npm/bin/keel.js`, `npm/test.mjs`).
@@ -41,6 +42,7 @@ Explain why this invariant exists.
 ```
 
 - `severity`: `invariant`, `guideline`, or `adr` (defaults to `guideline`).
+- `rules show` returns the exact rule with its trimmed Markdown body; ordinary matching omits `body` unless requested.
 - `paths`: POSIX globs (`*`, `**`, `**/`, `?`). Empty or omitted means global.
 - Frontmatter starts with `---` on line 1 and closes only on a standalone `---` line (LF, CRLF, or EOF).
 - `keel rules check --stale` warns on dead path globs, rules over 80 lines, and more than 5 global rules (`--strict` fails on warnings).
@@ -77,6 +79,8 @@ repos:
 - `jobs` bounds scheduling. `serial: true` is exclusive; a named `group` prevents overlapping gates from that group within a run. Fail-fast and cancellation stop only process trees owned by the run; output order follows configuration.
 - `timeoutMs` defaults to `120000` (`0` disables timeout). Timed-out gates terminate their process tree and report `exitCode: 124` with `timedOut: true`.
 - `maxOutputChars` defaults to `16000` (`0` disables truncation). Oversized logs keep the tail (preserving error summaries) with a truncation header.
+- `env` injects a string-to-string map into the child process. `os` restricts a gate to Windows, macOS, Linux, and/or Unix (Linux and macOS); an excluded gate is skipped, not failed.
+- `.keel/config.local.yaml` may override repo paths by name, override jobs, and append deduplicated memory directories. It is not a root marker, should be Git-ignored, and is never archived by ablation.
 - Invalid or unknown keys in `.keel/config.yaml` are caught by `keel doctor` and fail closed before gates run.
 
 ### Memory (`src/mem.rs`)
@@ -91,7 +95,7 @@ Streaming, read-only scan across seven sources:
 - `gemini`: `~/.gemini/tmp/*/chats/*.json`
 - `custom`: directories in `.keel/config.yaml` (`memory.sources`) and `KEEL_MEM_DIRS`
 
-`--scope project` restricts results to the current repository. `--scope linked` combines direct links and temporary selections, reads each selected repository's Keel artifacts, and includes a transcript if its metadata or structured tool inputs identify any selected repository. A transcript can belong to several repositories; ordinary prose, tool outputs, and memory-search echoes do not affect ownership. Search in `--scope all` adds the same 5-point boost to project hits, including Keel and custom documents. Search tokenizes mixed-language text and ranks with BM25-style statistics, phrase/proximity and recency bonuses. Search selects the highest-scoring turn per session by default; `--per-session` permits more results. Unknown `source` values are errors.
+`--scope project` restricts results to the current repository. `--scope linked` combines direct links and temporary selections, reads each selected repository's Keel artifacts, and includes a transcript if its metadata or structured tool inputs identify any selected repository. A transcript can belong to several repositories; ordinary prose, tool outputs, and memory-search echoes do not affect ownership. Sibling Git worktree roots extend transcript ownership and boosting by default, including linked scopes, without adding sibling artifacts. The opt-out is `--no-worktrees` / `includeWorktrees: false`. Search in `--scope all` adds the same 5-point boost to project hits, including Keel and custom documents. Search tokenizes mixed-language text and ranks with BM25-style statistics, phrase/proximity and recency bonuses. Search selects the highest-scoring turn per session by default; `--per-session` permits more results. Unknown `source` values are errors.
 
 Search ignores obvious search invocations and echoes of its current query in transcripts. CLI `--exclude-session <ID>` (repeatable) and MCP `excludeSession` match a full ID, an ID suffix, or part of a transcript filename stem. Unless `--include-active` / `includeActive` is set, search also excludes transcripts matched by nonempty `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. These filters are search-only; `mem show` still reads the original turns.
 

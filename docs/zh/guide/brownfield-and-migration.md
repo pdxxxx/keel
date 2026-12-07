@@ -30,6 +30,10 @@ verify:
 
 如果接口由独立仓库共享，只在顶层 `repos` 注册经常一起改动的仓库，各仓门禁仍留在自己的配置。日常跨仓改动可跑 `keel verify --linked --git`，或用 `keel verify --task <id>` 执行同一份任务验收。临时加入其他工作树用 `--repo <路径>`，不必修改提交到 Git 的配置。
 
+`env` 为单个门禁注入字符串环境变量；键不能为空，且不得含 `=` 或 NUL。`os` 可列 `windows`、`macos`、`linux` 或 `unix`（匹配 macOS 和 Linux）。平台不匹配的门禁列到 `skipped`，不算失败。
+
+本机并发或私人目录用 [本机覆盖配置](./architecture)，不要放进团队共享配置或归档。
+
 ### 2. 用 `keel hotspots` 从 Git 历史挖真坑
 
 ```sh

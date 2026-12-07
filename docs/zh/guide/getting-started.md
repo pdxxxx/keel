@@ -83,6 +83,8 @@ keel doctor
 
 `keel update` 只安全刷新 `AGENTS.md` 托管块、`.keel/rules/index.md` 和 `.agents/skills/keel-*`，绝不修改你的 `.keel/config.yaml`、规则或任务。
 
+私有路径、本机仓库别名或并发度请用 [本机覆盖配置](./architecture)，不要提交 `.keel/config.local.yaml`。
+
 ### 交给 AI 一键升级（已有 Keel 项目 → 3.x）
 
 ```text
@@ -96,6 +98,9 @@ keel doctor
 ```
 
 ## 日常怎么用
+
+开局可用 `keel context`，需要直接关联仓时用 `keel context --linked`。它只读汇总开放任务、Git 变更、命中规则的正文、最近会话和热点。只想看一条完整规则时用 `keel rules show <id>`。
+
 
 - **小改动**：改前跑 `keel rules match --git`，改完跑 `keel verify --git`，不需要建任务目录。
 - **跨会话复杂任务**：`keel task create "Refactor session refresh" --slug session-refresh`，在单份 `spec.md` 里维护目标和验收标准，完成后 `keel task archive <id>`。

@@ -1,6 +1,6 @@
 # MCP Server
 
-`keel mcp` runs directly inside the single Rust `keel` binary over stdio JSON-RPC 2.0 (`protocolVersion: "2024-11-05"`), exposing **13 tools** with zero external runtime dependencies.
+`keel mcp` runs directly inside the single Rust `keel` binary over stdio JSON-RPC 2.0 (`protocolVersion: "2024-11-05"`), exposing **15 tools** with zero external runtime dependencies.
 
 ## Multi-repo & MCP aggregator support
 
@@ -14,25 +14,35 @@ Discovery recognizes `.keel/config.yaml` or `.git`, stops at HOME, filesystem ro
 
 The tool's JSON text payload retains `root` and `rootFallback`; former arrays are in `items`. The outer MCP tool result exposes those fields only inside its standard `_meta` object (for example, `"_meta": {"root": "/path/to/project", "rootFallback": false}`). If root resolution fails, the tool error returns `"_meta": {"root": null}`. Cancel verification with `notifications/cancelled`; only the gate process trees started for that verification are stopped.
 
-## Exposed tools (13)
+## Exposed tools (15)
 
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
 | `keel_rules_list` | `{ root? }` | List all rules under `.keel/rules/` |
-| `keel_rules_match` | `{ paths?, git?, includeLinked?, repos?, includeGlobal?, root? }` | Pull rules matching paths or current git diff |
+| `keel_rules_match` | `{ paths?, git?, includeLinked?, repos?, includeGlobal?, includeBody?, root? }` | Pull rules matching paths or current git diff |
+| `keel_rules_show` | `{ id, root? }` | Read rule metadata and body by exact ID |
 | `keel_rules_add` | `{ id, summary, severity?, paths?, body?, force?, root? }` | Add a scoped invariant, guideline, or ADR |
 | `keel_rules_check` | `{ stale?, root? }` | Validate frontmatter/IDs and optionally flag stale/long rules |
 | `keel_task_list` | `{ status?, includeArchived?, includeLinked?, repos?, root? }` | List active (and optionally archived) tasks |
 | `keel_task_create` | `{ title, slug?, repos?, root? }` | Create task directory with `meta.json` and `spec.md` |
 | `keel_task_show` | `{ id, includeLinked?, repos?, root? }` | Read task metadata and full `spec.md` |
-| `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive", root? }` | Update or archive a task; `done` returns `distillHint` |
+| `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive"\|"link"\|"unlink", repos?, root? }` | Update or archive a task; `done` returns `distillHint` |
 | `keel_verify` | `{ gates?, git?, staged?, base?, failFast?, jobs?, linked?, repos?, task?, root? }` | Run configured gates with timeout and output-cap protection |
+| `keel_context` | `{ git?, includeLinked?, repos?, includeBody?, sessionLimit?, hotspotLimit?, root? }` | Read an agent's startup summary |
 | `keel_hotspots` | `{ commits?, limit?, root? }` | Rank existing files by recent bugfix churn |
-| `keel_mem_search` | `{ query, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, root? }` | Find the best match per session across 7 local sources |
-| `keel_mem_sessions` | `{ source?, scope?, repos?, limit?, root? }` | List recent local sessions sorted by mtime |
+| `keel_mem_search` | `{ query, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, includeWorktrees?, root? }` | Find the best match per session across 7 local sources |
+| `keel_mem_sessions` | `{ source?, scope?, repos?, limit?, includeWorktrees?, root? }` | List recent local sessions sorted by mtime |
 | `keel_mem_show` | `{ sessionId, limit?, root? }` | Read turns from a specific memory session |
 
 For search and session listing, `source: "keel"` selects `.keel/` tasks and rules. An unknown source returns a tool error. In search, `excludeSession` matches a full session ID, its suffix, or part of a transcript filename stem. `includeActive: true` ignores the MCP process's `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, and `CODEX_THREAD_ID` environment variables without overriding `excludeSession`.
+
+`rules match --body` (MCP `includeBody: true`) adds the trimmed rule text after the YAML frontmatter, including in multi-repository groups. Omit it to keep the existing compact summaries. `rules show <id>` always returns metadata and body for an exact ID; missing or ambiguous IDs fail.
+
+MCP `keel_task_update` actions `link` and `unlink` require a nonempty `repos` array. Link validates the target repository, respects the MCP root lock, and de-duplicates aliases and paths by canonical repository. Unlink accepts a saved alias or matching path even if the checkout is gone. Both update `meta.json` only, not the editable `spec.md`.
+
+`mem search` and `mem sessions` include Git sibling worktrees for transcript attribution by default. This affects `project`, `linked`, and project boosting in `all`, without scanning sibling worktrees' Keel rule/task artifacts a second time. Use `--no-worktrees` (MCP `includeWorktrees: false`) to turn off the extension. Worktrees outside an MCP `--lock-root` are always excluded.
+
+`keel_context` defaults to `git: true`, `includeBody: true`, `sessionLimit: 5`, and `hotspotLimit: 5`. Set `git: false` to omit Git changes while retaining global rules. The read-only result includes `openTasks`, `changedFiles`, `matchedRules`, `recentSessions`, and `hotspots`; linked `changedFiles` is grouped as `{root, files}`, while `matchedRules` follows `keel_rules_match`. Hotspots belong to the base repository. Without a repository marker it returns `rootFallback: true` and empty collections, without scanning transcripts. Root metadata uses the same JSON and standard `_meta` convention as the other tools.
 
 ## Client configuration
 
