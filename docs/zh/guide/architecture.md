@@ -66,6 +66,14 @@ memory:
 
 非法字段或类型错误会由 `keel doctor` 报出，并在执行门禁前 fail-closed 拦截。
 
+### 记忆检索（`src/mem.rs`）
+
+`keel mem search` 与 `keel_mem_search` 使用有界的标准库线程池扫描指定来源。符合筛选条件的对话轮次提供词频和长度统计；命中轮次按包含 IDF 和长度归一化的 BM25 风格打分，再为词语邻近、带引号短语精确命中和最近内容少量加分。全局搜索保留项目内加权，并沿用原有的搜索回声和活跃会话排除策略；结果按文件和轮次稳定排序。不建立持久索引，不使用向量、嵌入模型或网络。
+
+检索从词边界开始匹配（可用前缀），拆分标识符和路径的同时保留整个词，并使用重叠的 CJK 双字片段。摘要以命中密集处为中心、移除 Markdown 转义、解码常见及数字 HTML 实体并合并空白。JSON 的 `score` 仍是数值，但不能和旧版线性分数直接比较；`matches` 是清洗后的 `snippet` 中的 UTF-8 字节区间 `[start, end)`。
+
+CLI 提供 `--since`（UTC 日期、RFC 3339 或以 `s/m/h/d/w` 为单一单位的时长）、`--role user|assistant|artifact` 和 `--per-session N`；MCP 对应字段为 `since`、`role`、`perSession`。缺少轮次时间戳时使用源文件修改时间。每个会话默认仍只返回一条。
+
 ### 外部 SHA-256 快照（`ablate` 与 `migrate cleanup`）
 
 `keel ablate`（`~/.keel-ablate/<repo-hash>/`）与 `keel migrate cleanup`（`~/.keel-migrate/<repo-hash>/`）共用同一套快照引擎：

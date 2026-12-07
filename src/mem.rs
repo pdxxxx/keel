@@ -3,14 +3,13 @@ use crate::paths::{ascii_slug, display, js_whitespace, relative, resolve, trim};
 use anyhow::{Result, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{
-    Deserialize, Serialize, Serializer,
+    Deserialize, Serialize,
     de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::env;
 use std::fmt;
 use std::fs::File;
@@ -872,176 +871,374 @@ pub(crate) fn show(root: &Path, id: &str, limit: usize) -> Result<Detail> {
     found.ok_or_else(|| anyhow::anyhow!("Memory session not found: {id}"))
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-struct Score(u16);
+#[derive(Clone, Debug, PartialEq)]
+struct MatchStats {
+    counts: Vec<usize>,
+    length: usize,
+    phrases: usize,
+    proximity: f64,
+    center: usize,
+}
 
-impl Serialize for Score {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.0.is_multiple_of(100) {
-            serializer.serialize_u16(self.0 / 100)
-        } else {
-            serializer.serialize_f64(f64::from(self.0) / 100.0)
+fn cjk(ch: char) -> bool {
+    matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' |
+        '\u{ac00}'..='\u{d7a3}' | '\u{20000}'..='\u{3134f}')
+}
+
+fn ascii_tokens(text: &str, mut emit: impl FnMut(usize, &str)) -> usize {
+    let bytes = text.as_bytes();
+    let mut length = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
         }
-    }
-}
-
-fn rank(lower: &str, terms: &[&str]) -> Option<(Score, usize)> {
-    let mut first = usize::MAX;
-    let mut covered = 0;
-    let mut occurrences = 0;
-    for term in terms {
-        let mut matches = lower.match_indices(term);
-        if let Some((offset, _)) = matches.next() {
-            first = first.min(offset);
-            covered += 1;
-            if occurrences < 10 {
-                occurrences += 1;
-                occurrences += matches.take(10 - occurrences).count();
-            }
-        }
-    }
-    (covered != 0).then(|| (score(covered, terms.len(), occurrences), first))
-}
-
-fn score(covered: usize, terms: usize, occurrences: usize) -> Score {
-    Score(
-        ((covered as f64 / terms as f64 * 10.0 + occurrences.min(10) as f64 * 0.5) * 100.0).round()
-            as u16,
-    )
-}
-
-fn artifact_hit(path: &Path, terms: &[&str]) -> Option<(Score, String)> {
-    let mut file = File::open(path).ok()?;
-    let mut counts = vec![0usize; terms.len()];
-    let mut offsets = vec![0usize; terms.len()];
-    let overlap = terms.iter().map(|s| s.len()).max()?;
-    let mut carry = String::new();
-    let mut history: VecDeque<char> = VecDeque::new();
-    let mut excerpt: Vec<char> = Vec::new();
-    let mut prefix = false;
-    let mut after = 0;
-    let mut has_match = false;
-    let mut started = false;
-    let mut nonwhite_end = 0usize;
-    let mut position = 0usize;
-    let mut consumed = 0usize;
-    text_chunks(&mut file, |chunk| {
-        let text = if started {
-            chunk
-        } else {
-            chunk.trim_start_matches(js_whitespace)
-        };
-        started |= !text.is_empty();
-        let lower = text.to_lowercase();
-        let mut window = std::mem::take(&mut carry);
-        let base = consumed - window.len();
-        window.push_str(&lower);
-        let mut first = None;
-        for (index, term) in terms.iter().enumerate() {
-            if counts[index] >= 10 {
+        let start = i;
+        let mut split = i;
+        i += 1;
+        while i < bytes.len() {
+            let current = bytes[i];
+            let next = bytes.get(i + 1);
+            if matches!(current, b'_' | b'-' | b'/' | b'\\')
+                && next.is_some_and(u8::is_ascii_alphanumeric)
+            {
+                emit(split, &text[split..i]);
+                length += 1;
+                split = i + 1;
+                i += 2;
                 continue;
             }
-            let start = offsets[index].saturating_sub(base);
-            for (offset, _) in window[start..].match_indices(term) {
-                let offset = start + offset;
-                let end = base + offset + term.len();
-                if end <= consumed {
-                    continue;
-                }
-                first = Some(first.map_or(offset, |earliest: usize| earliest.min(offset)));
-                counts[index] += 1;
-                offsets[index] = end;
-                if counts[index] == 10 {
-                    break;
-                }
+            if !current.is_ascii_alphanumeric() {
+                break;
             }
+            if current.is_ascii_uppercase()
+                && (!bytes[i - 1].is_ascii_uppercase() || next.is_some_and(u8::is_ascii_lowercase))
+            {
+                emit(split, &text[split..i]);
+                split = i;
+                length += 1;
+            }
+            i += 1;
         }
-        let units: Vec<char> = text.chars().collect();
-        if !has_match && let Some(offset) = first {
-            let center = history
-                .len()
-                .saturating_add(window[..offset].chars().count())
-                .saturating_sub(window[..consumed - base].chars().count());
-            let mut buffer: Vec<_> = history.iter().copied().collect();
-            buffer.extend(&units);
-            let start = center.saturating_sub(120).min(buffer.len());
-            prefix = position - history.len() + start > 0;
-            after = position - history.len() + center + 120;
-            excerpt.extend_from_slice(&buffer[start..(center + 120).min(buffer.len())]);
-            has_match = true;
-        } else if has_match && position < after {
-            excerpt.extend(units.iter().take(after - position));
+        emit(split, &text[split..i]);
+        if split != start {
+            emit(start, &text[start..i]);
         }
-        if !has_match {
-            history.extend(&units);
-            let excess = history.len().saturating_sub(overlap.saturating_add(120));
-            history.drain(..excess);
-        }
-        let last = text.trim_end_matches(js_whitespace);
-        if !last.is_empty() {
-            nonwhite_end = position + last.chars().count();
-        }
-        position += units.len();
-        consumed += lower.len();
-        let mut start = window.len().saturating_sub(overlap);
-        while !window.is_char_boundary(start) {
-            start += 1;
-        }
-        carry = window[start..].to_owned();
-    })
-    .ok()?;
-    if !has_match {
-        return None;
+        length += 1;
     }
-    let mut text = excerpt
-        .iter()
-        .collect::<String>()
-        .split(js_whitespace)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if prefix {
-        text.insert_str(0, "...");
-    }
-    if nonwhite_end > after {
-        text.push_str("...");
-    }
-    Some((
-        score(
-            counts.iter().filter(|n| **n != 0).count(),
-            terms.len(),
-            counts.iter().sum(),
-        ),
-        text,
-    ))
+    length
 }
 
-fn snippet(text: &str, lower: &str, first: usize) -> String {
-    let center = lower[..first].chars().count();
-    let start = center.saturating_sub(120);
-    let mut units = text.chars().skip(start);
-    let mut excerpt = String::new();
-    if start > 0 {
-        excerpt.push_str("...");
+fn tokens(text: &str, mut emit: impl FnMut(usize, &str)) -> usize {
+    if text.is_ascii() {
+        return ascii_tokens(text, emit);
     }
-    let mut in_text = false;
-    let mut pending_space = false;
-    for unit in units.by_ref().take(center + 120 - start) {
-        if js_whitespace(unit) {
-            pending_space = in_text;
-        } else {
-            if pending_space {
-                excerpt.push(' ');
+    let units: Vec<_> = text.char_indices().collect();
+    let end = |i: usize| units.get(i).map_or(text.len(), |&(offset, _)| offset);
+    let mut i = 0;
+    let mut length = 0;
+    while i < units.len() {
+        let (_, ch) = units[i];
+        if cjk(ch) {
+            let next = i + 1;
+            if units.get(next).is_some_and(|&(_, next)| cjk(next)) {
+                emit(end(i), &text[end(i)..end(i + 2)]);
+            } else if i == 0 || !cjk(units[i - 1].1) {
+                emit(end(i), &text[end(i)..end(next)]);
             }
-            pending_space = false;
-            in_text = true;
-            excerpt.push(unit);
+            i = next;
+            length += 1;
+        } else if ch.is_alphanumeric() {
+            let start = i;
+            let mut split = i;
+            i += 1;
+            while i < units.len() {
+                let (_, current) = units[i];
+                if matches!(current, '_' | '-' | '/' | '\\')
+                    && units
+                        .get(i + 1)
+                        .is_some_and(|&(_, next)| next.is_alphanumeric() && !cjk(next))
+                {
+                    emit(end(split), &text[end(split)..end(i)]);
+                    length += 1;
+                    i += 1;
+                    split = i;
+                    i += 1;
+                    continue;
+                }
+                if !current.is_alphanumeric() || cjk(current) {
+                    break;
+                }
+                let previous = units[i - 1].1;
+                let acronym = previous.is_uppercase()
+                    && units
+                        .get(i + 1)
+                        .is_some_and(|&(_, next)| next.is_lowercase());
+                if current.is_uppercase()
+                    && (previous.is_lowercase() || previous.is_numeric() || acronym)
+                {
+                    emit(end(split), &text[end(split)..end(i)]);
+                    split = i;
+                    length += 1;
+                }
+                i += 1;
+            }
+            emit(end(split), &text[end(split)..end(i)]);
+            if split != start {
+                emit(end(start), &text[end(start)..end(i)]);
+            }
+            length += 1;
+        } else {
+            i += 1;
         }
     }
-    if units.next().is_some() {
-        excerpt.push_str("...");
+    length
+}
+
+#[derive(Default)]
+struct Query {
+    terms: Vec<String>,
+    phrases: Vec<String>,
+}
+
+fn add_terms(text: &str, query: &mut Query) {
+    tokens(text, |_, term| {
+        let term = term.to_lowercase();
+        if !query.terms.contains(&term) {
+            query.terms.push(term);
+        }
+    });
+}
+
+fn parse_query(text: &str) -> Query {
+    let mut query = Query::default();
+    for (index, section) in text.split('"').enumerate() {
+        if index % 2 == 0 {
+            add_terms(section, &mut query);
+        } else {
+            let phrase = trim(section);
+            if !phrase.is_empty() {
+                query.phrases.push(phrase.to_lowercase());
+            }
+        }
     }
-    excerpt
+    query
+}
+
+fn phrase_boundary(text: &str, offset: usize, phrase: &str) -> bool {
+    let word = |ch: char| ch.is_alphanumeric() && !cjk(ch);
+    let leading = phrase.chars().next().is_some_and(word);
+    let trailing = phrase.chars().next_back().is_some_and(word);
+    (!leading || !text[..offset].chars().next_back().is_some_and(word))
+        && (!trailing
+            || !text[offset + phrase.len()..]
+                .chars()
+                .next()
+                .is_some_and(word))
+}
+
+fn analyze(text: &str, query: &Query) -> MatchStats {
+    let mut occurrences = Vec::new();
+    let mut counts = vec![0; query.terms.len() + query.phrases.len()];
+    let mut phrases = 0;
+    let length = tokens(text, |offset, token| {
+        let lower = if token.is_ascii() && !token.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Borrowed(token)
+        } else {
+            Cow::Owned(token.to_lowercase())
+        };
+        for (index, term) in query.terms.iter().enumerate() {
+            if lower.starts_with(term) && counts[index] < 24 {
+                counts[index] += 1;
+                occurrences.push((offset, index));
+            }
+        }
+    });
+    if !query.phrases.is_empty() {
+        let lower = text.to_lowercase();
+        // Lowercasing may grow a scalar; translate a match offset by its scalar position.
+        for (index, phrase) in query.phrases.iter().enumerate() {
+            for (offset, _) in lower
+                .match_indices(phrase)
+                .filter(|(offset, _)| phrase_boundary(&lower, *offset, phrase))
+                .take(24)
+            {
+                let slot = query.terms.len() + index;
+                counts[slot] += 1;
+                phrases += 1;
+                let offset = text
+                    .char_indices()
+                    .nth(lower[..offset].chars().count())
+                    .map_or(0, |(n, _)| n);
+                occurrences.push((offset, slot));
+            }
+        }
+    }
+    occurrences.sort_unstable();
+    let mut active = vec![0usize; counts.len()];
+    let (mut left, mut distinct, mut best, mut width, mut center) = (0, 0, 0usize, usize::MAX, 0);
+    for &(offset, index) in &occurrences {
+        if active[index] == 0 {
+            distinct += 1;
+        }
+        active[index] += 1;
+        while offset - occurrences[left].0 > 140
+            || (left < occurrences.len() && active[occurrences[left].1] > 1)
+        {
+            let old = occurrences[left].1;
+            active[old] -= 1;
+            if active[old] == 0 {
+                distinct -= 1;
+            }
+            left += 1;
+        }
+        let span = offset - occurrences[left].0;
+        if distinct > best || (distinct == best && span < width) {
+            best = distinct;
+            width = span;
+            center = occurrences[left].0 + span / 2;
+        }
+    }
+    MatchStats {
+        counts,
+        length,
+        phrases,
+        proximity: best.saturating_sub(1) as f64 / (1.0 + width as f64 / 50.0),
+        center,
+    }
+}
+
+struct Excerpt {
+    raw: String,
+    before: bool,
+    after: bool,
+}
+
+impl Excerpt {
+    fn render(&self) -> String {
+        let clean = clean_text(&self.raw);
+        format!(
+            "{}{clean}{}",
+            if self.before { "..." } else { "" },
+            if self.after { "..." } else { "" }
+        )
+    }
+}
+
+fn snippet(text: &str, mut offset: usize) -> Excerpt {
+    if text.is_ascii() {
+        let start = offset.saturating_sub(120);
+        let end = (offset + 120).min(text.len());
+        return Excerpt {
+            raw: text[start..end].to_owned(),
+            before: start != 0,
+            after: end != text.len(),
+        };
+    }
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let start = text[..offset]
+        .char_indices()
+        .rev()
+        .nth(119)
+        .map_or(0, |(index, _)| index);
+    let end = text[offset..]
+        .char_indices()
+        .nth(120)
+        .map_or(text.len(), |(index, _)| offset + index);
+    Excerpt {
+        raw: text[start..end].to_owned(),
+        before: start != 0,
+        after: end != text.len(),
+    }
+}
+
+fn clean_text(text: &str) -> String {
+    static ESCAPES: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\\([[:punct:] ])|&([A-Za-z]+|#[0-9]+|#[xX][0-9a-fA-F]+);").unwrap()
+    });
+    let text = ESCAPES.replace_all(text, |caps: &regex::Captures<'_>| {
+        if let Some(escape) = caps.get(1) {
+            return escape.as_str().to_owned();
+        }
+        let entity = &caps[2];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => match entity.strip_prefix('#') {
+                Some(s) if s.starts_with(['x', 'X']) => u32::from_str_radix(&s[1..], 16)
+                    .ok()
+                    .and_then(char::from_u32),
+                Some(s) => s.parse().ok().and_then(char::from_u32),
+                None => None,
+            },
+        };
+        decoded.map_or_else(|| caps[0].to_owned(), |ch| ch.to_string())
+    });
+    text.split(js_whitespace)
+        .filter(|item| !item.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn score(stats: &MatchStats, idf: &[f64], average: f64, recency: f64, project: bool) -> u32 {
+    let length = stats.length as f64 / average.max(1.0);
+    let bm25: f64 = stats
+        .counts
+        .iter()
+        .zip(idf)
+        .map(|(&tf, &idf)| {
+            let tf = tf as f64;
+            idf * (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * length))
+        })
+        .sum();
+    ((bm25
+        + 0.4 * stats.proximity
+        + 0.6 * stats.phrases.min(3) as f64
+        + recency
+        + if project { 5.0 } else { 0.0 })
+        * 1000.0)
+        .round() as u32
+}
+
+fn highlights(text: &str, query: &Query) -> Vec<[usize; 2]> {
+    let mut spans = Vec::new();
+    tokens(text, |index, token| {
+        if query
+            .terms
+            .iter()
+            .any(|term| token.to_lowercase().starts_with(term))
+        {
+            spans.push([index, index + token.len()]);
+        }
+    });
+    for phrase in &query.phrases {
+        if text.is_ascii() {
+            for (start, _) in text
+                .to_ascii_lowercase()
+                .match_indices(phrase)
+                .filter(|(start, _)| phrase_boundary(&text.to_ascii_lowercase(), *start, phrase))
+            {
+                spans.push([start, start + phrase.len()]);
+            }
+        } else {
+            for (start, _) in text
+                .match_indices(phrase)
+                .filter(|(start, _)| phrase_boundary(text, *start, phrase))
+            {
+                spans.push([start, start + phrase.len()]);
+            }
+        }
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    spans
 }
 
 #[derive(Serialize)]
@@ -1051,46 +1248,18 @@ pub(crate) struct Hit {
     source: &'static str,
     file: String,
     role: &'static str,
-    score: Score,
+    score: f64,
+    matches: Vec<[usize; 2]>,
     snippet: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     timestamp: Option<String>,
 }
 
-struct RankedHit {
-    hit: Hit,
-    modified_ms: i64,
-    order: usize,
-}
-
-impl Ord for RankedHit {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .hit
-            .score
-            .cmp(&self.hit.score)
-            .then_with(|| other.modified_ms.cmp(&self.modified_ms))
-            .then_with(|| self.hit.file.cmp(&other.hit.file))
-            .then_with(|| self.order.cmp(&other.order))
-    }
-}
-impl PartialOrd for RankedHit {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl PartialEq for RankedHit {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-impl Eq for RankedHit {}
-
 fn skip_search_options(args: &str) -> (&str, bool) {
     // Echo detection works on lowercase text, including the CLI's `-C`.
     static OPTION: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r#"^(?:--json|--include-active|(?:-c|-n|--root|--scope|--source|--limit|--exclude-session)"#,
+            r#"^(?:--json|--include-active|(?:-c|-n|--root|--scope|--source|--limit|--exclude-session|--since|--role|--per-session)"#,
             r#"(?:=|[ \t]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^ \t\r\n`"']+))[ \t]+"#,
         ))
         .unwrap()
@@ -1167,23 +1336,159 @@ pub(crate) struct SearchOptions<'a> {
     pub project_only: bool,
     pub exclude_sessions: &'a [&'a str],
     pub include_active: bool,
+    pub since: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub per_session: usize,
+}
+
+fn date_ms(value: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|date| date.timestamp_millis())
+        .or_else(|| {
+            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                .ok()
+                .and_then(|date| date.and_hms_opt(0, 0, 0))
+                .map(|date| date.and_utc().timestamp_millis())
+        })
+}
+
+fn since_ms(value: &str, now: i64) -> Result<i64> {
+    if let Some(date) = date_ms(value) {
+        return Ok(date);
+    }
+    let split = value
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(value.len());
+    let multiplier = match &value[split..] {
+        "s" => 1i64,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        "w" => 604800,
+        _ => bail!("Invalid --since value: use YYYY-MM-DD, RFC3339, or a duration such as 7d"),
+    };
+    value[..split]
+        .parse::<i64>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .and_then(|ms| now.checked_sub(ms))
+        .ok_or_else(|| anyhow::anyhow!("Invalid --since duration"))
+}
+
+struct Candidate {
+    role: &'static str,
+    relevance: MatchStats,
+    snippet: Excerpt,
+    timestamp: Option<String>,
+    effective_ms: i64,
+    project: bool,
+    document: usize,
+    turn: usize,
+}
+
+struct Corpus {
+    turns: usize,
+    length: usize,
+    df: Vec<usize>,
+    hits: Vec<Candidate>,
+}
+
+impl Corpus {
+    fn new(terms: usize) -> Self {
+        Self {
+            turns: 0,
+            length: 0,
+            df: vec![0; terms],
+            hits: Vec::new(),
+        }
+    }
+}
+
+struct SearchContext<'a> {
+    normalized_root: &'a str,
+    query: &'a Query,
+    echo_terms: &'a [&'a str],
+    options: &'a SearchOptions<'a>,
+    since: Option<i64>,
+}
+
+fn scan_one(doc: &Document, order: usize, context: &SearchContext<'_>, corpus: &mut Corpus) {
+    let mut turn = 0;
+    visit_document(
+        doc,
+        context.normalized_root,
+        true,
+        |role, text, timestamp, project| {
+            turn += 1;
+            if (context.options.project_only && !project)
+                || context.options.role.is_some_and(|filter| filter != role)
+            {
+                return;
+            }
+            let effective_ms = || timestamp.and_then(date_ms).unwrap_or(doc.modified_ms);
+            if context
+                .since
+                .is_some_and(|threshold| effective_ms() < threshold)
+                || (text
+                    .as_bytes()
+                    .windows(4)
+                    .any(|bytes| bytes.eq_ignore_ascii_case(b"keel"))
+                    && search_echo(&text.to_lowercase(), context.echo_terms))
+            {
+                return;
+            }
+            let relevance = analyze(text, context.query);
+            corpus.turns += 1;
+            corpus.length += relevance.length;
+            for (seen, &count) in corpus.df.iter_mut().zip(&relevance.counts) {
+                *seen += usize::from(count != 0);
+            }
+            if relevance.counts.iter().all(|&count| count == 0) {
+                return;
+            }
+            let snippet = snippet(text, relevance.center);
+            corpus.hits.push(Candidate {
+                role,
+                relevance,
+                snippet,
+                timestamp: timestamp.map(str::to_owned),
+                effective_ms: effective_ms(),
+                project,
+                document: order,
+                turn,
+            });
+        },
+    );
 }
 
 pub(crate) fn search(root: &Path, query: &str, options: SearchOptions<'_>) -> Result<Vec<Hit>> {
     validate_source(options.source)?;
-    let query = query.to_lowercase();
-    let terms: Vec<_> = query
+    if options.per_session == 0 {
+        bail!("--per-session must be at least 1");
+    }
+    if options
+        .role
+        .is_some_and(|role| !matches!(role, "user" | "assistant" | "artifact"))
+    {
+        bail!("Invalid --role: expected user, assistant, or artifact");
+    }
+    let now = Utc::now().timestamp_millis();
+    let since = options
+        .since
+        .map(|value| since_ms(value, now))
+        .transpose()?;
+    let parsed_query = parse_query(query);
+    let term_count = parsed_query.terms.len() + parsed_query.phrases.len();
+    if term_count == 0 || options.limit == 0 {
+        return Ok(Vec::new());
+    }
+    let lower = query.to_lowercase().replace('"', "");
+    let echo_terms: Vec<_> = lower
         .split(js_whitespace)
         .filter(|term| !term.is_empty())
         .collect();
-    if terms.is_empty() {
-        return Ok(Vec::new());
-    }
-    let documents = documents(root, options.source)?;
-    if options.limit == 0 {
-        return Ok(Vec::new());
-    }
-
     let active = if options.include_active {
         Vec::new()
     } else {
@@ -1201,95 +1506,127 @@ pub(crate) fn search(root: &Path, query: &str, options: SearchOptions<'_>) -> Re
         .collect::<Vec<_>>();
     let mut transcripts = explicit.clone();
     transcripts.extend(active.iter().map(|id| trim(id)).filter(|id| !id.is_empty()));
-
-    let mut best = BinaryHeap::<RankedHit>::new();
-    let mut retained = HashSet::new();
     let normalized = canonical_normalized_path(root).unwrap_or_default();
-    for (order, doc) in documents.enumerate() {
-        let artifact = doc.path.extension().is_some_and(|ext| ext == "md");
-        let selectors = if artifact { &explicit } else { &transcripts };
-        let id = (!selectors.is_empty()).then(|| doc.id());
-        if let Some(id) = &id {
+    let mut seen_documents = HashSet::new();
+    let documents: Vec<_> = documents(root, options.source)?
+        .filter(|doc| seen_documents.insert((doc.source, doc.path.clone())))
+        .filter(|doc| {
+            let artifact = doc.path.extension().is_some_and(|ext| ext == "md");
+            let selectors = if artifact { &explicit } else { &transcripts };
+            if selectors.is_empty() {
+                return true;
+            }
+            let id = doc.id();
             let stem = doc.path.file_stem().unwrap_or_default().to_string_lossy();
-            if selectors
+            !selectors
                 .iter()
                 .any(|selector| id.ends_with(selector) || (!artifact && stem.contains(selector)))
-            {
-                continue;
-            }
-        }
-
-        let (role, mut score, snippet, timestamp, project) = if artifact {
-            let Some((score, snippet)) = artifact_hit(&doc.path, &terms) else {
-                continue;
+        })
+        .collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+        .min(documents.len().div_ceil(16))
+        .max(1);
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let context = SearchContext {
+        normalized_root: &normalized,
+        query: &parsed_query,
+        echo_terms: &echo_terms,
+        options: &options,
+        since,
+    };
+    let mut corpus = Corpus::new(term_count);
+    let scan = || {
+        let mut output = Corpus::new(term_count);
+        loop {
+            let order = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(doc) = documents.get(order) else {
+                break;
             };
-            ("artifact", score, snippet, None, true)
-        } else {
-            let mut representative = None;
-            let mut best_score = Score(0);
-            visit_document(&doc, &normalized, false, |role, text, stamp, project| {
-                if options.project_only && !project {
-                    return;
-                }
-                let lower = text.to_lowercase();
-                if let Some((score, first)) = rank(&lower, &terms)
-                    && (representative.is_none() || score > best_score)
-                    && !search_echo(&lower, &terms)
-                {
-                    best_score = score;
-                    representative = Some((
-                        role,
-                        score,
-                        snippet(text, &lower, first),
-                        stamp.map(str::to_owned),
-                        project,
-                    ));
-                }
-            });
-            let Some(hit) = representative else { continue };
-            hit
-        };
-        if !options.project_only && project {
-            score.0 += 500;
+            scan_one(doc, order, &context, &mut output);
         }
-        let candidate = RankedHit {
-            hit: Hit {
-                session_id: id.unwrap_or_else(|| doc.id()),
+        output
+    };
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 1..workers {
+            handles.push(scope.spawn(scan));
+        }
+        for worker in std::iter::once(scan()).chain(
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("search worker panicked")),
+        ) {
+            corpus.turns += worker.turns;
+            corpus.length += worker.length;
+            for (total, local) in corpus.df.iter_mut().zip(worker.df) {
+                *total += local;
+            }
+            corpus.hits.extend(worker.hits);
+        }
+    });
+    let idf: Vec<_> = corpus
+        .df
+        .into_iter()
+        .map(|df| ((corpus.turns as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln_1p())
+        .collect();
+    let newest = corpus
+        .hits
+        .iter()
+        .map(|hit| hit.effective_ms)
+        .max()
+        .unwrap_or_default();
+    let average = corpus.length as f64 / corpus.turns.max(1) as f64;
+    let mut result: Vec<_> = corpus
+        .hits
+        .into_iter()
+        .map(|hit| {
+            let age_days = (newest as f64 - hit.effective_ms as f64) / 86_400_000.0;
+            let boost = 0.12 / (1.0 + age_days / 30.0);
+            let confidence = score(
+                &hit.relevance,
+                &idf,
+                average,
+                boost,
+                hit.project && !options.project_only,
+            );
+            (confidence, hit)
+        })
+        .collect();
+    result.sort_unstable_by(|(score_a, a), (score_b, b)| {
+        score_b
+            .cmp(score_a)
+            .then_with(|| b.effective_ms.cmp(&a.effective_ms))
+            .then_with(|| documents[a.document].path.cmp(&documents[b.document].path))
+            .then_with(|| a.document.cmp(&b.document))
+            .then_with(|| a.turn.cmp(&b.turn))
+    });
+    let mut picked = std::collections::HashMap::new();
+    let mut duplicate = HashSet::new();
+    Ok(result
+        .into_iter()
+        .filter_map(|(score, hit)| {
+            let doc = &documents[hit.document];
+            let id = doc.id();
+            let count = picked.entry(id.clone()).or_insert(0);
+            if *count >= options.per_session || !duplicate.insert((id.clone(), hit.turn)) {
+                return None;
+            }
+            *count += 1;
+            let snippet = hit.snippet.render();
+            Some(Hit {
+                session_id: id,
                 source: doc.source,
                 file: doc.file(root),
-                role,
-                score,
+                role: hit.role,
+                score: f64::from(score) / 1000.0,
+                matches: highlights(&snippet, &parsed_query),
                 snippet,
-                timestamp,
-            },
-            modified_ms: doc.modified_ms,
-            order,
-        };
-        let id = &candidate.hit.session_id;
-        // Overlapping custom directories can yield the same session more than once.
-        if retained.contains(id) {
-            if best
-                .iter()
-                .any(|hit| hit.hit.session_id == *id && *hit <= candidate)
-            {
-                continue;
-            }
-            best.retain(|hit| hit.hit.session_id != *id);
-        } else {
-            if best.len() == options.limit {
-                if best.peek().is_some_and(|worst| candidate >= *worst) {
-                    continue;
-                }
-                retained.remove(&best.pop().unwrap().hit.session_id);
-            }
-            retained.insert(id.clone());
-        }
-        best.push(candidate);
-    }
-    Ok(best
-        .into_sorted_vec()
-        .into_iter()
-        .map(|ranked| ranked.hit)
+                timestamp: hit.timestamp,
+            })
+        })
+        .take(options.limit)
         .collect())
 }
 
@@ -1337,15 +1674,59 @@ mod tests {
     }
 
     #[test]
-    fn score_rewards_coverage_and_caps_non_overlapping_frequency() {
+    fn rank_respects_boundaries_identifiers_and_cjk() {
+        assert_eq!(analyze("navigate", &parse_query("gate")).counts, [0]);
+        assert_eq!(analyze("verification", &parse_query("verif")).counts, [1]);
+        for text in ["verifyGate", "verify_gate", "verify-gate", "verify/gate"] {
+            assert!(
+                analyze(text, &parse_query("verify gate"))
+                    .counts
+                    .iter()
+                    .all(|n| *n > 0),
+                "{text}"
+            );
+        }
         assert_eq!(
-            rank("alpha beta beta", &["alpha", "beta"]).unwrap().0.0,
-            1150
+            analyze("今天执行超时验证", &parse_query("超时验证")).counts,
+            [1, 1, 1]
         );
-        assert_eq!(rank("aaab", &["aa", "x", "y"]).unwrap().0.0, 383);
-        assert_eq!(rank(&"aa".repeat(40), &["aa"]).unwrap().0.0, 1500);
-        assert_eq!(rank("term", &["term", "term"]).unwrap().0.0, 1100);
-        assert!(rank("missing", &["x"]).is_none());
+    }
+
+    #[test]
+    fn ascii_acceleration_matches_the_general_tokenizer() {
+        for text in [
+            "VerifyHTTPSGate",
+            "p_Keep/timeOut",
+            "test\\v2Gate -foo",
+            "JSON.md foo--Bar 234Gate",
+        ] {
+            let run = |text: &str| {
+                let mut collected = Vec::new();
+                let length = tokens(text, |offset, token| {
+                    collected.push((offset, token.to_owned()))
+                });
+                (length, collected)
+            };
+            assert_eq!(run(text), run(&format!("{text}\u{a0}")), "{text}");
+        }
+    }
+
+    #[test]
+    fn bm25_compensates_for_length_and_rewards_rare_and_near_matches() {
+        let query = parse_query("common rare");
+        let common = analyze("common", &query);
+        let rare = analyze("rare", &query);
+        assert!(
+            score(&rare, &[0.1, 4.0], 2.0, 0.0, false)
+                > score(&common, &[0.1, 4.0], 2.0, 0.0, false)
+        );
+        let near = analyze("common rare", &query);
+        let distant = analyze(&format!("common {} rare", "a ".repeat(100)), &query);
+        assert!(near.proximity > distant.proximity);
+        assert!(
+            score(&near, &[1.0, 1.0], 10.0, 0.0, false)
+                > score(&distant, &[1.0, 1.0], 10.0, 0.0, false)
+        );
     }
 
     #[test]
@@ -1357,6 +1738,9 @@ mod tests {
             project_only: false,
             exclude_sessions: &[],
             include_active: false,
+            since: None,
+            role: None,
+            per_session: 1,
         };
         let message = search(root, "", options).err().unwrap().to_string();
         assert!(message.contains(&SOURCES.join(", ")));
@@ -1427,14 +1811,21 @@ mod tests {
                 project_only: false,
                 exclude_sessions: &[],
                 include_active: true,
+                since: None,
+                role: None,
+                per_session: 1,
             },
         )
         .unwrap();
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].snippet, "alpha beta beta best");
-        assert_eq!(hits[0].score.0, 1650);
-        assert_eq!(hits[1].role, "artifact");
-        assert_eq!(hits[1].score.0, 1600);
+        // BM25 length normalization prefers the compact matching turn here.
+        assert_eq!(hits.iter().filter(|hit| hit.role != "artifact").count(), 1);
+        assert!(hits.iter().any(|hit| hit.snippet == "alpha beta"));
+        assert!(hits.iter().any(|hit| hit.role == "artifact"));
+        assert!(
+            hits.iter()
+                .all(|hit| hit.score.is_finite() && hit.score > 5.0)
+        );
     }
 
     #[test]
@@ -1444,13 +1835,11 @@ mod tests {
             "甲".repeat(130),
             "乙".repeat(130)
         );
-        let lower = text.to_lowercase();
-        let (_, first) = rank(&lower, &["words", "two"]).unwrap();
-        let snippet = snippet(&text, &lower, first);
+        let stats = analyze(&text, &parse_query("words two"));
+        let snippet = snippet(&text, stats.center).render();
         assert!(snippet.starts_with("...甲"));
         assert!(snippet.contains("🚀 Two WORDS 乙"));
         assert!(snippet.ends_with("乙..."));
-        assert_eq!(snippet.matches('甲').count(), 116);
     }
 
     #[test]
@@ -1462,33 +1851,65 @@ mod tests {
     }
 
     #[test]
-    fn markdown_search_crosses_utf8_and_buffer_boundaries_without_changing_scores() {
+    fn quoted_phrases_and_fragment_cleanup() {
+        let query = parse_query(r#""verify gate""#);
+        assert_eq!(analyze("verify gate after success", &query).phrases, 1);
+        assert_eq!(analyze("verify new gate", &query).phrases, 0);
+        let clean = clean_text(r"\-\-\-  \*\*hello\*\* &#x20; &amp; &#27835; \ world");
+        assert_eq!(clean, "--- **hello** & 治 world");
+        assert_eq!(highlights("verify gate", &query), [[0, 11]]);
+    }
+
+    #[test]
+    fn search_filters_and_many_turns_are_deterministic() {
         let temp = tempfile::tempdir().unwrap();
-        let file = temp.path().join("notes.md");
-        for gap in [0, 1, 2, 3, 4, 50, 16_379, 16_383, 16_384, 32_767] {
-            let text = format!(
-                "  {}🚀needle🦀  Beta needle\n{}",
-                "a".repeat(gap),
-                "尾".repeat(199)
-            );
-            fs::write(&file, &text).unwrap();
-            let text = trim(&text);
-            let lower = text.to_lowercase();
-            let terms = ["🚀needle🦀", "beta", "missing", "aa"];
-            let (expected, first) = rank(&lower, &terms).unwrap();
-            let (actual, excerpt) = artifact_hit(&file, &terms).unwrap();
-            assert_eq!(actual.0, expected.0, "gap {gap}");
-            assert_eq!(excerpt, snippet(text, &lower, first));
-            let terms = ["🚀needle🦀", "beta", "needle"];
-            let (expected, first) = rank(&lower, &terms).unwrap();
-            let (actual, excerpt) = artifact_hit(&file, &terms).unwrap();
-            assert_eq!(actual.0, expected.0, "gap {gap}");
-            assert_eq!(excerpt, snippet(text, &lower, first));
+        let root = temp.path();
+        fs::create_dir(root.join("notes")).unwrap();
+        fs::create_dir(root.join(".keel")).unwrap();
+        fs::write(
+            root.join(".keel/config.yaml"),
+            "version: 1\nmemory:\n  sources: [notes]\n",
+        )
+        .unwrap();
+        for doc in ["a", "b", "c"] {
+            fs::write(
+                root.join("notes").join(format!("{doc}.jsonl")),
+                r#"{"role":"user","text":"needle user","timestamp":"2025-02-01T00:00:00Z"}
+{"role":"assistant","text":"needle assistant","timestamp":"2025-02-02T00:00:00Z"}
+{"role":"user","text":"needle old","timestamp":"2024-01-01T00:00:00Z"}
+{"role":"user","text":"needle newer user","timestamp":"2025-02-03T00:00:00Z"}"#,
+            )
+            .unwrap();
         }
-        let mut corrupt = b"needle".repeat(5000);
-        corrupt.push(255);
-        fs::write(&file, corrupt).unwrap();
-        assert!(artifact_hit(&file, &["needle"]).is_none());
+        let find = || {
+            search(
+                root,
+                "needle",
+                SearchOptions {
+                    source: Some("custom"),
+                    limit: 10,
+                    project_only: false,
+                    exclude_sessions: &[],
+                    include_active: true,
+                    since: Some("2025-01-01"),
+                    role: Some("user"),
+                    per_session: 2,
+                },
+            )
+            .unwrap()
+        };
+        let hits = find();
+        assert_eq!(hits.len(), 6);
+        assert!(
+            hits.iter()
+                .all(|hit| hit.role == "user" && !hit.snippet.ends_with("old"))
+        );
+        assert_eq!(
+            serde_json::to_string(&hits).unwrap(),
+            serde_json::to_string(&find()).unwrap()
+        );
+        assert_eq!(since_ms("2h", 8_000_000).unwrap(), 800_000);
+        assert!(since_ms("invalid", 0).is_err());
     }
 
     #[test]

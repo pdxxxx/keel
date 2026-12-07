@@ -66,6 +66,14 @@ memory:
 
 Invalid or unknown config keys are surfaced by `keel doctor` and fail closed before running gates.
 
+### Memory search (`src/mem.rs`)
+
+`keel mem search` and `keel_mem_search` read selected source documents in a bounded pool of standard-library threads. Eligible turns contribute term frequencies and lengths, then matching turns receive BM25-style IDF and length-normalized scores with small bonuses for terms close together, exact quoted phrases, and recency. All-scope searches retain the project boost and existing echo/active-session exclusions. Sorting uses stable document and turn tie-breakers; no persistent index, embeddings, or network calls are used.
+
+Matching starts at words (prefixes are allowed), splits identifiers and paths while keeping their intact form, and uses overlapping CJK bigrams. Snippets center on a dense hit region, remove Markdown escapes, decode common and numeric HTML entities, and collapse whitespace. JSON `score` remains numeric, but is not comparable to the old linear score. `matches` reports half-open UTF-8 byte ranges `[start, end)` within the cleaned `snippet`.
+
+Use CLI `--since` (UTC date, RFC 3339, or a duration with one of `s/m/h/d/w`), `--role user|assistant|artifact`, and `--per-session N`; the MCP equivalents are `since`, `role`, and `perSession`. Missing transcript timestamps fall back to the source file modification time. The default remains one result per session.
+
 ### External SHA-256 snapshots (`ablate` & `migrate cleanup`)
 
 Both `keel ablate` (`~/.keel-ablate/<repo-hash>/`) and `keel migrate cleanup` (`~/.keel-migrate/<repo-hash>/`) share the same snapshot engine:
