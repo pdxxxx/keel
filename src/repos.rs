@@ -239,6 +239,27 @@ fn relative_selector(base: &Path, target: &Path) -> String {
     }
 }
 
+// An unlink reference may outlive its checkout. Resolve aliases, symlinked
+// ancestors and existing subdirectories without requiring a live worktree.
+pub(crate) fn selector_identity(
+    base: &Path,
+    selector: &str,
+    links: &[config::RepoLink],
+    locked: Option<&Path>,
+) -> Result<PathBuf> {
+    let selector = paths::trim(selector);
+    ensure!(!selector.is_empty(), "Repository selector must not be empty");
+    let value = links.iter().find(|link| link.name == selector)
+        .map_or(selector, |link| link.path.as_str());
+    let path = canonical_path(&join_selector(base, value)?)?;
+    check_lock(&path, locked)?;
+    if path.is_dir() && let Some(root) = paths::nearest_repo(&path) && root != base {
+        check_lock(root, locked)?;
+        return Ok(root.to_owned());
+    }
+    Ok(path)
+}
+
 fn missing_warning(name: &str) -> String {
     format!("Linked repository `{name}` is not checked out here; skipping it.")
 }

@@ -1125,6 +1125,114 @@ fn snapshot_refuses_unrepresentable_filenames_instead_of_backup_under_an_alias()
 }
 
 #[test]
+fn context_rules_and_task_links_work_together_without_rewriting_spec() {
+    let repo = Repo::with_git();
+    repo.put(".keel/config.yaml", "version: 1\nrepos:\n  - {name: api, path: ../api}\n  - {name: missing, path: ../missing}\n");
+    let api = repo.root.parent().unwrap().join("api");
+    put(&api.join(".keel/config.yaml"), "version: 1");
+    put(
+        &api.join(".keel/rules/api-rule.md"),
+        "---\nid: api-rule\nsummary: API guideline\n---\n\nRun the API checks.\n",
+    );
+    repo.put("src/entry.rs", "baseline");
+    git(&repo.root, &["add", "src/entry.rs"]);
+    revision(&repo.root, None, "fix: synthetic context hotspot");
+    repo.put("src/entry.rs", "changed");
+    put(
+        &repo.home.join(".codex/sessions/context-fixture.jsonl"),
+        format!(
+            "{}\n",
+            json!({"payload":{"role":"user","text":"Synthetic recent context","cwd":repo.root}})
+        ),
+    );
+    repo.ok(&[
+        "rules",
+        "add",
+        "entry-only",
+        "--summary",
+        "Entry checks",
+        "--paths",
+        "src/**",
+        "--body",
+        "Check the entry-point contract.",
+    ]);
+    let old_shape = repo.ok(&["rules", "match", "src/entry.rs"]);
+    assert!(old_shape["matched"][0].get("body").is_none());
+    let matches = repo.ok(&["rules", "match", "--body", "src/entry.rs"]);
+    assert_eq!(
+        matches["matched"][0]["body"],
+        "Check the entry-point contract."
+    );
+    assert_eq!(
+        repo.ok(&["rules", "show", "entry-only"])["body"],
+        "Check the entry-point contract."
+    );
+    repo.fail(&["rules", "show", "entry"]);
+
+    let task = repo.ok(&["task", "create", "Cold start fixture"]);
+    let id = task["id"].as_str().unwrap();
+    let spec = task["specFile"].as_str().unwrap();
+    let before = repo.read(spec);
+    let linked = repo.ok(&["task", "link", id, "--repo", "api", "--repo", "../api"]);
+    assert_eq!(linked["repos"], json!(["api"]));
+    assert_eq!(repo.read(spec), before);
+
+    let single = repo.ok(&["context"]);
+    assert_eq!(single["rootFallback"], false);
+    assert!(
+        single["changedFiles"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("src/entry.rs"))
+    );
+    assert_eq!(
+        single["matchedRules"]["matched"][0]["body"],
+        "Check the entry-point contract."
+    );
+    assert_eq!(single["openTasks"][0]["id"], id);
+    assert!(
+        single["recentSessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| {
+                session["source"] == "codex"
+                    && session["file"]
+                        .as_str()
+                        .is_some_and(|file| file.ends_with("context-fixture.jsonl"))
+            })
+    );
+    assert_eq!(single["hotspots"][0]["file"], "src/entry.rs");
+
+    let many = repo.ok(&[
+        "context",
+        "--linked",
+        "--no-body",
+        "--sessions",
+        "0",
+        "--hotspots",
+        "0",
+    ]);
+    assert_eq!(many["changedFiles"].as_array().unwrap().len(), 2);
+    assert_eq!(many["changedFiles"][1]["files"], json!([]));
+    assert_eq!(
+        many["matchedRules"]["projects"][1]["matched"][0]["id"],
+        "api-rule"
+    );
+    assert!(
+        many["matchedRules"]["projects"][1]["matched"][0]
+            .get("body")
+            .is_none()
+    );
+    assert_eq!(many["skippedRepos"], json!(["missing"]));
+    repo.fail(&["context", "--base", "missing-ref"]);
+
+    let unlinked = repo.ok(&["task", "unlink", id, "--repo", api.to_str().unwrap()]);
+    assert!(unlinked.get("repos").is_none());
+    assert_eq!(repo.read(spec), before);
+}
+
+#[test]
 fn linked_cli_operates_on_arbitrary_repositories_and_skips_partial_checkouts() {
     let a = Repo::new();
     a.ok(&["init", "--no-detect"]);

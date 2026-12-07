@@ -1,6 +1,7 @@
 mod ablate;
 mod cli;
 mod config;
+mod context;
 mod doctor;
 mod git;
 mod init;

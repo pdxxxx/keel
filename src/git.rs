@@ -17,6 +17,40 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Non-bare, existing worktrees belonging to the repository containing root.
+pub(crate) fn worktree_roots(root: &Path) -> Vec<PathBuf> {
+    if !root
+        .ancestors()
+        .any(|ancestor| ancestor.join(".git").exists())
+    {
+        return Vec::new();
+    }
+    let Some(list) = git(root, &["worktree", "list", "--porcelain", "-z"]) else {
+        return Vec::new();
+    };
+    let mut found = BTreeSet::new();
+    for record in list.split("\0\0") {
+        let mut fields = record.split('\0');
+        let Some(path) = fields
+            .next()
+            .and_then(|field| field.strip_prefix("worktree "))
+        else {
+            continue;
+        };
+        if fields.any(|field| field == "bare" || field.starts_with("prunable")) {
+            continue;
+        }
+        let path = Path::new(path);
+        if path.is_absolute()
+            && let Ok(path) = crate::paths::canonicalize(path)
+            && path.is_dir()
+        {
+            found.insert(path);
+        }
+    }
+    found.into_iter().collect()
+}
+
 struct Scope {
     top: PathBuf,
     prefix: String,
@@ -50,13 +84,24 @@ pub(crate) enum Changes<'a> {
     Head,
 }
 
+#[derive(Debug)]
+pub(crate) struct NoWorktree(pub(crate) String);
+
+impl std::fmt::Display for NoWorktree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cannot locate Git worktree in {}", self.0)
+    }
+}
+
+impl std::error::Error for NoWorktree {}
+
 pub(crate) fn changed_files(
     root: &Path,
     selection: Changes<'_>,
 ) -> anyhow::Result<BTreeSet<String>> {
     let mut paths = BTreeSet::new();
     let Some(scope) = Scope::new(root) else {
-        anyhow::bail!("Cannot locate Git worktree in {}", display(root));
+        return Err(NoWorktree(display(root)).into());
     };
     let mut collect = |args: &[&str]| -> anyhow::Result<()> {
         let output = git(&scope.top, args)

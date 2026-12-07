@@ -1,7 +1,7 @@
 use crate::config::Jobs;
 pub use crate::mcp_root::McpRoots;
 use crate::paths::{self, RootSelection, trim};
-use crate::{git, linked, mem, repos, rules, tasks, verify};
+use crate::{context, git, linked, mem, repos, rules, tasks, verify};
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -29,6 +29,7 @@ fn tools() -> Value {
     let scope = json!({"type":"string", "enum":["project","linked","all"], "default":"all"});
     let repos = json!({"type":"array","items":{"type":"string","minLength":1},"description":"Repositories by configured alias or a path relative to the target root."});
     let include_linked = json!({"type":"boolean","description":"Include directly configured and IDE-advertised repositories."});
+    let include_worktrees = json!({"type":"boolean","default":true,"description":"Include sessions from sibling Git worktrees in scope."});
     let source = json!({"type":"string", "enum":mem::SOURCES, "description":"Filter by memory source; use keel for .keel tasks and rules. Omit to include all sources."});
     json!({"tools": [
         tool("keel_rules_list", "List all engineering rules, invariants, and ADRs in .keel/rules/.", json!({}), &[]),
@@ -36,6 +37,7 @@ fn tools() -> Value {
             "paths": {"type": "array", "items": {"type": "string"}, "description": "Repository-relative paths, or absolute paths grouped by their repositories when no root is pinned."},
             "git": {"type": "boolean", "description": "If true, include current git changed files."},
             "includeLinked": include_linked, "repos": repos,
+            "includeBody": {"type":"boolean","default":false,"description":"Include the rule text after frontmatter."},
             "includeGlobal": {"type": "boolean", "description": "Include global rules with no path filter (default true)."}
         }), &[]),
         tool("keel_rules_check", "Validate frontmatter, IDs, and severities of all .keel/rules/ files.", json!({
@@ -57,18 +59,26 @@ fn tools() -> Value {
             "linked": include_linked, "repos": repos, "task": {"type":"string"}
         }), &[]),
         tool("keel_mem_search", "Search across local AI coding transcripts and repository Keel task/rule artifacts.", json!({
-            "query": {"type": "string"}, "source": source, "limit": {"type": "number"}, "scope": scope, "repos": repos,
+            "query": {"type":"string"}, "source": source, "limit": {"type": "number"}, "scope": scope, "repos": repos, "includeWorktrees": include_worktrees,
             "since": {"type":"string"}, "role": {"type":"string","enum":["user","assistant","artifact"]}, "perSession": {"type":"integer","minimum":1,"default":1},
             "excludeSession": {"type": "string", "description": "Exclude a session by full ID, ID suffix, or part of its transcript filename stem."},
             "includeActive": {"type": "boolean", "default": false, "description": "Ignore environment-based session exclusions; still apply excludeSession."}
         }), &["query"]),
         tool("keel_mem_sessions", "List recent local AI coding sessions and repository artifacts.", json!({
-            "source": source, "limit": {"type": "number"}, "scope":scope, "repos": repos
+            "source": source, "limit": {"type": "number"}, "scope":scope, "repos": repos, "includeWorktrees": include_worktrees
         }), &[]),
         tool("keel_mem_show", "Read a memory session by full ID or unique suffix.", json!({"sessionId":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":30}}), &["sessionId"]),
         tool("keel_rules_add", "Create or replace a scoped engineering rule.", json!({"id":{"type":"string"},"summary":{"type":"string"},"severity":{"type":"string","enum":["invariant","guideline","adr"]},"paths":{"type":"array","items":{"type":"string"}},"body":{"type":"string"},"force":{"type":"boolean"}}), &["id","summary"]),
-        tool("keel_task_update", "Mark a task done, reopen it, or archive it. The done response includes a distillHint for capturing lessons as a gate or rule.", json!({"id":{"type":"string"},"action":{"type":"string","enum":["done","reopen","archive"]}}), &["id","action"]),
-        tool("keel_hotspots", "Rank existing project files by recent changes and bugfix commits.", json!({"commits":{"type":"integer","minimum":1,"default":100},"limit":{"type":"integer","minimum":1,"default":10}}), &[])
+        tool("keel_task_update", "Update a task status or link/unlink repositories. The done response includes a distillHint.", json!({"id":{"type":"string"},"action":{"type":"string","enum":["done","reopen","archive","link","unlink"]},"repos":repos}), &["id","action"]),
+        tool("keel_hotspots", "Rank existing project files by recent changes and bugfix commits.", json!({"commits":{"type":"integer","minimum":1,"default":100},"limit":{"type":"integer","minimum":1,"default":10}}), &[]),
+        tool("keel_rules_show", "Read a rule by exact ID including its full body.", json!({"id":{"type":"string"}}), &["id"]),
+        tool("keel_context", "Read open tasks, current changes, matched rules, related sessions, and Git hotspots in one call.", json!({
+            "git":{"type":"boolean","default":true},
+            "includeLinked":include_linked, "repos":repos,
+            "includeBody":{"type":"boolean","default":true},
+            "sessionLimit":{"type":"integer","minimum":0,"default":5},
+            "hotspotLimit":{"type":"integer","minimum":0,"default":5}
+        }), &[])
     ]})
 }
 
@@ -146,6 +156,23 @@ fn optional_string<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>> {
         .transpose()
 }
 
+fn bool_arg(args: &Value, key: &str, default: bool) -> Result<bool> {
+    args.get(key).map_or(Ok(default), |value| {
+        value
+            .as_bool()
+            .ok_or_else(|| anyhow!("Invalid {key}: expected a boolean"))
+    })
+}
+
+fn count_arg(args: &Value, key: &str, default: usize) -> Result<usize> {
+    args.get(key).map_or(Ok(default), |value| {
+        value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(|| anyhow!("Invalid {key}: expected a nonnegative integer"))
+    })
+}
+
 fn limit(args: &Value, default: usize) -> usize {
     args["limit"]
         .as_f64()
@@ -221,6 +248,12 @@ fn call(
         Some(value) if value == "linked" => Ok("linked"),
         _ => Err(anyhow!("Invalid scope: expected project, linked or all")),
     };
+    let memory_scope = || -> Result<mem::MemoryScope<'_>> {
+        Ok(mem::MemoryScope {
+            include_worktrees: bool_arg(args, "includeWorktrees", true)?,
+            locked_root: roots.locked_root(),
+        })
+    };
     let positive = |name: &str, default| {
         args[name]
             .as_f64()
@@ -235,20 +268,38 @@ fn call(
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             payload(
-                rules::match_across(
+                rules::match_across_with(
                     selected,
                     &values,
                     (args["git"] == true).then_some(git::Changes::Working),
-                    args["includeGlobal"] != false,
-                    args["root"]
-                        .as_str()
-                        .is_some_and(|value| !trim(value).is_empty())
-                        || roots.has_startup_root(),
-                    options(args["includeLinked"] == true),
+                    rules::MatchOptions {
+                        include_global: args["includeGlobal"] != false,
+                        include_body: bool_arg(args, "includeBody", false)?,
+                        pinned: args["root"]
+                            .as_str()
+                            .is_some_and(|value| !trim(value).is_empty())
+                            || roots.has_startup_root(),
+                        linked: options(args["includeLinked"] == true),
+                        ..Default::default()
+                    },
                 )?,
                 false,
             )
         }
+        "keel_rules_show" => payload(rules::show(root, required(args, "id")?)?, false),
+        "keel_context" => payload(
+            context::collect(
+                selected,
+                context::Options {
+                    changes: bool_arg(args, "git", true)?.then_some(git::Changes::Working),
+                    linked: options(bool_arg(args, "includeLinked", false)?),
+                    include_body: bool_arg(args, "includeBody", true)?,
+                    sessions: count_arg(args, "sessionLimit", 5)?,
+                    hotspots: count_arg(args, "hotspotLimit", 5)?,
+                },
+            )?,
+            false,
+        ),
         "keel_rules_check" => {
             let report = rules::check(root, args["stale"] == true)?;
             payload(&report, !report.valid)
@@ -356,10 +407,13 @@ fn call(
                     .iter()
                     .map(|repo| repo.root.clone())
                     .collect::<Vec<_>>();
-                let rows = mem::search_linked(root, &roots, query, filters)?;
+                let rows = mem::search_with_scope(root, &roots, query, filters, memory_scope()?)?;
                 payload(linked::items(rows, &targets), false)
             } else {
-                payload(mem::search(root, query, filters)?, false)
+                payload(
+                    mem::search_with_scope(root, &[], query, filters, memory_scope()?)?,
+                    false,
+                )
             }
         }
         "keel_mem_sessions" => {
@@ -374,11 +428,19 @@ fn call(
                     .iter()
                     .map(|repo| repo.root.clone())
                     .collect::<Vec<_>>();
-                let rows = mem::sessions_linked(root, &roots, source, limit)?;
+                let rows =
+                    mem::sessions_with_scope(root, &roots, source, limit, true, memory_scope()?)?;
                 payload(linked::items(rows, &targets), false)
             } else {
                 payload(
-                    mem::sessions(root, source, limit, scope == "project")?,
+                    mem::sessions_with_scope(
+                        root,
+                        &[],
+                        source,
+                        limit,
+                        scope == "project",
+                        memory_scope()?,
+                    )?,
                     false,
                 )
             }
@@ -408,10 +470,18 @@ fn call(
                 false,
             )
         }
-        "keel_task_update" => payload(
-            tasks::update(root, required(args, "id")?, required(args, "action")?)?,
-            false,
-        ),
+        "keel_task_update" => {
+            let id = required(args, "id")?;
+            let action = required(args, "action")?;
+            if matches!(action, "link" | "unlink") {
+                payload(
+                    tasks::update_repos(root, id, action, &repo_refs, roots.locked_root())?,
+                    false,
+                )
+            } else {
+                payload(tasks::update(root, id, action)?, false)
+            }
+        }
         "keel_hotspots" => payload(
             git::hotspots(root, positive("commits", 100), positive("limit", 10)),
             false,
@@ -479,6 +549,7 @@ fn handle_request(
                                 | "keel_verify"
                                 | "keel_mem_search"
                                 | "keel_mem_sessions"
+                                | "keel_context"
                         )
                         && args.get("task").is_none()
                         && let Some((root, rebased)) =

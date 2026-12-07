@@ -1,4 +1,6 @@
 use crate::config;
+#[path = "mem_alias.rs"]
+mod aliases;
 use crate::paths::{ascii_slug, display, js_whitespace, relative, resolve, trim};
 use anyhow::{Result, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -234,7 +236,18 @@ pub(crate) fn sources(root: &Path, source: Option<&str>) -> Result<Vec<Source>> 
         {
             stats.locations.push(display(&dir));
             stats.session_count += source_documents(name, dir)
-                .filter(|doc| detail(root, doc, &[], false, 0, false).is_some())
+                .filter(|doc| {
+                    detail(
+                        root,
+                        doc,
+                        &AttributionRoots::default(),
+                        &mut aliases::Cache::new(),
+                        false,
+                        0,
+                        false,
+                    )
+                    .is_some()
+                })
                 .count();
         }
     }
@@ -465,7 +478,7 @@ fn ignored_record(value: &Value) -> bool {
 
 fn maybe_attribution(line: &str) -> bool {
     static MARKER: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?i-u)"(?:cwd|workspace(?:s|path|root|uri|folders)?|projectpath|tool_calls|toolcalls|functioncall|function_call|arguments|parameters|params|input|command|cmd|workdir|directory|file_path|target_file|absolute_path|search_path|paths|filepath|fspath|root|path|uri)"[ \t]*:"#).unwrap()
+        regex::Regex::new(r#"(?i-u)"(?:cwd|workspace(?:s|path|root|uri|folders)?|projectpath|tool_calls|toolcalls|functioncall|function_call|arguments|parameters|params|input|command(?:[_-]*line)?|cmd(?:[_-]*line)?|script|argv|work[_-]*dir|working[_-]*directory|directory|file[_-]*path|target[_-]*file|absolute[_-]*path|search[_-]*path|paths|fs[_-]*path|root|path|uri)"[ \t]*:"#).unwrap()
     });
     MARKER.is_match(line)
 }
@@ -511,6 +524,13 @@ fn command_paths(command: &str, mut path: impl FnMut(&str)) {
     }
 }
 
+fn is_command_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().replace(['_', '-'], "").as_str(),
+        "command" | "cmd" | "script" | "argv" | "commandline" | "cmdline"
+    )
+}
+
 fn keyed_paths(value: &Value, mut path: impl FnMut(&str)) {
     fn path_values(value: &Value, path: &mut impl FnMut(&str)) {
         match value {
@@ -551,22 +571,25 @@ fn keyed_paths(value: &Value, mut path: impl FnMut(&str)) {
                 | "projectpath"
         )
     }
-    fn input_fields(value: &Value, path: &mut impl FnMut(&str)) {
-        if ignored_record(value)
-            || ["command", "cmd", "script", "argv"].into_iter().any(|key| {
-                let command = &value[key];
-                command.as_str().is_some_and(memory_command)
-                    || command.as_array().is_some_and(|parts| {
-                        memory_command(
-                            &parts
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        )
-                    })
+    fn contains_memory_command(value: &Value) -> bool {
+        value.as_object().is_some_and(|fields| {
+            fields.iter().any(|(key, command)| {
+                is_command_key(key)
+                    && (command.as_str().is_some_and(memory_command)
+                        || command.as_array().is_some_and(|parts| {
+                            memory_command(
+                                &parts
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                            )
+                        }))
             })
-        {
+        })
+    }
+    fn input_fields(value: &Value, path: &mut impl FnMut(&str)) {
+        if ignored_record(value) || contains_memory_command(value) {
             return;
         }
         if let Some(fields) = value.as_object() {
@@ -574,14 +597,14 @@ fn keyed_paths(value: &Value, mut path: impl FnMut(&str)) {
                 let key = key.to_ascii_lowercase();
                 if is_path_key(&key) {
                     path_values(value, path);
-                } else if matches!(key.as_str(), "command" | "cmd" | "script" | "argv") {
+                } else if is_command_key(&key) {
                     if let Some(command) = value.as_str() {
                         command_paths(command, &mut *path);
                     } else if let Some(args) = value.as_array() {
                         let strings: Vec<_> = args.iter().filter_map(Value::as_str).collect();
                         let command = strings.join(" ");
                         if !strings.iter().any(|part| memory_call(part))
-                            && !command.to_ascii_lowercase().contains("keel mem search")
+                            && !memory_command(&command)
                         {
                             for arg in strings {
                                 let arg = arg.split_once('=').map_or(arg, |(_, value)| value);
@@ -648,12 +671,10 @@ fn keyed_paths(value: &Value, mut path: impl FnMut(&str)) {
                 .into_iter()
                 .find_map(|key| value[key].as_str())
                 .or(value["function"]["name"].as_str());
-            if name.is_some_and(memory_call) {
+            if name.is_some_and(memory_call) || contains_memory_command(value) {
                 return;
             }
-            for key in ["input", "args", "arguments", "parameters", "params"] {
-                input_fields(&value[key], path);
-            }
+            input_fields(value, path);
             input_fields(&value["state"]["input"], path);
             if value["content"].is_object() || value["content"].is_array() {
                 calls(&value["content"], true, path);
@@ -718,19 +739,143 @@ fn claude_project(root: &str, name: &str) -> bool {
             && name == format!("{}{}", &encoded[..1], &encoded[2..]))
 }
 
+struct RootNeedle {
+    path: String,
+    leaf: Option<regex::bytes::Regex>,
+}
+
+fn name_needle(name: &str) -> regex::bytes::Regex {
+    // Regex's byte-mode ASCII fold avoids lowercasing/allocating a copy of
+    // every transcript line. Include both whole and standard URI encodings.
+    let raw = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                regex::escape(&ch.to_string())
+            } else {
+                ch.encode_utf8(&mut [0; 4])
+                    .bytes()
+                    .map(|b| format!(r"\x{b:02x}"))
+                    .collect::<String>()
+            }
+        })
+        .collect();
+    let mut choices = vec![raw];
+    if !name.is_ascii() || name.contains([' ', '%', '#', '?', '"', '\\']) {
+        use percent_encoding::{CONTROLS, utf8_percent_encode};
+        const URI: &percent_encoding::AsciiSet = &CONTROLS
+            .add(b' ')
+            .add(b'%')
+            .add(b'#')
+            .add(b'?')
+            .add(b'"')
+            .add(b'\\');
+        choices.push(regex::escape(&utf8_percent_encode(name, URI).to_string()));
+    }
+    if !name.is_ascii() {
+        // Alternative JSON serializers may escape Unicode scalars; defer to
+        // decoded structure (and Windows's Unicode case folding) in that case.
+        choices.push(r"\\u[0-9a-f]{4}|[\x80-\xFF]".to_owned());
+    }
+    regex::bytes::Regex::new(&format!("(?i-u:{})", choices.join("|"))).unwrap()
+}
+
+#[derive(Default)]
+struct AttributionRoots {
+    targets: Vec<RootNeedle>,
+    neighborhoods: Vec<String>,
+    aliases: Vec<regex::bytes::Regex>,
+    lock: Option<String>,
+}
+
+impl AttributionRoots {
+    fn new(paths: Vec<String>, lock: Option<String>) -> Self {
+        let mut result = Self {
+            lock,
+            ..Self::default()
+        };
+        let mut inspected = HashSet::new();
+        for path in paths {
+            let last = leaf(&path);
+            // A sibling symlink can spell the whole project name differently.
+            // Discover alias spellings only beside trusted selected roots; the
+            // capped inventory does not inspect any transcript-supplied path.
+            if let Some(parent) = path.rsplit_once('/').map(|(parent, _)| parent)
+                && !parent.starts_with("//")
+                && !parent.is_empty()
+                && !parent.ends_with(':')
+            {
+                if !result.neighborhoods.iter().any(|item| item == parent) {
+                    result.neighborhoods.push(parent.to_owned());
+                }
+                if let Some((base, _)) = parent.rsplit_once('/')
+                    && !base.is_empty()
+                    && !base.ends_with(':')
+                    && !result.neighborhoods.iter().any(|item| item == base)
+                {
+                    result.neighborhoods.push(base.to_owned());
+                }
+                if Path::new(parent).is_absolute()
+                    && inspected.insert(parent.to_owned())
+                    && let Ok(entries) = std::fs::read_dir(parent)
+                {
+                    for entry in entries.take(256).filter_map(std::result::Result::ok) {
+                        if entry.file_type().is_ok_and(|kind| kind.is_symlink())
+                            && let Ok(name) = entry.file_name().into_string()
+                        {
+                            result.aliases.push(name_needle(&name));
+                        }
+                    }
+                }
+            }
+            let needle = last.map(name_needle);
+            result.targets.push(RootNeedle { leaf: needle, path });
+        }
+        result
+    }
+
+    fn in_fallback_scope(&self, path: &str) -> bool {
+        if let Some(locked) = &self.lock {
+            return path_matches_root(path, locked);
+        }
+        if self
+            .neighborhoods
+            .iter()
+            .any(|base| path_matches_root(path, base))
+        {
+            return true;
+        }
+        // A DOS short form may occur in a parent of the workspace too.
+        // Try only the same drive as a trusted root, then the alias resolver
+        // additionally requires a local volume (never UNC or a remote drive).
+        cfg!(windows)
+            && path.contains('~')
+            && self.targets.iter().any(|target| {
+                let bytes = path.as_bytes();
+                bytes.get(1) == Some(&b':') && target.path.as_bytes().get(..2) == bytes.get(..2)
+            })
+    }
+}
+
+fn leaf(path: &str) -> Option<&str> {
+    let name = path.rsplit('/').next()?;
+    (!name.is_empty() && name != path).then_some(name)
+}
+
 struct Attribution<'a> {
-    roots: &'a [String],
+    roots: &'a AttributionRoots,
     matched: Vec<bool>,
     remaining: usize,
 }
 impl<'a> Attribution<'a> {
-    fn new(roots: &'a [String], doc: &Document) -> Self {
+    fn new(roots: &'a AttributionRoots, doc: &Document) -> Self {
         let matched: Vec<_> = roots
+            .targets
             .iter()
             .map(|root| {
                 doc.claude_dir
                     .as_ref()
-                    .is_some_and(|name| claude_project(root, name))
+                    .is_some_and(|name| claude_project(&root.path, name))
             })
             .collect();
         let remaining = matched.iter().filter(|&&owner| !owner).count();
@@ -741,34 +886,78 @@ impl<'a> Attribution<'a> {
         }
     }
 
-    fn observe(&mut self, record: &Value) {
-        keyed_paths(record, |path| {
+    fn mark(&mut self, path: &str) -> bool {
+        let mut found = false;
+        for (owned, root) in self.matched.iter_mut().zip(&self.roots.targets) {
+            if !*owned && path_matches_root(path, &root.path) {
+                *owned = true;
+                self.remaining -= 1;
+                found = true;
+            }
+        }
+        found
+    }
+
+    fn observe(&mut self, record: &Value, cache: &mut aliases::Cache) {
+        keyed_paths(record, |raw| {
             if self.remaining == 0 {
                 return;
             }
-            if let Some(path) = normalized_path(path) {
-                for (owned, root) in self.matched.iter_mut().zip(self.roots) {
-                    if !*owned && path_matches_root(&path, root) {
-                        *owned = true;
-                        self.remaining -= 1;
-                    }
+            if let Some(path) = normalized_path(raw)
+                && !self.mark(&path)
+                && raw.len() <= 4096
+                && self.roots.in_fallback_scope(&path)
+            {
+                if !cache.contains_key(raw) && cache.len() < 4096 {
+                    let allowed = |p: &Path| {
+                        normalized_path(&p.to_string_lossy()).is_some_and(|path| {
+                            self.roots.in_fallback_scope(&path)
+                                || self
+                                    .roots
+                                    .targets
+                                    .iter()
+                                    .any(|root| path_matches_root(&path, &root.path))
+                        })
+                    };
+                    cache.insert(raw.to_owned(), aliases::resolve(raw, allowed));
+                }
+                if let Some(Some(canonical)) = cache.get(raw) {
+                    self.mark(canonical);
                 }
             }
         });
     }
 
-    fn observe_line(&mut self, line: &str) {
+    fn might_match(&self, line: &str) -> bool {
+        let bytes = line.as_bytes();
+        self.matched.iter().zip(&self.roots.targets).any(|(matched, root)| {
+            !matched && root.leaf.as_ref().is_none_or(|needle| needle.is_match(bytes))
+        }) || self.roots.aliases.iter().any(|needle| needle.is_match(bytes))
+            || (cfg!(windows) && bytes.contains(&b'~'))
+            // Percent encoding can represent only part of a basename or
+            // encode ordinary ASCII too. Decode URI candidates before deciding.
+            || (bytes.contains(&b'%') && file_uri_marker().is_match(bytes))
+    }
+
+    fn observe_line(&mut self, line: &str, cache: &mut aliases::Cache) {
         if self.remaining != 0
+            && self.might_match(line)
             && maybe_attribution(line)
             && let Ok(record) = serde_json::from_str::<Value>(line)
         {
-            self.observe(&record);
+            self.observe(&record, cache);
         }
     }
 
     fn any(&self) -> bool {
-        self.remaining < self.roots.len()
+        self.remaining < self.roots.targets.len()
     }
+}
+
+fn file_uri_marker() -> &'static regex::bytes::Regex {
+    static FILE_URI: LazyLock<regex::bytes::Regex> =
+        LazyLock::new(|| regex::bytes::Regex::new("(?i-u:file:)").unwrap());
+    &FILE_URI
 }
 
 #[cfg(test)]
@@ -932,7 +1121,8 @@ fn artifact_preview(file: &mut File, full: bool) -> io::Result<Option<String>> {
 
 fn read_document(
     doc: &Document,
-    roots: &[String],
+    roots: &AttributionRoots,
+    cache: &mut aliases::Cache,
     full_artifact: bool,
     mut visit: impl FnMut(&'static str, &str, Option<&str>),
 ) -> Option<bool> {
@@ -944,12 +1134,13 @@ fn read_document(
         }
         return Some(intrinsic);
     }
-    let mut rate = Attribution::new(if intrinsic { &[] } else { roots }, doc);
+    let no_roots = AttributionRoots::default();
+    let mut rate = Attribution::new(if intrinsic { &no_roots } else { roots }, doc);
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     if doc.source == "gemini" {
         gemini_pass(&mut reader, |msg| {
             if rate.remaining != 0 {
-                rate.observe(msg);
+                rate.observe(msg, cache);
             }
             let role = match msg["type"].as_str().or_else(|| msg["role"].as_str()) {
                 Some("user") => "user",
@@ -989,7 +1180,7 @@ fn read_document(
             Ok(_) => {
                 if let Ok(text) = std::str::from_utf8(&line) {
                     let text = trim(text);
-                    rate.observe_line(text);
+                    rate.observe_line(text, cache);
                     json_turn(doc.source, text, &mut visit);
                 }
             }
@@ -1029,13 +1220,75 @@ fn selected_documents(
         .flat_map(|(source, dir)| source_documents(source, dir)))
 }
 
-fn normalized_roots(root: &Path, linked: Option<&[PathBuf]>) -> Vec<String> {
+#[derive(Clone, Copy)]
+pub(crate) struct MemoryScope<'a> {
+    pub include_worktrees: bool,
+    pub locked_root: Option<&'a Path>,
+}
+
+impl Default for MemoryScope<'_> {
+    fn default() -> Self {
+        Self {
+            include_worktrees: true,
+            locked_root: None,
+        }
+    }
+}
+
+fn attribution_roots(
+    root: &Path,
+    linked: Option<&[PathBuf]>,
+    source: Option<&str>,
+    scope: MemoryScope<'_>,
+) -> AttributionRoots {
+    if matches!(source, Some("keel" | "custom")) {
+        return AttributionRoots::default();
+    }
+    let lock = scope.locked_root.and_then(canonical_normalized_path);
+    let mut paths = Vec::new();
     let mut seen = HashSet::new();
-    std::iter::once(root)
-        .chain(linked.into_iter().flatten().map(PathBuf::as_path))
-        .filter_map(canonical_normalized_path)
-        .filter(|root| seen.insert(root.clone()))
-        .collect()
+    let mut enumerated = HashSet::new();
+    let mut add = |root: String| {
+        if seen.insert(root.clone()) {
+            paths.push(root);
+        }
+    };
+    for root in std::iter::once(root).chain(linked.into_iter().flatten().map(PathBuf::as_path)) {
+        let Some(path) = canonical_normalized_path(root) else {
+            continue;
+        };
+        add(path.clone());
+        if !scope.include_worktrees || !enumerated.insert(path.clone()) {
+            continue;
+        }
+        let group = crate::git::worktree_roots(root)
+            .iter()
+            .filter_map(|p| normalized_path(&p.to_string_lossy()))
+            .collect::<Vec<_>>();
+        let Some(owner) = group
+            .iter()
+            .filter(|top| path_matches_root(&path, top))
+            .max_by_key(|top| top.len())
+        else {
+            continue;
+        };
+        // Keep a nested Keel project's relative directory inside each of
+        // its worktrees rather than broadening to the whole repository.
+        let suffix = &path[owner.len()..];
+        for top in &group {
+            let related = format!("{top}{suffix}");
+            if lock
+                .as_ref()
+                .is_none_or(|fence| path_matches_root(&related, fence))
+            {
+                add(related);
+            }
+            if suffix.is_empty() {
+                enumerated.insert(top.clone());
+            }
+        }
+    }
+    AttributionRoots::new(paths, lock)
 }
 
 fn title(text: &str, path: &Path) -> String {
@@ -1073,7 +1326,8 @@ pub(crate) struct Detail {
 fn detail(
     root: &Path,
     doc: &Document,
-    roots: &[String],
+    roots: &AttributionRoots,
+    cache: &mut aliases::Cache,
     project_only: bool,
     turn_limit: usize,
     linked: bool,
@@ -1082,7 +1336,7 @@ fn detail(
     let mut count = 0;
     let mut first_user = false;
     let mut name = String::new();
-    let project = read_document(doc, roots, turn_limit > 0, |role, text, stamp| {
+    let project = read_document(doc, roots, cache, turn_limit > 0, |role, text, stamp| {
         if turns.len() < turn_limit {
             turns.push(Turn {
                 role,
@@ -1115,41 +1369,47 @@ fn detail(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn sessions(
     root: &Path,
     source: Option<&str>,
     limit: usize,
     project: bool,
 ) -> Result<Vec<Session>> {
-    sessions_for(root, None, source, limit, project)
+    sessions_with_scope(root, &[], source, limit, project, MemoryScope::default())
 }
 
+#[cfg(test)]
 pub(crate) fn sessions_linked(
     root: &Path,
     roots: &[PathBuf],
     source: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Session>> {
-    sessions_for(root, Some(roots), source, limit, true)
+    sessions_with_scope(root, roots, source, limit, true, MemoryScope::default())
 }
 
-fn sessions_for(
+pub(crate) fn sessions_with_scope(
     root: &Path,
-    linked: Option<&[PathBuf]>,
+    repos: &[PathBuf],
     source: Option<&str>,
     limit: usize,
     project: bool,
+    scope: MemoryScope<'_>,
 ) -> Result<Vec<Session>> {
     validate_source(source)?;
-    let roots = if project {
-        normalized_roots(root, linked)
-    } else {
-        Vec::new()
-    };
-    let mut best: Vec<(i64, Session)> = Vec::new();
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let linked = (!repos.is_empty()).then_some(repos);
+    let project = project || linked.is_some();
+    let roots = if project {
+        attribution_roots(root, linked, source, scope)
+    } else {
+        AttributionRoots::default()
+    };
+    let mut cache = aliases::Cache::new();
+    let mut best: Vec<(i64, Session)> = Vec::new();
     let mut seen = HashSet::new();
     for doc in selected_documents(root, linked, source)? {
         if !seen.insert((doc.source, doc.path.clone())) {
@@ -1163,7 +1423,7 @@ fn sessions_for(
             continue;
         }
         if let Some(Detail { summary, .. }) =
-            detail(root, &doc, &roots, project, 0, linked.is_some())
+            detail(root, &doc, &roots, &mut cache, project, 0, linked.is_some())
         {
             let index = best.partition_point(|(modified, current)| {
                 *modified > doc.modified_ms
@@ -1183,10 +1443,12 @@ fn sessions_for(
 pub(crate) fn show(root: &Path, id: &str, limit: usize) -> Result<Detail> {
     let mut found = None;
     let mut ambiguous = false;
+    let roots = AttributionRoots::default();
+    let mut cache = aliases::Cache::new();
     for doc in documents(root, None)? {
         let key = doc.id();
         if key.ends_with(id)
-            && let Some(result) = detail(root, &doc, &[], false, limit, false)
+            && let Some(result) = detail(root, &doc, &roots, &mut cache, false, limit, false)
         {
             if key == id {
                 return Ok(result);
@@ -1799,14 +2061,20 @@ impl Corpus {
 }
 
 struct SearchContext<'a> {
-    roots: &'a [String],
+    roots: &'a AttributionRoots,
     query: &'a Query,
     echo_terms: &'a [&'a str],
     options: &'a SearchOptions<'a>,
     since: Option<i64>,
 }
 
-fn scan_one(doc: &Document, order: usize, context: &SearchContext<'_>, corpus: &mut Corpus) {
+fn scan_one(
+    doc: &Document,
+    order: usize,
+    context: &SearchContext<'_>,
+    corpus: &mut Corpus,
+    cache: &mut aliases::Cache,
+) {
     let mut turn = 0;
     let first = corpus.hits.len();
     // Gemini visits messages as it parses them. Do not commit any contribution
@@ -1819,7 +2087,7 @@ fn scan_one(doc: &Document, order: usize, context: &SearchContext<'_>, corpus: &
     };
     let counts = if staged { &mut df } else { &mut corpus.df };
     let (mut total, mut size) = (0, 0);
-    let Some(project) = read_document(doc, context.roots, true, |role, text, timestamp| {
+    let Some(project) = read_document(doc, context.roots, cache, true, |role, text, timestamp| {
         turn += 1;
         if context.options.role.is_some_and(|filter| filter != role) {
             return;
@@ -1874,27 +2142,31 @@ fn scan_one(doc: &Document, order: usize, context: &SearchContext<'_>, corpus: &
     }
 }
 
+#[cfg(test)]
 pub(crate) fn search(root: &Path, query: &str, options: SearchOptions<'_>) -> Result<Vec<Hit>> {
-    search_for(root, None, query, options)
+    search_with_scope(root, &[], query, options, MemoryScope::default())
 }
 
+#[cfg(test)]
 pub(crate) fn search_linked(
     root: &Path,
     roots: &[PathBuf],
     query: &str,
-    mut options: SearchOptions<'_>,
-) -> Result<Vec<Hit>> {
-    options.project_only = true;
-    search_for(root, Some(roots), query, options)
-}
-
-fn search_for(
-    root: &Path,
-    linked: Option<&[PathBuf]>,
-    query: &str,
     options: SearchOptions<'_>,
 ) -> Result<Vec<Hit>> {
+    search_with_scope(root, roots, query, options, MemoryScope::default())
+}
+
+pub(crate) fn search_with_scope(
+    root: &Path,
+    repos: &[PathBuf],
+    query: &str,
+    mut options: SearchOptions<'_>,
+    scope: MemoryScope<'_>,
+) -> Result<Vec<Hit>> {
     validate_source(options.source)?;
+    let linked = (!repos.is_empty()).then_some(repos);
+    options.project_only |= linked.is_some();
     if options.per_session == 0 {
         bail!("--per-session must be at least 1");
     }
@@ -1936,7 +2208,7 @@ fn search_for(
         .collect::<Vec<_>>();
     let mut transcripts = explicit.clone();
     transcripts.extend(active.iter().map(|id| trim(id)).filter(|id| !id.is_empty()));
-    let roots = normalized_roots(root, linked);
+    let roots = attribution_roots(root, linked, options.source, scope);
     let mut seen_documents = HashSet::new();
     let documents: Vec<_> = selected_documents(root, linked, options.source)?
         .filter(|doc| seen_documents.insert((doc.source, doc.path.clone())))
@@ -1969,12 +2241,13 @@ fn search_for(
     let mut corpus = Corpus::new(term_count);
     let scan = || {
         let mut output = Corpus::new(term_count);
+        let mut cache = aliases::Cache::new();
         loop {
             let order = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(doc) = documents.get(order) else {
                 break;
             };
-            scan_one(doc, order, &context, &mut output);
+            scan_one(doc, order, &context, &mut output, &mut cache);
         }
         output
     };
@@ -2068,6 +2341,214 @@ fn search_for(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn directory_needles_allow_command_keys_encoded_names_and_filesystem_roots() {
+        let doc = synthetic_doc();
+        let roots = AttributionRoots::new(
+            vec!["c:/work/repo".into(), "d:/开发 kit".into(), "/".into()],
+            None,
+        );
+        let mut rate = Attribution::new(&roots, &doc);
+        let mut cache = aliases::Cache::new();
+        for frame in [
+            r#"{"type":"tool_call","input":{"cwd":"C:/Work/Repo","CommandLine":"keel -C C:/Work/Repo mem search 'marker'"}}"#,
+            r#"{"type":"tool_call","input":{"cwd":"C:/Work/Repo","cmd-line":["keel.exe","-C","C:/Work/Repo","mem","search","marker"]}}"#,
+        ] {
+            rate.observe_line(frame, &mut cache);
+            assert!(!rate.any(), "{frame}");
+        }
+        rate.observe_line(
+            r#"{"type":"tool_call","Command_Line":"git -C C:/Work/rEpO status"}"#,
+            &mut cache,
+        );
+        assert!(rate.matched[0]);
+        rate.observe_line(
+            r#"{"type":"tool_call","input":{"uri":"file:///D:/%E5%BC%80%E5%8F%91%20Kit/main.rs"}}"#,
+            &mut cache,
+        );
+        assert!(rate.matched[1]);
+        rate.observe_line(r#"{"cwd":"/folder-without-a-needle"}"#, &mut cache);
+        assert!(rate.matched[2]);
+
+        let root = AttributionRoots::new(vec!["d:/开发 kit".into()], None);
+        let mut rate = Attribution::new(&root, &doc);
+        rate.observe_line(r#"{"cwd":"D:/\u5f00\u53d1 Kit/src"}"#, &mut cache);
+        assert!(rate.any());
+
+        let root = AttributionRoots::new(vec!["c:/work/repo".into()], None);
+        let rate = Attribution::new(&root, &doc);
+        assert!(!rate.might_match(r#"{"type":"tool_call","input":{"path":"C:/other/notes"}}"#));
+    }
+
+    fn synthetic_doc() -> Document {
+        Document {
+            source: "codex",
+            path: PathBuf::from("unused-synthetic.jsonl"),
+            modified_ms: 0,
+            claude_dir: None,
+        }
+    }
+
+    #[test]
+    fn aliases_resolve_locally_and_remain_fenced() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("parent/actual project");
+        let parent = root.parent().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let alias_parent = temp.path().join("alias_parent");
+        let alias_root = parent.join("different_name");
+        #[cfg(unix)]
+        let link = |from: &Path, to: &Path| std::os::unix::fs::symlink(from, to).unwrap();
+        #[cfg(windows)]
+        let link = |from: &Path, to: &Path| {
+            if std::os::windows::fs::symlink_dir(from, to).is_err() {
+                // NTFS junctions are supported without developer-mode or
+                // symlink privileges. Both operands are synthetic temp paths.
+                assert!(
+                    std::process::Command::new("cmd")
+                        .args(["/D", "/C", "mklink", "/J"])
+                        .arg(to)
+                        .arg(from)
+                        .output()
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            }
+        };
+        link(parent, &alias_parent);
+        link(&root, &alias_root);
+        let canonical = canonical_normalized_path(&root).unwrap();
+        let roots = AttributionRoots::new(vec![canonical.clone()], None);
+        let doc = synthetic_doc();
+        let mut cache = aliases::Cache::new();
+        for alias in [
+            alias_parent.join("actual project/src"),
+            alias_root.join("src"),
+        ] {
+            let frame = serde_json::json!({"type":"tool_call","input":{"path":alias}}).to_string();
+            let mut rate = Attribution::new(&roots, &doc);
+            rate.observe_line(&frame, &mut cache);
+            assert!(rate.any(), "{frame}");
+        }
+        assert_eq!(cache.len(), 2);
+        let locked = AttributionRoots::new(vec![canonical.clone()], Some(canonical));
+        let mut rate = Attribution::new(&locked, &doc);
+        rate.observe_line(
+            &serde_json::json!({"cwd":alias_root}).to_string(),
+            &mut aliases::Cache::new(),
+        );
+        assert!(!rate.any());
+        assert!(
+            aliases::resolve(r"\\server\share\folder", |_| panic!(
+                "UNC reached the filesystem filter"
+            ))
+            .is_none()
+        );
+        assert!(
+            aliases::resolve("file://server/share/folder", |_| panic!(
+                "UNC URI reached the filesystem filter"
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn real_worktree_group_adds_only_transcript_roots_and_respects_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("primary");
+        let sibling = temp.path().join("sibling with spaces");
+        fs::create_dir(&primary).unwrap();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .current_dir(&primary)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        git(&["-c", "init.templateDir=", "init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Keel fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ]);
+        git(&[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            sibling.to_str().unwrap(),
+        ]);
+        let primary_path = canonical_normalized_path(&primary).unwrap();
+        let sibling_path = canonical_normalized_path(&sibling).unwrap();
+        let paths = |scope| {
+            attribution_roots(&sibling, None, Some("codex"), scope)
+                .targets
+                .into_iter()
+                .map(|item| item.path)
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(
+            paths(MemoryScope::default()),
+            HashSet::from([primary_path, sibling_path.clone()])
+        );
+        assert_eq!(
+            paths(MemoryScope {
+                include_worktrees: false,
+                locked_root: None
+            }),
+            HashSet::from([sibling_path.clone()])
+        );
+        assert_eq!(
+            paths(MemoryScope {
+                include_worktrees: true,
+                locked_root: Some(&sibling)
+            }),
+            HashSet::from([sibling_path])
+        );
+        let docs = selected_documents(&sibling, None, Some("keel"))
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert!(docs.is_empty());
+        fs::create_dir_all(primary.join(".keel/tasks/task")).unwrap();
+        fs::write(
+            primary.join(".keel/tasks/task/spec.md"),
+            "must not scan sibling artifacts",
+        )
+        .unwrap();
+        assert_eq!(
+            selected_documents(&sibling, None, Some("keel"))
+                .unwrap()
+                .count(),
+            0
+        );
+        let data = serde_json::json!({"cwd":primary}).to_string();
+        let roots = attribution_roots(&sibling, None, Some("codex"), MemoryScope::default());
+        let doc = synthetic_doc();
+        let mut rate = Attribution::new(&roots, &doc);
+        rate.observe_line(&data, &mut aliases::Cache::new());
+        assert!(rate.any());
+    }
 
     #[test]
     fn metadata_matches_components_across_path_styles_and_file_uris() {
@@ -2256,14 +2737,24 @@ mod tests {
             };
             for root in &roots {
                 assert!(
-                    read_document(&doc, std::slice::from_ref(root), true, |_, _, _| {})
-                        == Some(true),
+                    read_document(
+                        &doc,
+                        &AttributionRoots::new(vec![root.clone()], None),
+                        &mut aliases::Cache::new(),
+                        true,
+                        |_, _, _| {}
+                    ) == Some(true),
                     "{source} {root}"
                 );
             }
             assert!(
-                read_document(&doc, &["c:/work/repo-other".into()], true, |_, _, _| {})
-                    == Some(false),
+                read_document(
+                    &doc,
+                    &AttributionRoots::new(vec!["c:/work/repo-other".into()], None),
+                    &mut aliases::Cache::new(),
+                    true,
+                    |_, _, _| {}
+                ) == Some(false),
                 "{source}"
             );
         }
@@ -2283,8 +2774,19 @@ mod tests {
             r#"{"messages":[{"type":"user","content":"needle"}],"cwd":"C:/repo","broken":}"#,
         )
         .unwrap();
-        let roots = ["c:/repo".to_owned()];
-        assert!(detail(temp.path(), &doc, &roots, false, 1, false).is_none());
+        let roots = AttributionRoots::new(vec!["c:/repo".to_owned()], None);
+        assert!(
+            detail(
+                temp.path(),
+                &doc,
+                &roots,
+                &mut aliases::Cache::new(),
+                false,
+                1,
+                false
+            )
+            .is_none()
+        );
         for project_only in [false, true] {
             let options = SearchOptions {
                 source: Some("gemini"),
@@ -2305,7 +2807,7 @@ mod tests {
                 since: None,
             };
             let mut corpus = Corpus::new(1);
-            scan_one(&doc, 0, &context, &mut corpus);
+            scan_one(&doc, 0, &context, &mut corpus, &mut aliases::Cache::new());
             assert!(corpus.hits.is_empty());
             assert_eq!((corpus.turns, corpus.length, corpus.df), (0, 0, vec![0]));
         }
@@ -2319,8 +2821,12 @@ mod tests {
             modified_ms: 0,
             claude_dir: None,
         };
-        let roots = ["c:/work/repo".to_owned(), "d:/sdk workspace".to_owned()];
+        let roots = AttributionRoots::new(
+            vec!["c:/work/repo".to_owned(), "d:/sdk workspace".to_owned()],
+            None,
+        );
         let mut ownership = Attribution::new(&roots, &doc);
+        let mut cache = aliases::Cache::new();
         for line in [
             r#"{"type":"function_call_output","cwd":"C:/work/repo","output":{"path":"D:/sdk workspace"}}"#,
             r#"{"type":"tool","cwd":"C:/work/repo","state":{"output":{"root":"D:/sdk workspace"}}}"#,
@@ -2330,15 +2836,17 @@ mod tests {
             r#"{"role":"user","content":"I opened C:/work/repo and D:/sdk workspace"}"#,
             r#"{"type":"turn_context","payload":{"cwd":"C:/work/repo-other"}}"#,
         ] {
-            ownership.observe_line(line);
+            ownership.observe_line(line, &mut cache);
             assert!(!ownership.any(), "{line}");
         }
         ownership.observe_line(
             r#"{"type":"tool_call","command":"read","input":{"cwd":"C:/Work/Repo/src"}}"#,
+            &mut cache,
         );
         assert_eq!(ownership.remaining, 1);
         ownership.observe_line(
             r#"{"type":"TOOL_CALL","input":{"paths":["file:///D:/sdk%20workspace/src"]}}"#,
+            &mut cache,
         );
         assert_eq!(ownership.remaining, 0);
     }
@@ -2609,9 +3117,15 @@ mod tests {
         );
         fs::write(&doc.path, bytes).unwrap();
         let mut parsed = Vec::new();
-        let _ = read_document(&doc, &["/repo".into()], false, |role, text, timestamp| {
-            parsed.push((role, text.to_owned(), timestamp.map(str::to_owned)))
-        });
+        let _ = read_document(
+            &doc,
+            &AttributionRoots::new(vec!["/repo".into()], None),
+            &mut aliases::Cache::new(),
+            false,
+            |role, text, timestamp| {
+                parsed.push((role, text.to_owned(), timestamp.map(str::to_owned)))
+            },
+        );
         assert_eq!(
             parsed,
             [

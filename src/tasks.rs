@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use chrono::{Local, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::fs;
+use std::{collections::HashSet, fs};
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -379,6 +379,68 @@ pub(crate) fn update(root: &Path, id: &str, action: &str) -> Result<Record> {
     }
 }
 
+pub(crate) fn update_repos(
+    root: &Path,
+    id: &str,
+    action: &str,
+    selectors: &[String],
+    locked_root: Option<&Path>,
+) -> Result<Record> {
+    anyhow::ensure!(matches!(action, "link" | "unlink"), "Invalid repository action");
+    anyhow::ensure!(!selectors.is_empty(), "At least one repository selector is required");
+    let (dir, mut meta) = task(root, id)?;
+    let dest = dir.join("meta.json");
+    crate::paths::check_write(root, &dest)?;
+    let base = paths::canonicalize(root)?;
+    let links = crate::config::load(&base)?.repos;
+    if action == "link" {
+        let requested = repos::resolve(&base, selectors, false, locked_root)?;
+        let mut seen = HashSet::new();
+        let mut seen_missing = HashSet::new();
+        let mut references = Vec::new();
+        for saved in &meta.repos {
+            let existing = repos::resolve_with_task(
+                &base, &[], false, std::slice::from_ref(saved), locked_root,
+            )?;
+            if let Some(target) = existing.targets.get(1) {
+                if seen.insert(target.root.clone()) {
+                    references.push(target.selection.clone());
+                }
+            } else if !existing.skipped_repos.is_empty()
+                && seen_missing.insert(repos::selector_identity(&base, saved, &links, locked_root)?)
+            {
+                references.push(saved.clone());
+            }
+        }
+        for target in requested.targets.into_iter().skip(1) {
+            if seen.insert(target.root) {
+                references.push(target.selection);
+            }
+        }
+        meta.repos = references;
+    } else {
+        let identity = |value: &str| repos::selector_identity(&base, value, &links, locked_root);
+        let removed = selectors.iter().map(|value| identity(value)).collect::<Result<HashSet<_>>>()?;
+        meta.repos.retain(|saved| {
+            !selectors.iter().any(|selector| trim(selector) == trim(saved))
+                && !identity(saved).is_ok_and(|path| removed.contains(&path))
+        });
+    }
+    meta.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    // Preserve independent metadata keys and never read or rewrite spec.md.
+    let mut source: Value = serde_json::from_slice(&fs::read(&dest)?)?;
+    let fields = source.as_object_mut().ok_or_else(|| anyhow::anyhow!("Invalid task metadata"))?;
+    fields.insert("updatedAt".into(), json!(meta.updated_at));
+    if meta.repos.is_empty() {
+        fields.remove("repos");
+    } else {
+        fields.insert("repos".into(), json!(meta.repos));
+    }
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&source)?);
+    crate::paths::write_bytes(&dest, bytes.as_bytes(), true)?;
+    Ok(record(root, &dir, meta))
+}
+
 pub(crate) fn show(root: &Path, id: &str) -> Result<Detail> {
     let (dir, meta) = task(root, id)?;
     read_detail(root, &dir, meta)
@@ -396,6 +458,39 @@ fn read_detail(root: &Path, dir: &Path, meta: Meta) -> Result<Detail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_deduplicate_and_unlink_is_possible_without_a_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("base");
+        let peer = dir.path().join("peer");
+        fs::create_dir_all(root.join(".keel")).unwrap();
+        fs::create_dir_all(peer.join(".keel")).unwrap();
+        fs::write(root.join(".keel/config.yaml"), "version: 1\nrepos: [{name: sdk, path: ../peer}]\n").unwrap();
+        fs::write(peer.join(".keel/config.yaml"), "version: 1\n").unwrap();
+        let item = create(&root, "Linked fixture", None).unwrap();
+        let spec = root.join(&item.spec_file);
+        let saved = "# Agent-written acceptance\r\nKeep this byte-for-byte.\r\n";
+        fs::write(&spec, saved).unwrap();
+        let (task_dir, _) = task(&root, &item.meta.id).unwrap();
+        let meta_file = task_dir.join("meta.json");
+        let mut raw: Value = serde_json::from_slice(&fs::read(&meta_file).unwrap()).unwrap();
+        raw["customTag"] = json!("remains");
+        fs::write(&meta_file, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let locked_root = paths::canonicalize(&root).unwrap();
+        assert!(update_repos(&root, &item.meta.id, "link", &["sdk".into()], Some(&locked_root)).is_err());
+        assert!(update_repos(&root, &item.meta.id, "link", &[], None).is_err());
+        let updated = update_repos(&root, &item.meta.id, "link", &["sdk".into(), "../peer".into(), peer.to_string_lossy().into_owned()], None).unwrap();
+        assert_eq!(updated.meta.repos, ["sdk"]);
+        assert_eq!(updated.meta.status, "open");
+        fs::remove_dir_all(&peer).unwrap();
+        let unlinked = update_repos(&root, &item.meta.id, "unlink", &[peer.to_string_lossy().into_owned()], None).unwrap();
+        assert!(unlinked.meta.repos.is_empty());
+        assert_eq!(fs::read(spec).unwrap(), saved.as_bytes());
+        let raw: Value = serde_json::from_slice(&fs::read(meta_file).unwrap()).unwrap();
+        assert_eq!(raw["customTag"], "remains");
+        assert!(raw.get("repos").is_none());
+    }
 
     #[test]
     fn creation_matches_file_contract_and_reserves_unique_ids() {

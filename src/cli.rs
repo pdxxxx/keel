@@ -1,7 +1,7 @@
 use crate::{
     ablate,
     config::Jobs,
-    doctor, git, init, linked, mcp, mem, migrate, paths, rules,
+    context, doctor, git, init, linked, mcp, mem, migrate, paths, rules,
     snapshot::{self, Operation},
     tasks, verify,
 };
@@ -83,6 +83,19 @@ enum Action {
         #[arg(long, value_name = "ID")]
         task: Option<String>,
     },
+    #[command(about = "Read useful starting context without writing files")]
+    Context {
+        #[command(flatten)]
+        selection: Selection,
+        #[command(flatten)]
+        linked: LinkedArgs,
+        #[arg(long)]
+        no_body: bool,
+        #[arg(long, default_value_t = 5)]
+        sessions: usize,
+        #[arg(long, default_value_t = 5)]
+        hotspots: usize,
+    },
     #[command(about = "Rank existing files by recent Git bug-fix activity")]
     Hotspots {
         #[arg(long,default_value_t=100,value_parser=positive)]
@@ -106,7 +119,7 @@ enum Action {
     },
     #[command(about = "Restore a verified ablation snapshot")]
     Restore(Recovery),
-    #[command(about = "Serve 13 tools over JSON-RPC stdio")]
+    #[command(about = "Serve 15 tools over JSON-RPC stdio")]
     Mcp {
         #[arg(long, help = "Reject tool roots outside the startup directory")]
         lock_root: bool,
@@ -165,8 +178,13 @@ enum Rules {
         selection: Selection,
         #[arg(long)]
         no_global: bool,
+        #[arg(long)]
+        body: bool,
         #[command(flatten)]
         linked: LinkedArgs,
+    },
+    Show {
+        id: String,
     },
     Add {
         id: String,
@@ -210,6 +228,16 @@ enum Task {
         #[command(flatten)]
         linked: LinkedArgs,
     },
+    Link {
+        id: String,
+        #[arg(long = "repo", value_name = "NAME|PATH", required = true)]
+        repos: Vec<String>,
+    },
+    Unlink {
+        id: String,
+        #[arg(long = "repo", value_name = "NAME|PATH", required = true)]
+        repos: Vec<String>,
+    },
     Done {
         id: String,
     },
@@ -229,8 +257,17 @@ struct Filter {
     scope: String,
     #[arg(long = "repo", value_name = "NAME|PATH")]
     repos: Vec<String>,
+    #[arg(long, help = "Do not include sessions from sibling Git worktrees")]
+    no_worktrees: bool,
 }
 impl Filter {
+    fn memory_scope(&self) -> mem::MemoryScope<'static> {
+        mem::MemoryScope {
+            include_worktrees: !self.no_worktrees,
+            ..Default::default()
+        }
+    }
+
     fn options(&self) -> linked::Options<'_> {
         linked::Options {
             explicit: &self.repos,
@@ -330,6 +367,7 @@ impl Cli {
                 linked, task: None, ..
             }
             | Action::Rules(Rules::Match { linked, .. })
+            | Action::Context { linked, .. }
             | Action::Task(Task::List { linked, .. } | Task::Show { linked, .. }) => {
                 Some(&mut linked.repos)
             }
@@ -409,6 +447,8 @@ pub(crate) fn run() -> Result<()> {
             | Action::Rules(Rules::Add { .. })
             | Action::Task(
                 Task::Create { .. }
+                    | Task::Link { .. }
+                    | Task::Unlink { .. }
                     | Task::Done { .. }
                     | Task::Reopen { .. }
                     | Task::Archive { .. }
@@ -481,15 +521,21 @@ pub(crate) fn run() -> Result<()> {
                 paths,
                 selection,
                 no_global,
+                body,
                 linked,
-            } => cli.print(&rules::match_across(
+            } => cli.print(&rules::match_across_with(
                 cli.resolved.as_ref().expect("root was selected"),
                 paths,
                 selection.mode(),
-                !no_global,
-                cli.root.is_some(),
-                linked.options(),
+                rules::MatchOptions {
+                    include_global: !no_global,
+                    include_body: *body,
+                    pinned: cli.root.is_some(),
+                    linked: linked.options(),
+                    ..Default::default()
+                },
             )?),
+            Rules::Show { id } => cli.print(&rules::show(root, id)?),
             Rules::Add {
                 id,
                 summary,
@@ -548,6 +594,12 @@ pub(crate) fn run() -> Result<()> {
             Task::Show { id, linked } => {
                 cli.print(&tasks::show_selected(root, id, linked.options())?)
             }
+            Task::Link { id, repos } => {
+                cli.print(&tasks::update_repos(root, id, "link", repos, None)?)
+            }
+            Task::Unlink { id, repos } => {
+                cli.print(&tasks::update_repos(root, id, "unlink", repos, None)?)
+            }
             Task::Done { id } => cli.print(&tasks::update(root, id, "done")?),
             Task::Reopen { id } => cli.print(&tasks::update(root, id, "reopen")?),
             Task::Archive { id } => cli.print(&tasks::update(root, id, "archive")?),
@@ -598,6 +650,22 @@ pub(crate) fn run() -> Result<()> {
             }
             Ok(())
         }
+        Action::Context {
+            selection,
+            linked,
+            no_body,
+            sessions,
+            hotspots,
+        } => cli.print(&context::collect(
+            cli.resolved.as_ref().expect("root was selected"),
+            context::Options {
+                changes: Some(selection.mode().unwrap_or(git::Changes::Working)),
+                linked: linked.options(),
+                include_body: !no_body,
+                sessions: *sessions,
+                hotspots: *hotspots,
+            },
+        )?),
         Action::Hotspots { commits, limit } => cli.print(&git::hotspots(root, *commits, *limit)),
         Action::Mem(action) => match action {
             Memory::Sources { source } => cli.print(&mem::sources(root, source.as_deref())?),
@@ -610,15 +678,23 @@ pub(crate) fn run() -> Result<()> {
                         .iter()
                         .map(|repo| repo.root.clone())
                         .collect::<Vec<_>>();
-                    let rows =
-                        mem::sessions_linked(root, &roots, filter.source.as_deref(), *limit)?;
+                    let rows = mem::sessions_with_scope(
+                        root,
+                        &roots,
+                        filter.source.as_deref(),
+                        *limit,
+                        true,
+                        filter.memory_scope(),
+                    )?;
                     cli.print(&linked::items(rows, &targets))
                 } else {
-                    cli.print(&mem::sessions(
+                    cli.print(&mem::sessions_with_scope(
                         root,
+                        &[],
                         filter.source.as_deref(),
                         *limit,
                         filter.scope == "project",
+                        filter.memory_scope(),
                     )?)
                 }
             }
@@ -651,10 +727,22 @@ pub(crate) fn run() -> Result<()> {
                         .iter()
                         .map(|repo| repo.root.clone())
                         .collect::<Vec<_>>();
-                    let rows = mem::search_linked(root, &roots, query, filters)?;
+                    let rows = mem::search_with_scope(
+                        root,
+                        &roots,
+                        query,
+                        filters,
+                        filter.memory_scope(),
+                    )?;
                     cli.print(&linked::items(rows, &targets))
                 } else {
-                    cli.print(&mem::search(root, query, filters)?)
+                    cli.print(&mem::search_with_scope(
+                        root,
+                        &[],
+                        query,
+                        filters,
+                        filter.memory_scope(),
+                    )?)
                 }
             }
             Memory::Show { session_id, limit } => cli.print(&mem::show(root, session_id, *limit)?),

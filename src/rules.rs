@@ -19,6 +19,8 @@ pub(crate) struct Rule {
     severity: &'static str,
     paths: Vec<String>,
     global: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -36,8 +38,28 @@ pub(crate) struct Validation {
     pub warnings: Option<Vec<Issue>>,
 }
 
-// CLI and MCP share the same path attribution and repository selection.
-pub(crate) fn match_across(
+pub(crate) struct MatchOptions<'a> {
+    pub include_global: bool,
+    pub include_body: bool,
+    pub pinned: bool,
+    pub best_effort_git: bool,
+    pub linked: linked::Options<'a>,
+}
+
+impl Default for MatchOptions<'_> {
+    fn default() -> Self {
+        Self {
+            include_global: true,
+            include_body: false,
+            pinned: false,
+            best_effort_git: false,
+            linked: linked::Options::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+fn match_across(
     fallback: &paths::RootSelection,
     targets: &[String],
     git_mode: Option<git::Changes<'_>>,
@@ -45,12 +67,34 @@ pub(crate) fn match_across(
     pinned: bool,
     options: linked::Options<'_>,
 ) -> Result<JsonValue> {
+    match_across_with(
+        fallback,
+        targets,
+        git_mode,
+        MatchOptions { include_global, pinned, linked: options, ..Default::default() },
+    )
+}
+
+// CLI, MCP and context share the same path attribution and repository selection.
+pub(crate) fn match_across_with(
+    fallback: &paths::RootSelection,
+    targets: &[String],
+    git_mode: Option<git::Changes<'_>>,
+    options: MatchOptions<'_>,
+) -> Result<JsonValue> {
+    let MatchOptions {
+        include_global,
+        include_body,
+        pinned,
+        best_effort_git,
+        linked: options,
+    } = options;
     let mut groups = if targets.is_empty() {
         Vec::new()
     } else {
         repos::group_rule_paths(targets, &fallback.path, pinned, options.locked_root)?
     };
-    if options.requested() && git_mode.is_none() {
+    if options.requested() && git_mode.is_none() && !best_effort_git {
         bail!("Linked rule matching requires Git changes; pass --git, --staged or --base");
     }
     let selected = if options.requested() {
@@ -78,10 +122,18 @@ pub(crate) fn match_across(
     for group in groups {
         let mut targets: BTreeSet<_> = group.paths.into_iter().collect();
         if let Some(mode) = git_mode {
-            targets.extend(git::changed_files(&group.root, mode)?);
+            match git::changed_files(&group.root, mode) {
+                Ok(changes) => targets.extend(changes),
+                Err(error) if best_effort_git && error.is::<git::NoWorktree>() => {}
+                Err(error) => return Err(error),
+            }
         }
         let targets: Vec<_> = targets.into_iter().collect();
-        let matched = matching(&group.root, &targets, include_global)?;
+        let matched = if include_body {
+            matching_with_body(&group.root, &targets, include_global, true)?
+        } else {
+            matching(&group.root, &targets, include_global)?
+        };
         projects.push(json!({
             "root": paths::display(&group.root),
             "rootFallback": fallback.fallback && group.root == fallback.path,
@@ -154,6 +206,10 @@ fn severity(value: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn list(root: &Path) -> Result<Vec<Rule>> {
+    list_with_body(root, false)
+}
+
+fn list_with_body(root: &Path, include_body: bool) -> Result<Vec<Rule>> {
     let dir = root.join(".keel/rules");
     let mut rules = Vec::new();
     for path in files(&dir)? {
@@ -187,9 +243,19 @@ pub(crate) fn list(root: &Path) -> Result<Vec<Rule>> {
                 .unwrap_or("guideline"),
             global: paths.is_empty(),
             paths,
+            body: include_body.then(|| trim(body).to_owned()),
         });
     }
     Ok(rules)
+}
+
+pub(crate) fn show(root: &Path, id: &str) -> Result<Rule> {
+    let mut rules = list_with_body(root, true)?.into_iter().filter(|rule| rule.id == id);
+    let rule = rules.next().ok_or_else(|| anyhow::anyhow!("Rule not found: {id}"))?;
+    if rules.next().is_some() {
+        bail!("Rule ID is ambiguous: {id}");
+    }
+    Ok(rule)
 }
 
 pub(crate) fn add(
@@ -247,6 +313,7 @@ pub(crate) fn add(
         severity,
         global: paths.is_empty(),
         paths,
+        body: None,
     })
 }
 
@@ -301,9 +368,18 @@ pub(crate) fn matches_paths(patterns: &[String], targets: &[String]) -> Result<b
 }
 
 pub(crate) fn matching(root: &Path, targets: &[String], include_global: bool) -> Result<Vec<Rule>> {
+    matching_with_body(root, targets, include_global, false)
+}
+
+fn matching_with_body(
+    root: &Path,
+    targets: &[String],
+    include_global: bool,
+    include_body: bool,
+) -> Result<Vec<Rule>> {
     let targets: Vec<_> = targets.iter().map(|target| posix(&posix(target))).collect();
     let mut matched = Vec::new();
-    for rule in list(root)? {
+    for rule in list_with_body(root, include_body)? {
         if rule.global {
             if include_global {
                 matched.push(rule);
@@ -469,6 +545,43 @@ pub(crate) fn check(root: &Path, stale: bool) -> Result<Validation> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn body_is_opt_in_and_show_uses_exact_ids() {
+        let repo = tempfile::tempdir().unwrap();
+        let path = repo.path();
+        let rule = add(path, "auth-policy", "Authorize once", None, &[], Some("\n## Why\n\nCheck once.\n"), false).unwrap();
+        assert!(serde_json::to_value(rule).unwrap().get("body").is_none());
+        let selected = crate::paths::RootSelection { path: path.to_owned(), fallback: false };
+        let without = match_across(&selected, &[], None, true, false, linked::Options::default()).unwrap();
+        assert!(without["matched"][0].get("body").is_none());
+        let with = match_across_with(&selected, &[], None, MatchOptions {include_body:true,..Default::default()}).unwrap();
+        assert_eq!(with["matched"][0]["body"], "## Why\n\nCheck once.");
+        assert_eq!(serde_json::to_value(show(path, "auth-policy").unwrap()).unwrap(), with["matched"][0]);
+        assert!(show(path, "auth").is_err());
+    }
+
+    #[test]
+    fn context_groups_include_bodies_even_without_git_changes() {
+        let parent = tempfile::tempdir().unwrap();
+        let base = parent.path().join("base");
+        let peer = parent.path().join("peer");
+        for (root, id, body) in [(&base, "base-policy", "Base body"), (&peer, "peer-policy", "Peer body")] {
+            std::fs::create_dir_all(root.join(".keel")).unwrap();
+            std::fs::write(root.join(".keel/config.yaml"), "version: 1\n").unwrap();
+            add(root, id, id, None, &[], Some(body), false).unwrap();
+        }
+        let selected = crate::paths::RootSelection { path: paths::canonicalize(&base).unwrap(), fallback: false };
+        let explicit = vec![peer.to_string_lossy().into_owned()];
+        let linked = linked::Options { explicit: &explicit, ..Default::default() };
+        assert!(match_across(&selected, &[], None, true, false, linked).is_err());
+        let result = match_across_with(&selected, &[], None, MatchOptions {
+            include_body: true, best_effort_git: true, linked, ..Default::default()
+        }).unwrap();
+        assert_eq!(result["projects"][0]["matched"][0]["body"], "Base body");
+        assert_eq!(result["projects"][1]["matched"][0]["body"], "Peer body");
+        assert_eq!(result["projects"][0]["targets"], json!([]));
+    }
 
     #[test]
     fn stale_check_excludes_build_trees_and_keeps_warnings_separate_from_validity() {

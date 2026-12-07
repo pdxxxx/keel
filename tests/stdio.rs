@@ -8,7 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_keel");
-const TOOLS: [&str; 13] = [
+const TOOLS: [&str; 15] = [
     "keel_rules_list",
     "keel_rules_match",
     "keel_rules_check",
@@ -22,6 +22,8 @@ const TOOLS: [&str; 13] = [
     "keel_rules_add",
     "keel_task_update",
     "keel_hotspots",
+    "keel_rules_show",
+    "keel_context",
 ];
 
 struct Fixture {
@@ -259,10 +261,11 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
             .collect::<Vec<_>>(),
         TOOLS
     );
-    let expected_keys: [&[&str]; 13] = [
+    let expected_keys: [&[&str]; 15] = [
         &["root"],
         &[
             "git",
+            "includeBody",
             "includeGlobal",
             "includeLinked",
             "paths",
@@ -285,6 +288,7 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
         &[
             "excludeSession",
             "includeActive",
+            "includeWorktrees",
             "limit",
             "perSession",
             "query",
@@ -295,13 +299,30 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
             "since",
             "source",
         ],
-        &["limit", "repos", "root", "scope", "source"],
+        &[
+            "includeWorktrees",
+            "limit",
+            "repos",
+            "root",
+            "scope",
+            "source",
+        ],
         &["limit", "root", "sessionId"],
         &[
             "body", "force", "id", "paths", "root", "severity", "summary",
         ],
-        &["action", "id", "root"],
+        &["action", "id", "repos", "root"],
         &["commits", "limit", "root"],
+        &["id", "root"],
+        &[
+            "git",
+            "hotspotLimit",
+            "includeBody",
+            "includeLinked",
+            "repos",
+            "root",
+            "sessionLimit",
+        ],
     ];
     for (tool, keys) in tools.iter().zip(expected_keys) {
         let schema = &tool["inputSchema"];
@@ -328,6 +349,7 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
             json!(["project", "linked", "all"])
         );
         assert_eq!(properties["repos"]["items"]["type"], "string");
+        assert_eq!(properties["includeWorktrees"]["default"], true);
         let source = &properties["source"];
         assert_eq!(
             source["enum"],
@@ -1267,6 +1289,151 @@ fn initialized_workspaces_infer_and_group_paths_but_respect_pins() {
             .is_some_and(|file| file.starts_with(&root_text(&b)))
     }));
     server.finish();
+}
+
+#[test]
+fn stdio_memory_worktrees_are_default_opt_out_and_lock_aware() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    put(&root.join(".keel/config.yaml"), "version: 1");
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    let tree = git(root, &["write-tree"]);
+    let rev = git(
+        root,
+        &[
+            "-c",
+            "user.name=Keel Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            &tree,
+            "-m",
+            "synthetic worktree baseline",
+        ],
+    );
+    git(root, &["update-ref", "HEAD", &rev]);
+    let sibling = root.parent().unwrap().join("sibling-worktree");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            sibling.to_str().unwrap(),
+            &rev,
+        ],
+    );
+    put(
+        &fixture.home.join(".codex/sessions/worktree-fixture.jsonl"),
+        format!(
+            "{}\n",
+            json!({"payload":{"role":"user","text":"synthetic sibling fixture marker","cwd":root}})
+        ),
+    );
+    let mut server = fixture.server(&fixture.home, false);
+    let search =
+        json!({"root":sibling,"query":"sibling fixture marker","source":"codex","scope":"project"});
+    let hits = server.rooted("keel_mem_search", search.clone());
+    assert_eq!(hits["items"].as_array().unwrap().len(), 1);
+    let mut disabled = search;
+    disabled["includeWorktrees"] = json!(false);
+    assert_eq!(
+        server.rooted("keel_mem_search", disabled)["items"],
+        json!([])
+    );
+    let sessions = json!({"root":sibling,"source":"codex","scope":"project"});
+    assert_eq!(
+        server.rooted("keel_mem_sessions", sessions.clone())["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    server.finish();
+
+    let mut locked = fixture.launch(&sibling, false, true);
+    assert_eq!(
+        locked.rooted("keel_mem_sessions", sessions)["items"],
+        json!([])
+    );
+    locked.finish();
+}
+
+#[test]
+fn context_rules_and_task_links_keep_stdio_metadata_and_writes_scoped() {
+    let fixture = Fixture::new();
+    let other = fixture.root.parent().unwrap().join("other");
+    put(
+        &fixture.root.join(".keel/config.yaml"),
+        "version: 1\nrepos: [{name: other, path: ../other}, {name: missing, path: ../missing}]",
+    );
+    put(
+        &fixture.root.join(".keel/rules/global.md"),
+        "---\nid: global\nsummary: General guideline\n---\n\nKeep it scoped.\n",
+    );
+    put(&other.join(".keel/config.yaml"), "version: 1");
+    put(
+        &other.join(".keel/rules/other.md"),
+        "---\nid: other\nsummary: Other guideline\n---\n\nTest the other repo.\n",
+    );
+    let mut server = fixture.server(&fixture.home, false);
+    let fallback = server.rooted("keel_context", json!({}));
+    assert_eq!(fallback["rootFallback"], true);
+    assert_eq!(fallback["recentSessions"], json!([]));
+    assert!(!fixture.home.join(".keel").exists());
+    let task = server.rooted(
+        "keel_task_create",
+        json!({"root":fixture.root, "title":"Context task"}),
+    );
+    let id = task["id"].as_str().unwrap();
+    let spec = fixture.root.join(task["specFile"].as_str().unwrap());
+    let original = fs::read(&spec).unwrap();
+    let linked = server.rooted(
+        "keel_task_update",
+        json!({"root":fixture.root, "id":id, "action":"link", "repos":["other","../other"]}),
+    );
+    assert_eq!(linked["repos"], json!(["other"]));
+    let shown = server.rooted(
+        "keel_rules_show",
+        json!({"root":fixture.root, "id":"global"}),
+    );
+    assert_eq!(shown["body"], "Keep it scoped.");
+    let matched = server.rooted(
+        "keel_rules_match",
+        json!({"root":fixture.root, "includeBody":true}),
+    );
+    assert_eq!(matched["matched"][0]["body"], "Keep it scoped.");
+    let summary = server.rooted("keel_context", json!({
+        "root":fixture.root, "includeLinked":true, "git":false, "sessionLimit":0, "hotspotLimit":0
+    }));
+    assert_eq!(summary["rootFallback"], false);
+    assert_eq!(summary["openTasks"][0]["id"], id);
+    assert_eq!(
+        summary["matchedRules"]["projects"][1]["matched"][0]["body"],
+        "Test the other repo."
+    );
+    assert_eq!(summary["skippedRepos"], json!(["missing"]));
+    assert_eq!(summary["recentSessions"], json!([]));
+    let unlink = server.rooted(
+        "keel_task_update",
+        json!({"root":fixture.root, "id":id, "action":"unlink", "repos":[other]}),
+    );
+    assert!(unlink.get("repos").is_none());
+    assert_eq!(fs::read(spec).unwrap(), original);
+    server.finish();
+
+    let mut locked = fixture.launch(&fixture.home, true, true);
+    assert!(
+        locked
+            .text(
+                "keel_task_update",
+                json!({"id":id,"action":"link","repos":["other"]}),
+                true
+            )
+            .contains("locked root")
+    );
+    locked.finish();
 }
 
 #[test]
