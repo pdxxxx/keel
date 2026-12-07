@@ -46,6 +46,21 @@ paths:
 - 归档任务位于 `.keel/tasks/archive/<id>/`，拒绝含 `..` 或绝对路径的非法 ID。
 - `distillHint` 只出现在 `done` 的响应中，不写入 `meta.json`。
 
+### 关联仓库（`.keel/config.yaml`）
+
+```yaml
+version: 1
+repos:
+  - name: sdk
+    path: ../shared-sdk
+  - name: infra
+    path: /work/platform/infrastructure
+```
+
+`repos` 可省略，原本的单仓配置无需迁移。每个名称必须非空且在当前配置中唯一，路径必须非空。路径可为绝对路径或相对于仓库根；团队共享时通常优先用相对路径。Keel 会解析实际仓库根并按规范路径去重，而且只展开直接关联。双向或网状关联不会递归；CI 部分检出时会报告并跳过不可用关联。`keel doctor` 只警告缺失关联，不会删除它们；显式传入不可用仓库则报错。MCP 的 `--lock-root` 同样约束配置或任务引用的关联仓库。
+
+跨仓任务仍在所属仓保存唯一的 `spec.md`，并在 `meta.json` 可选记录 `repos`。配置别名保存为名称，临时显式路径尽可能保存为相对路径。
+
 ### 校验门禁（`.keel/config.yaml`）
 
 ```yaml
@@ -73,6 +88,8 @@ memory:
 检索从词边界开始匹配（可用前缀），拆分标识符和路径的同时保留整个词，并使用重叠的 CJK 双字片段。摘要以命中密集处为中心、移除 Markdown 转义、解码常见及数字 HTML 实体并合并空白。JSON 的 `score` 仍是数值，但不能和旧版线性分数直接比较；`matches` 是清洗后的 `snippet` 中排序后的 Unicode 标量半开区间 `[start, end)`，重叠和相邻的命中会合并。`🚀` 算一个标量，组合附加符单独计数。JavaScript 可用 `Array.from(snippet).slice(start, end).join('')` 取出命中文本，不要对原字符串直接调用 `slice`（按 UTF-16 代码单元计数）。
 
 CLI 提供 `--since`（UTC 日期、RFC 3339 或以 `s/m/h/d/w` 为单一单位的时长）、`--role user|assistant|artifact` 和 `--per-session N`；MCP 对应字段为 `since`、`role`、`perSession`。缺少轮次时间戳时使用源文件修改时间。每个会话默认仍只返回一条。
+
+联动检索对目标仓库集合统一查找并去重，可用会话头信息和结构化的路径、工作目录或工具活动证据确定项目归属。它不会把普通对话提到一个路径自动当成执行证据，也不把每个归属复制成一条会话。
 
 ### 外部 SHA-256 快照（`ablate` 与 `migrate cleanup`）
 

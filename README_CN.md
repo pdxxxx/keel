@@ -87,12 +87,25 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 | `keel task` | `create`、`list`、`show`、`done`、`reopen`、`archive`。任务 ID 用当天日期替换 slug 自带的日期前缀；`done` 提示补门禁或规则，有交集时列出 Git 热点。 |
 | `keel verify` | 运行 `.keel/config.yaml` 中的门禁（支持 `--gate`、`--git`、`--staged`、`--base <ref>`、`--jobs N\|auto`、`--fail-fast`），自带超时强杀与输出截断。 |
 | `keel hotspots` | 按近期改动与 bugfix 频率列出高风险现存文件（`--commits`、`--limit`）。 |
-| `keel mem` | `sources`、`sessions`、`search`、`show`（支持 `--scope project \| all`），跨 `.keel/`、Claude Code、Codex、OpenCode、Antigravity、Gemini 与自定义目录流式检索。 |
+| `keel mem` | `sources`、`sessions`、`search`、`show`（支持 `--scope project \| linked \| all`），跨 `.keel/`、Claude Code、Codex、OpenCode、Antigravity、Gemini 与自定义目录流式检索。 |
 | `keel migrate` | `scan`、`plan`、`cleanup [--dry-run]`、`rollback`，由外部 SHA-256 快照保护。 |
 | `keel ablate` / `restore` | 临时移出 Keel 文件及两份入口文件里的托管块，随后逐字节恢复。 |
 | `keel mcp` | 启动 stdio MCP 服务（13 个工具，支持按次 `root` 切换多仓库与 `--lock-root`）。 |
 
 `keel mem search` 支持中英文词边界、标识符和引号短语，默认每会话返回一条，可用 `--per-session`、`--since`、`--role` 调整；`--scope all` 给所有本仓库命中统一加权。查 `.keel/` 下的任务和规则用 `--source keel`，无效来源会报错。检索会跳过命令回显，并根据 `KEEL_MEM_EXCLUDE_SESSION`、`CLAUDE_SESSION_ID`、`CODEX_THREAD_ID` 排除当前会话。用 `--include-active` 关闭自动排除，用可重复的 `--exclude-session <ID>` 手动排除。查看会话原文用 `keel mem show <ID>`。
+
+## 跨仓库使用
+
+即使会话开在别处，也可用 `keel -C <target-repo>` 指定目标仓库，MCP 则传 `root`。可以在主仓的 `.keel/config.yaml` 加入可选配置 `repos: [{ name: sdk, path: ../sdk }]`，重复传 `--repo <名称|路径>` 零配置选仓，或在 MCP 中选择联动已打开的工作区。配置关联只展开一跳；未检出的关联仓会报告并跳过，显式指定不存在的仓会报错。
+
+```sh
+keel -C app task create "更新共享接口" --repo ../sdk --repo ../worker
+keel -C app task list --linked --repo ../worker
+keel -C app verify --task <id> --git
+keel -C app mem search "接口变更计划" --scope linked
+```
+
+不固定单仓根时，`keel rules match` 会将绝对文件路径按所属仓分组，从仓外父目录也适用。`keel rules match --git --linked` 分别匹配各选定仓的 Git 变更。Keel 不跨仓执行 Git 写操作，也不编排 Agent。
 
 ## MCP 接入
 

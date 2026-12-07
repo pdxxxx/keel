@@ -49,7 +49,7 @@ AGENTS.md            # 托管块（<!-- KEEL:START --> ... <!-- KEEL:END -->）
 ### 交给 AI 一键初始化（新项目）
 
 ```text
-请使用本机已安装的 `keel`（先确认 `keel --version` 为 2.x）为当前项目初始化 Keel。全程自主完成，不要执行 `git commit` 或 `git push`：
+请使用本机已安装的 `keel`（先确认 `keel --version` 为 3.x）为当前项目初始化 Keel。全程自主完成，不要执行 `git commit` 或 `git push`：
 
 1. 执行 `keel init`。
 2. 核查 `.keel/config.yaml`：对照项目构建脚本与 CI 配置补全真实有效的 `verify.gates`（Monorepo 为模块门禁加上 `paths`）。如果是刚建好的空白仓库，保持 `verify.gates: []`，不要编造假命令。如有长期文档目录（如 `docs/adr`），加入 `memory.sources`。
@@ -57,6 +57,20 @@ AGENTS.md            # 托管块（<!-- KEEL:START --> ... <!-- KEEL:END -->）
 4. 执行 `keel doctor`、`keel rules check --strict`，若已配置门禁则执行 `keel verify`。
 5. 简要汇报初始化的文件、门禁列表、新增规则及验收结果。
 ```
+
+### 跨多个仓库协作
+
+从本仓出发，无需先改配置。把示例路径换成实际检出的仓库：
+
+```sh
+keel rules match /work/app/src/client.rs /work/shared-sdk/src/lib.rs /ops/services/deploy.yml
+keel task create "更新共享接口" --repo ../shared-sdk --repo /ops/services
+# 把下面的 ID 换成 task create 返回的 ID
+keel verify --task 2026-12-07-update-shared-interface --git
+keel mem search "共享接口" --scope linked --repo ../shared-sdk --repo /ops/services
+```
+
+常用关联可写到 `.keel/config.yaml` 的顶层 `repos`（见[架构与配置](./architecture)），再用 `keel verify --linked` 或 `keel task list --linked`。本机缺少的已配置关联会报告并跳过，不妨碍部分检出。IDE 也可通过 MCP 直接提供多个工作区，不必改配置。
 
 ## 升级已有 Keel 项目
 
@@ -69,10 +83,10 @@ keel doctor
 
 `keel update` 只安全刷新 `AGENTS.md` 托管块、`.keel/rules/index.md` 和 `.agents/skills/keel-*`，绝不修改你的 `.keel/config.yaml`、规则或任务。
 
-### 交给 AI 一键升级（已有 Keel 项目 → 2.x）
+### 交给 AI 一键升级（已有 Keel 项目 → 3.x）
 
 ```text
-请将当前项目的 Keel 配置与托管文件升级到本机已安装的 Keel 2.x（先确认 `keel --version`）。不要执行 `git commit` 或 `git push`：
+请将当前项目的 Keel 配置与托管文件升级到本机已安装的 Keel 3.x（先确认 `keel --version`）。不要执行 `git commit` 或 `git push`：
 
 1. 检查项目内是否有旧版 `keel-cli`、`@pdxxxx/keel@1.x` 或独立 `keel-mcp` 引用（包括 `package.json`、CI 脚本与项目级 `.mcp.json` / `.cursor/mcp.json` 等）；如有，按单二进制 `keel` / `keel mcp` 修正，不动无关配置。
 2. 先执行 `keel update --dry-run`，再执行 `keel update` 刷新托管文件（严禁使用 `--reset-config` 覆盖现有 `.keel/config.yaml`）。

@@ -28,6 +28,8 @@ verify:
 
 Use `keel verify --git` during development so only gates matching changed files run. Keep full `keel verify` for CI.
 
+For an interface shared by separate repositories, register only recurring dependencies under top-level `repos` and keep each repo's gates in its own config. Use `keel verify --linked --git` for local cross-repo changes, or `keel verify --task <id>` for a shared acceptance contract. Use `--repo <path>` to include extra local worktrees without changing the checked-in config.
+
 ### 2. Mine real traps with `keel hotspots`
 
 ```sh

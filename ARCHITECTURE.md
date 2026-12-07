@@ -18,6 +18,7 @@ Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity
   - `main.rs` / `cli.rs` — CLI parser (`-C/--root`, `--json`, clean single-line `stderr` diagnostics)
   - `mcp.rs` & `mcp_root.rs` — stdio JSON-RPC 2.0 MCP server (`2024-11-05`, 13 tools, per-call `root`, `initialize` `rootUri`/`workspaceFolders`, homeless-cwd write guard, `--lock-root`)
   - `init.rs` & `doctor.rs` — non-destructive `init`, template-only `update`, strict config & marker `doctor`
+  - `repos.rs` & `linked.rs` — canonical, bounded one-hop repository selection shared by CLI and MCP
   - `rules.rs`, `tasks.rs`, `verify.rs`, `mem.rs`, `migrate.rs`, `ablate.rs`, `snapshot.rs`, `config.rs`, `git.rs`, `paths.rs`
 - `tests/` — real child-process CLI (`tests/cli.rs`) and stdio MCP (`tests/stdio.rs`) integration suites.
 - `npm/` — zero-dependency npm wrapper (`npm/install.js`, `npm/bin/keel.js`, `npm/test.mjs`).
@@ -46,7 +47,7 @@ Explain why this invariant exists.
 
 ### Tasks (`.keel/tasks/<YYYY-MM-DD>-<slug>/`)
 
-- `meta.json`: `id`, `title`, `status` (`open` | `done`), `createdAt`, `updatedAt`.
+- `meta.json`: `id`, `title`, `status` (`open` | `done`), `createdAt`, `updatedAt`, optional `repos` selectors (configured aliases or portable paths, never private session IDs).
 - `spec.md`: single living document for goals, non-goals, acceptance criteria, and decisions.
 - `research/`: optional persisted notes.
 - Archived tasks live under `.keel/tasks/archive/<id>/`. Task IDs with `..` or absolute paths are rejected.
@@ -68,6 +69,9 @@ verify:
       maxOutputChars: 16000
 memory:
   sources: []
+repos:
+  - name: sdk
+    path: ../sdk
 ```
 
 - `jobs` bounds scheduling. `serial: true` is exclusive; a named `group` prevents overlapping gates from that group within a run. Fail-fast and cancellation stop only process trees owned by the run; output order follows configuration.
@@ -87,7 +91,7 @@ Streaming, read-only scan across seven sources:
 - `gemini`: `~/.gemini/tmp/*/chats/*.json`
 - `custom`: directories in `.keel/config.yaml` (`memory.sources`) and `KEEL_MEM_DIRS`
 
-`--scope project` restricts results to project matches. Search in `--scope all` adds the same 5-point boost to project hits, including Keel and custom documents. Search tokenizes mixed-language text and ranks with BM25-style statistics, phrase/proximity and recency bonuses. Search selects the highest-scoring turn per session by default; `--per-session` permits more results. Unknown `source` values are errors.
+`--scope project` restricts results to the current repository. `--scope linked` combines direct links and temporary selections, reads each selected repository's Keel artifacts, and includes a transcript if its metadata or structured tool inputs identify any selected repository. A transcript can belong to several repositories; ordinary prose, tool outputs, and memory-search echoes do not affect ownership. Search in `--scope all` adds the same 5-point boost to project hits, including Keel and custom documents. Search tokenizes mixed-language text and ranks with BM25-style statistics, phrase/proximity and recency bonuses. Search selects the highest-scoring turn per session by default; `--per-session` permits more results. Unknown `source` values are errors.
 
 Search ignores obvious search invocations and echoes of its current query in transcripts. CLI `--exclude-session <ID>` (repeatable) and MCP `excludeSession` match a full ID, an ID suffix, or part of a transcript filename stem. Unless `--include-active` / `includeActive` is set, search also excludes transcripts matched by nonempty `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. These filters are search-only; `mem show` still reads the original turns.
 
@@ -107,8 +111,10 @@ Search ignores obvious search invocations and echoes of its current query in tra
 ### Multi-repo MCP root resolution (`src/mcp_root.rs`)
 
 1. Per-call `arguments.root` takes precedence over startup `--root`.
-2. Without either, `keel_rules_match` infers the repository from absolute `paths`. A single call with paths in different projects is rejected; split it by project. Relative paths are interpreted against the selected repository.
-3. Otherwise, the server uses distinct valid repositories from `initialize.rootUri` and all `initialize.workspaceFolders`, in that order. When the client advertises `roots`, the server requests `roots/list` after initialization and when notified that roots changed; a successful list replaces the initial candidates. With several candidates, reads choose the first and writes require an explicit `root`.
+2. Without either, `keel_rules_match` infers the repository from absolute `paths`. Multiple repositories produce ordered `projects` groups. Relative paths are interpreted against the selected repository; a pinned root rejects absolute paths outside it.
+3. Otherwise, the server uses distinct valid repositories from `initialize.rootUri` and all `initialize.workspaceFolders`, in that order. When the client advertises `roots`, the server requests `roots/list` after initialization and when notified that roots changed; a successful list replaces the initial candidates. With several candidates, reads choose the first and ordinary writes require an explicit `root`. An opted-in multi-repository verify can use the first advertised workspace as its anchor and include the rest.
 4. Without session candidates, discovery tries the process working directory. An existing `.keel/config.yaml` is a strong marker; an orphan `.keel/` is not a marker and may be reported by `keel doctor`. Otherwise discovery can use the nearest `.git` file or directory. Implicit discovery stops before HOME, the filesystem root, or a directory in `KEEL_CEILING_DIRS` (native path-list syntax).
+
+Linked operation targets are deduplicated by canonical path. Configured links expand exactly one hop, and missing configured or task-linked repositories are reported without failing partial checkouts. Explicitly selected missing repositories are errors; lock boundaries also apply to config, task selectors and inferred paths. Verification runs the repositories in order, each using its own config and Git changes. Keel neither copies task specs to other repositories nor coordinates their Git changes.
 
 Writes and verification refuse to run without a repository marker; initialize a repository first or select the right root. `--root <dir> --lock-root` also rejects any resolved repository outside the canonical lock. MCP results and CLI JSON identify the actual `root` and whether a read used the unmarked-directory `rootFallback`; arrays are carried in `items` so this metadata is preserved.

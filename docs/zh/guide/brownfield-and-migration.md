@@ -28,6 +28,8 @@ verify:
 
 日常开发跑 `keel verify --git` 只跑命中变更的门禁；CI 跑全量 `keel verify`。
 
+如果接口由独立仓库共享，只在顶层 `repos` 注册经常一起改动的仓库，各仓门禁仍留在自己的配置。日常跨仓改动可跑 `keel verify --linked --git`，或用 `keel verify --task <id>` 执行同一份任务验收。临时加入其他工作树用 `--repo <路径>`，不必修改提交到 Git 的配置。
+
 ### 2. 用 `keel hotspots` 从 Git 历史挖真坑
 
 ```sh

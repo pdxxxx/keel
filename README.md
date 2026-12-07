@@ -87,12 +87,25 @@ Global flags: `-C, --root <PATH>` and `--json`. Writes require a real `.keel/con
 | `keel task` | `create`, `list`, `show`, `done`, `reopen`, `archive`. Task IDs use today's date, replacing any date prefix in the slug; `done` suggests a gate or rule and can name relevant Git hotspots. |
 | `keel verify` | Runs gates in `.keel/config.yaml` (`--gate`, `--git`, `--staged`, `--base <ref>`, `--jobs N\|auto`, `--fail-fast`) with timeout and output-cap protection. |
 | `keel hotspots` | Ranks existing files by recent churn and bugfix commits (`--commits`, `--limit`). |
-| `keel mem` | `sources`, `sessions`, `search`, `show` (`--scope project \| all`) across `.keel/`, Claude Code, Codex, OpenCode, Antigravity, Gemini, and custom dirs. |
+| `keel mem` | `sources`, `sessions`, `search`, `show` (`--scope project \| linked \| all`) across `.keel/`, Claude Code, Codex, OpenCode, Antigravity, Gemini, and custom dirs. |
 | `keel migrate` | `scan`, `plan`, `cleanup [--dry-run]`, `rollback` backed by SHA-256 external snapshots. |
 | `keel ablate` / `restore` | Temporarily removes Keel surfaces, including the managed blocks in both guidance files, and restores byte-for-byte. |
 | `keel mcp` | Starts the stdio MCP server (13 tools, multi-repo per-call `root`, optional `--lock-root`). |
 
 `keel mem search` ranks CJK and Latin tokens, identifiers, and quoted phrases. By default it returns one match per session; adjust with `--per-session`, `--since`, and `--role`. `--scope all` retains the project boost. Use `--source keel` for `.keel/` tasks and rules; unknown sources are errors. Search skips command echoes and excludes active transcripts identified by `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. Pass `--include-active` to ignore those environment variables, or repeat `--exclude-session <ID>` to exclude specific sessions. Use `keel mem show <ID>` to read the transcript.
+
+## Across repositories
+
+Use `keel -C <target-repo>` even when your terminal opened elsewhere; in MCP pass `root`. To link any number of repositories, add optional `repos: [{ name: sdk, path: ../sdk }]` to the primary repo's `.keel/config.yaml`, repeat `--repo <name|path>` for a zero-config selection, or opt in to linked operations with workspace folders in MCP. Links expand one hop and missing checkouts are reported as skips. An explicitly selected missing repository is an error.
+
+```sh
+keel -C app task create "Update shared API" --repo ../sdk --repo ../worker
+keel -C app task list --linked --repo ../worker
+keel -C app verify --task <id> --git
+keel -C app mem search "schema rollout" --scope linked
+```
+
+Unpinned `keel rules match` groups absolute paths by repository, even from a non-repository parent. `keel rules match --git --linked` uses each selected repository's own Git changes. No cross-repository Git writes or agent orchestration are performed.
 
 ## MCP Server
 

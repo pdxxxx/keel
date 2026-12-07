@@ -31,11 +31,20 @@ keel doctor
 
 Validates `.keel/` structure and `.keel/config.yaml`, checks managed markers in `AGENTS.md` and in `CLAUDE.md` when present, confirms `git` is on `PATH`, and runs `rules check --stale`. Malformed or overlapping markers cause a nonzero exit.
 
+### Cross-repository workflows
+
+The current repository stays the base. Use repeated `--repo <name|path>` to add targets without editing configuration, or `--linked` to add the directly configured repositories. You can combine them; canonical paths are de-duplicated. Paths supplied as repository selectors are relative to the base root unless absolute.
+
+- Without `-C`, absolute paths in `keel rules match` are discovered independently and grouped into `projects[{root,rootFallback,targets,matched}]`. This works from a parent directory without its own repository. A single target keeps the existing `targets` and `matched` fields. With `-C`, paths outside that root are rejected. With a Git filter, `--linked` and repeated `--repo` collect each repository's Git changes separately.
+- `keel task create --repo` adds repository references to the task metadata and a **Linked Repositories** section to its single canonical spec. `task list --linked` (or `--repo`) reports the owner repository and root. To read a task in another repository, use `task show sdk:<id>`, or select repositories and search for a unique ID; ambiguous IDs must be qualified.
+- `keel verify --task <id>` reads the task in the base repository and adds the repositories from its metadata. Combine it with `--linked`, repeated `--repo`, and one Git filter. Every repository uses its own config and Git worktree. A multi-repo report includes `repos` and may include `skippedRepos`. Fail-fast and cancellation prevent later repositories from starting. The ordinary single-repo report is unchanged.
+- `mem search` and `mem sessions` support `--scope linked` and repeated `--repo`. Linked selection includes the base; a session that opened elsewhere can still match through structured evidence of work in a selected repository. This does not change the default all-scope search.
+
 ## `keel rules`
 
 ```sh
 keel rules list
-keel rules match [paths...] [--git] [--staged] [--base <ref>] [--no-global]
+keel rules match [paths...] [--git | --staged | --base <ref>] [--linked] [--repo <name|path>]... [--no-global]
 keel rules add <id> --summary <text> [--severity invariant|guideline|adr] [--paths <glob...>] [-f]
 keel rules check [--stale] [--strict]
 ```
@@ -45,9 +54,9 @@ keel rules check [--stale] [--strict]
 ## `keel task`
 
 ```sh
-keel task create <title> [--slug <slug>]
-keel task list [--all] [--status open|done]
-keel task show <id>
+keel task create <title> [--slug <slug>] [--repo <name|path>]...
+keel task list [--all] [--status open|done] [--linked] [--repo <name|path>]...
+keel task show <id|repo:id> [--linked] [--repo <name|path>]...
 keel task done <id>
 keel task reopen <id>
 keel task archive <id>
@@ -58,7 +67,7 @@ keel task archive <id>
 ## `keel verify`
 
 ```sh
-keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>]
+keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>] [--linked] [--repo <name|path>]... [--task <id>]
 ```
 
 Runs configured gates with bounded parallelism. Choose `-j, --jobs <N|auto>` on the CLI, or `verify.jobs` in `.keel/config.yaml`. The CLI overrides configuration. The default `auto` uses at most the number of available CPUs and selected gates; `--jobs 1` runs serially.
@@ -78,8 +87,8 @@ Ranks existing files by recent commit churn and bugfix/revert frequency (`score 
 
 ```sh
 keel mem sources [--source <name>]
-keel mem sessions [--source <name>] [--scope project|all] [-n | --limit <count>]
-keel mem search <query> [--source <name>] [--scope project|all] [-n | --limit <count>] [--exclude-session <ID>]... [--include-active]
+keel mem sessions [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>]
+keel mem search <query> [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>] [--exclude-session <ID>]... [--include-active] [--since <date|duration>] [--role <user|assistant|artifact>] [--per-session <N>]
 keel mem show <sessionId> [-n | --limit <count>]
 ```
 

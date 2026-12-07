@@ -47,7 +47,7 @@ For Claude Code, run `keel init --claude` to create its `CLAUDE.md` entry file. 
 ### Prompt for your coding agent (new repository)
 
 ```text
-Initialize Keel in this repository using the installed `keel` CLI (verify `keel --version` is 2.x). Complete all steps without pausing, and do not run `git commit` or `git push`:
+Initialize Keel in this repository using the installed `keel` CLI (verify `keel --version` is 3.x). Complete all steps without pausing, and do not run `git commit` or `git push`:
 
 1. Run `keel init`.
 2. Review `.keel/config.yaml`: replace or add real `verify.gates` commands based on the repo manifests and CI workflows (add `paths` on module gates in monorepos). If this is a brand-new empty repo with no build scripts yet, leave `verify.gates: []` instead of inventing fake commands. Add any existing ADR directory (e.g. `docs/adr`) to `memory.sources`.
@@ -55,6 +55,20 @@ Initialize Keel in this repository using the installed `keel` CLI (verify `keel 
 4. Run `keel doctor`, `keel rules check --strict`, and (if gates exist) `keel verify`.
 5. Summarize what was initialized, the configured gates, any rules added, and verification results.
 ```
+
+### Work across several repositories
+
+From the base repository, start without adding any permanent configuration. Replace the paths with checkouts you actually have:
+
+```sh
+keel rules match /work/app/src/client.rs /work/shared-sdk/src/lib.rs /ops/services/deploy.yml
+keel task create "Update shared interface" --repo ../shared-sdk --repo /ops/services
+# Replace the example ID with the ID returned by task create.
+keel verify --task 2026-12-07-update-shared-interface --git
+keel mem search "shared interface" --scope linked --repo ../shared-sdk --repo /ops/services
+```
+
+Record recurring links in `.keel/config.yaml` using top-level `repos` ([configuration example](./architecture)). Then use `keel verify --linked` or `keel task list --linked`. Unavailable configured links are reported and skipped, so a partial checkout still works. IDE clients can also expose several workspace folders through MCP without changing the file.
 
 ## Upgrading existing projects
 
@@ -67,10 +81,10 @@ keel doctor
 
 `keel update` updates only the `AGENTS.md` block, `.keel/rules/index.md`, and `.agents/skills/keel-*` files — it never touches your `.keel/config.yaml`, `.keel/rules/*.md`, or `.keel/tasks/`.
 
-### Prompt for your coding agent (upgrade to Keel 2.x)
+### Prompt for your coding agent (upgrade to Keel 3.x)
 
 ```text
-Upgrade this repository's Keel setup to the installed Keel 2.x binary (`keel --version`). Do not run `git commit` or `git push`:
+Upgrade this repository's Keel setup to the installed Keel 3.x binary (`keel --version`). Do not run `git commit` or `git push`:
 
 1. Check project files (such as `package.json`, CI workflows, or repo-local MCP configs like `.mcp.json` / `.cursor/mcp.json`) for legacy `keel-cli`, `@pdxxxx/keel@1.x`, or standalone `keel-mcp` references; update them to `keel` / `keel mcp` without touching unrelated dependencies.
 2. Run `keel update --dry-run`, then `keel update` to refresh managed templates (`AGENTS.md` block, `.keel/rules/index.md`, `.agents/skills/keel-*`) without using `--reset-config`.

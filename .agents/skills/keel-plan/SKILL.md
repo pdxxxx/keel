@@ -9,6 +9,6 @@ Use this skill when a request is ambiguous, multi-step, or likely to span sessio
 
 1. Explore the relevant code first instead of asking questions the codebase already answers.
 2. Check existing invariants with `keel rules match <target-paths>` and check prior decisions with `keel mem search "<topic>"`.
-3. Create a task when persistence helps: `keel task create "<title>"`.
+3. Anchor work in the target repo with CLI `-C <target-repo>` or MCP `root`. For multiple repositories, declare optional `.keel/config.yaml` `repos` (repeatable aliases) or run `keel task create "<title>" --repo <name|path> ...`; keep the spec in the primary repo.
 4. Maintain a single concise `spec.md` covering **Goal**, **Non-Goals**, **Acceptance Criteria**, and key **Decisions**. Put deeper technical notes in `research/` if needed.
 5. Execution strategy (inline vs. native sub-agents/swarms) is up to the host harness once requirements are clear.

@@ -31,11 +31,20 @@ keel doctor
 
 校验 `.keel/` 结构与 `.keel/config.yaml`，检查 `AGENTS.md` 和 `CLAUDE.md` 中的托管标记及 `git` 可用性，并运行 `rules check --stale`。标记缺半边、格式错误或与 Trellis 块重叠时返回非零退出码。
 
+### 跨仓工作流
+
+本仓始终是起点。可重复用 `--repo <名称|路径>` 临时加入仓库，或用 `--linked` 加入配置中直接关联的仓库。两者可组合，并按规范路径去重。非绝对的仓库路径相对于本仓根。
+
+- 未用 `-C` 时，`keel rules match` 会分别为各绝对路径发现仓库，跨仓返回 `projects[{root,rootFallback,targets,matched}]`。当前目录只是无仓库标记的父目录也可以。单仓仍返回 `targets` 和 `matched`。显式用 `-C` 时，根外路径报错。带 Git 筛选时，`--linked` 和重复的 `--repo` 会按各仓 Git 差异分别匹配。
+- 用 `keel task create --repo` 把关联仓写入任务元数据，单一 `spec.md` 会加上 **Linked Repositories** 小节。`task list --linked` 或 `--repo` 会标出任务所属仓库及根路径。可用 `task show sdk:<id>` 跨仓读取，或在选定仓库中查唯一 ID；重名时必须加仓库前缀。
+- `keel verify --task <id>` 从本仓读取任务并带上任务记录的仓库。可以组合 `--linked`、重复的 `--repo` 和一个 Git 筛选条件。各仓使用自己的配置和 Git 工作树；多仓报告含 `repos`，必要时含 `skippedRepos`。fail-fast 或取消后不再启动后续仓库。普通单仓输出不变。
+- `mem search` 和 `mem sessions` 支持 `--scope linked` 及重复的 `--repo`。联动包括本仓；打开会话的目录不在选定仓库时，会话也可凭结构化操作证据归属到选中的仓库。普通全局检索默认值不变。
+
 ## `keel rules`
 
 ```sh
 keel rules list
-keel rules match [paths...] [--git] [--staged] [--base <ref>] [--no-global]
+keel rules match [paths...] [--git | --staged | --base <ref>] [--linked] [--repo <name|path>]... [--no-global]
 keel rules add <id> --summary <text> [--severity invariant|guideline|adr] [--paths <glob...>] [-f]
 keel rules check [--stale] [--strict]
 ```
@@ -45,9 +54,9 @@ keel rules check [--stale] [--strict]
 ## `keel task`
 
 ```sh
-keel task create <title> [--slug <slug>]
-keel task list [--all] [--status open|done]
-keel task show <id>
+keel task create <title> [--slug <slug>] [--repo <name|path>]...
+keel task list [--all] [--status open|done] [--linked] [--repo <name|path>]...
+keel task show <id|repo:id> [--linked] [--repo <name|path>]...
 keel task done <id>
 keel task reopen <id>
 keel task archive <id>
@@ -58,7 +67,7 @@ keel task archive <id>
 ## `keel verify`
 
 ```sh
-keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>]
+keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>] [--linked] [--repo <name|path>]... [--task <id>]
 ```
 
 以有界并发运行已选门禁。命令行 `-j, --jobs <N|auto>` 优先于 `.keel/config.yaml` 中的 `verify.jobs`。默认 `auto` 取可用 CPU 数和选中门禁数的较小值；`--jobs 1` 恢复串行。
@@ -78,8 +87,8 @@ keel hotspots [--commits <n>] [--limit <n>]
 
 ```sh
 keel mem sources [--source <name>]
-keel mem sessions [--source <name>] [--scope project|all] [-n | --limit <count>]
-keel mem search <query> [--source <name>] [--scope project|all] [-n | --limit <count>] [--exclude-session <ID>]... [--include-active]
+keel mem sessions [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>]
+keel mem search <query> [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>] [--exclude-session <ID>]... [--include-active] [--since <date|duration>] [--role <user|assistant|artifact>] [--per-session <N>]
 keel mem show <sessionId> [-n | --limit <count>]
 ```
 

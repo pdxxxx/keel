@@ -9,4 +9,5 @@ Use this after solving a tricky bug, finishing an architectural change, or resol
 
 1. Ask first: **Can this be enforced deterministically** (a unit test, invariant test, lint rule, or schema check)? If yes, write the check and ensure it runs under `keel verify`.
 2. Otherwise, if the insight cannot be inferred just from reading the code, add or update a concise scoped rule via `keel rules add <id> --summary "..." --paths "..."` and explain **Why**.
-3. Keep rules brief and delete obsolete ones — stale rules hurt agent performance.
+3. Put each rule in the repository that owns the invariant. Use CLI `-C <target-repo>` or MCP `root`; review linked diffs with `keel rules match --git --linked` or repeated `--repo`.
+4. Keep rules brief and remove obsolete ones.

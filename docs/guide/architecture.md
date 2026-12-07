@@ -46,6 +46,21 @@ Explain why this invariant exists.
 - Archived tasks live at `.keel/tasks/archive/<id>/`. Task IDs with `..` or absolute paths are rejected.
 - `distillHint` belongs to the `done` response only; it never goes into `meta.json`.
 
+### Linked repositories (`.keel/config.yaml`)
+
+```yaml
+version: 1
+repos:
+  - name: sdk
+    path: ../shared-sdk
+  - name: infra
+    path: /work/platform/infrastructure
+```
+
+`repos` is optional; omit it for ordinary single-repository use. Each name must be nonempty and unique in this config, and each path must be nonempty. Paths can be absolute or relative to the repository root. Relative paths are usually easier to share. Keel resolves real repository roots and de-duplicates canonical paths. Expansion follows only direct links, so mutual links never recurse; CI with a partial checkout can skip missing associated repositories and report them. `keel doctor` warns about missing linked repositories without deleting them; an explicitly requested unavailable repository is an error. MCP `--lock-root` applies even to links recorded in config or tasks.
+
+Tasks with linked repositories keep one authoritative `spec.md` in the owning repository, and optional `repos` references in `meta.json`. A configured alias is stored by name; temporary explicit paths are made relative where possible.
+
 ### Verification gates (`.keel/config.yaml`)
 
 ```yaml
@@ -73,6 +88,8 @@ Invalid or unknown config keys are surfaced by `keel doctor` and fail closed bef
 Matching starts at words (prefixes are allowed), splits identifiers and paths while keeping their intact form, and uses overlapping CJK bigrams. Snippets center on a dense hit region, remove Markdown escapes, decode common and numeric HTML entities, and collapse whitespace. JSON `score` remains numeric, but is not comparable to the old linear score. `matches` reports sorted half-open Unicode scalar ranges `[start, end)` within the cleaned `snippet`, merging overlaps and adjacent matches. An emoji such as `🚀` counts as one scalar; combining marks count separately. In JavaScript, extract a range with `Array.from(snippet).slice(start, end).join('')`, not `snippet.slice(start, end)` (which uses UTF-16 code units).
 
 Use CLI `--since` (UTC date, RFC 3339, or a duration with one of `s/m/h/d/w`), `--role user|assistant|artifact`, and `--per-session N`; the MCP equivalents are `since`, `role`, and `perSession`. Missing transcript timestamps fall back to the source file modification time. The default remains one result per session.
+
+Linked memory searches the selected repository set and de-duplicates sessions. Project attribution can use session metadata and structured evidence such as a tool's working directory or file paths; simply mentioning a repository in chat does not make it a match. One session is not duplicated for each attributed project.
 
 ### External SHA-256 snapshots (`ablate` & `migrate cleanup`)
 
