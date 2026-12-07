@@ -245,11 +245,13 @@ pub(crate) fn setup(root: &Path, mode: Setup, no_skills: bool) -> Result<Report>
         if auto && (reset || !root.join(".keel/config.yaml").try_exists()?) {
             report.detected_gates = detect(root)?;
         }
-        let config =
-            json!({"version":1,"verify":{"gates":report.detected_gates},"memory":{"sources":[]}});
+        let config = json!({"version":1,"verify":{"jobs":"auto","gates":report.detected_gates},"memory":{"sources":[]}});
         targets.push((
             ".keel/config.yaml".into(),
-            yaml_serde::to_string(&config)?,
+            format!(
+                "# verify.jobs: auto uses the available CPUs; use 1 for serial gates.\n{}",
+                yaml_serde::to_string(&config)?
+            ),
             reset,
         ));
         targets.push((".keel/tasks/.gitkeep".into(), String::new(), false));

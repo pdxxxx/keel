@@ -58,11 +58,14 @@ keel task archive <id>
 ## `keel verify`
 
 ```sh
-keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast]
+keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>]
 ```
 
-按配置顺序运行门禁。支持 `paths` 增量筛选（`--git` / `--staged` / `--base`）、单门禁 `timeoutMs`（默认 120s，超时终止进程树并返回 `exitCode: 124`）及 `maxOutputChars`（默认 16,000，保留末尾日志）。
+以有界并发运行已选门禁。命令行 `-j, --jobs <N|auto>` 优先于 `.keel/config.yaml` 中的 `verify.jobs`。默认 `auto` 取可用 CPU 数和选中门禁数的较小值；`--jobs 1` 恢复串行。
 
+`serial: true` 让单个门禁按配置顺序独占执行；同一 `group` 的门禁在一次验证内不会重叠。`--fail-fast` 在发现失败后停止启动新门禁，并取消当前仍运行的其他门禁进程组。取消项标记为 `cancelled: true`、`passed: false`。
+
+结果仍按配置顺序排列，并报告 `jobs`、`wallMs` 和每项的 `startedAtMs`。原有 `paths` 增量筛选（`--git` / `--staged` / `--base`）、门禁 `timeoutMs`（默认 120s，结束该进程组并返回 `exitCode: 124`）以及 `maxOutputChars`（默认 16,000，保留日志末尾）仍适用。
 ## `keel hotspots`
 
 ```sh

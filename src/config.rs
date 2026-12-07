@@ -2,7 +2,56 @@ use crate::paths::{posix, trim};
 use anyhow::{Result, ensure};
 use std::collections::HashSet;
 use std::path::Path;
+use std::{num::NonZeroUsize, str::FromStr};
 use yaml_serde::Value;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Jobs {
+    #[default]
+    Auto,
+    Fixed(NonZeroUsize),
+}
+
+impl FromStr for Jobs {
+    type Err = &'static str;
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        if value == "auto" {
+            return Ok(Self::Auto);
+        }
+        value
+            .parse::<NonZeroUsize>()
+            .map(Self::Fixed)
+            .map_err(|_| "expected auto or a positive integer")
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Jobs {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            Count(NonZeroUsize),
+            Mode(String),
+        }
+        match <Input as serde::Deserialize>::deserialize(input)? {
+            Input::Count(count) => Ok(Self::Fixed(count)),
+            Input::Mode(mode) if mode == "auto" => Ok(Self::Auto),
+            Input::Mode(_) => Err(serde::de::Error::custom(
+                "expected auto or a positive integer",
+            )),
+        }
+    }
+}
+
+impl Jobs {
+    pub(crate) fn resolve(self, gates: usize) -> usize {
+        let max = match self {
+            Self::Auto => std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+            Self::Fixed(count) => count.get(),
+        };
+        max.min(gates)
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Gate {
@@ -12,12 +61,15 @@ pub(crate) struct Gate {
     pub paths: Vec<String>,
     pub timeout_ms: u64,
     pub max_output_chars: usize,
+    pub serial: bool,
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Config {
     pub gates: Vec<Gate>,
     pub sources: Vec<String>,
+    pub jobs: Jobs,
 }
 
 pub(crate) fn glob_paths(value: &Value) -> Vec<String> {
@@ -116,8 +168,23 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
             .push("config.version: expected schema version 1".into());
     }
     if let Some(verify) = data.get("verify")
-        && schema.object(verify, "verify", &["gates"])
+        && schema.object(verify, "verify", &["gates", "jobs"])
     {
+        if let Some(value) = verify.get("jobs") {
+            match value {
+                Value::String(mode) if mode == "auto" => {}
+                _ => match value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(NonZeroUsize::new)
+                {
+                    Some(n) => config.jobs = Jobs::Fixed(n),
+                    None => schema
+                        .errors
+                        .push("verify.jobs: expected auto or a positive integer".into()),
+                },
+            }
+        }
         for (index, item) in schema.array(verify, "gates", "verify").iter().enumerate() {
             let path = format!("verify.gates[{index}]");
             if !schema.object(
@@ -130,6 +197,8 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
                     "paths",
                     "timeoutMs",
                     "maxOutputChars",
+                    "serial",
+                    "group",
                 ],
             ) {
                 continue;
@@ -140,8 +209,20 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
                     .errors
                     .push(format!("{path}.name: duplicate gate `{name}`"));
             }
+            let serial = match item.get("serial") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => {
+                    schema
+                        .errors
+                        .push(format!("{path}.serial: expected a boolean"));
+                    false
+                }
+            };
             config.gates.push(Gate {
                 name,
+                serial,
+                group: item.get("group").map(|_| schema.text(item, "group", &path)),
                 command: schema.text(item, "command", &path),
                 cwd: item.get("cwd").map(|_| schema.text(item, "cwd", &path)),
                 paths: schema
@@ -215,5 +296,34 @@ mod tests {
         assert!(load(temp.path()).is_err());
         fs::write(&file, "verify: [unclosed").unwrap();
         assert!(load(temp.path()).is_err());
+    }
+    #[test]
+    fn concurrency_settings_are_strict_and_opt_in_per_gate() {
+        assert_eq!("auto".parse::<Jobs>().unwrap(), Jobs::Auto);
+        assert_eq!(
+            serde_json::from_value::<Jobs>(serde_json::json!(2))
+                .unwrap()
+                .resolve(8),
+            2
+        );
+        assert!(serde_json::from_value::<Jobs>(serde_json::json!(0)).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join(".keel")).unwrap();
+        let file = temp.path().join(".keel/config.yaml");
+        fs::write(
+            &file,
+            "verify: {jobs: 2, gates: [{name: gate, command: echo, serial: true, group: tests}]}",
+        )
+        .unwrap();
+        let config = load(temp.path()).unwrap();
+        assert_eq!(config.jobs.resolve(5), 2);
+        assert!(config.gates[0].serial);
+        assert_eq!(config.gates[0].group.as_deref(), Some("tests"));
+        fs::write(
+            &file,
+            "verify: {jobs: 0, gates: [{name: gate, command: echo, serial: auto, group: 5}]}",
+        )
+        .unwrap();
+        assert_eq!(inspect(temp.path()).unwrap().1.len(), 3);
     }
 }

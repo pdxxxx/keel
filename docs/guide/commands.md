@@ -58,11 +58,14 @@ keel task archive <id>
 ## `keel verify`
 
 ```sh
-keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast]
+keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>]
 ```
 
-Runs configured gates in order. Supports `paths` incremental filtering (`--git`/`--staged`/`--base`), per-gate `timeoutMs` (default 120s, terminates process tree on timeout with `exitCode: 124`), and `maxOutputChars` (default 16,000, keeps tail).
+Runs configured gates with bounded parallelism. Choose `-j, --jobs <N|auto>` on the CLI, or `verify.jobs` in `.keel/config.yaml`. The CLI overrides configuration. The default `auto` uses at most the number of available CPUs and selected gates; `--jobs 1` runs serially.
 
+Set a gate's `serial: true` to run it alone as a barrier in configuration order. Gates sharing a `group` never overlap within the same invocation. `--fail-fast` stops launching new gates after a failure and cancels their running peers' process groups. Cancelled gates have `cancelled: true` and `passed: false`.
+
+Reports keep gates in configuration order and include `jobs`, `wallMs`, and each gate's `startedAtMs`. Path filtering (`--git` / `--staged` / `--base`), per-gate `timeoutMs` (default 120s, terminates the process group, exit code 124), and `maxOutputChars` (default 16,000, keeps the tail) still apply.
 ## `keel hotspots`
 
 ```sh

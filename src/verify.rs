@@ -8,6 +8,8 @@ use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,15 +21,21 @@ pub(crate) struct GateResult {
     passed: bool,
     exit_code: i32,
     duration_ms: u128,
+    started_at_ms: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancelled: Option<bool>,
     output: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     timed_out: Option<bool>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Report {
     pub passed: bool,
     gates: Vec<GateResult>,
+    jobs: usize,
+    wall_ms: u128,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped: Option<Vec<String>>,
 }
@@ -134,7 +142,91 @@ fn capture(mut stream: impl Read, limit: usize) -> io::Result<Capture> {
     }
 }
 
-fn execute(gate: &config::Gate, cwd: &Path) -> Result<(i32, String, bool)> {
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+}
+
+#[cfg(windows)]
+extern "system" fn interrupt(code: u32) -> i32 {
+    if code == 0 || code == 1 {
+        INTERRUPTED.store(true, Ordering::Relaxed);
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn signal(number: std::ffi::c_int, handler: usize) -> usize;
+}
+
+#[cfg(unix)]
+extern "C" fn interrupt(_: std::ffi::c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+pub(crate) struct InterruptGuard {
+    #[cfg(unix)]
+    previous: usize,
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        // The handler is only registered for the lifetime of this command.
+        #[cfg(unix)]
+        unsafe {
+            signal(2, self.previous);
+        }
+        #[cfg(windows)]
+        unsafe {
+            SetConsoleCtrlHandler(interrupt, 0);
+        }
+        INTERRUPTED.store(false, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn install_interrupt_handler() -> io::Result<InterruptGuard> {
+    INTERRUPTED.store(false, Ordering::Relaxed);
+    #[cfg(unix)]
+    {
+        // Pass the prior disposition as an integer because SIG_DFL/SIG_IGN are
+        // sentinels, not valid Rust function pointers.
+        let previous = unsafe { signal(2, interrupt as *const () as usize) };
+        if previous == usize::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(InterruptGuard { previous })
+    }
+    #[cfg(windows)]
+    {
+        if unsafe { SetConsoleCtrlHandler(interrupt, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(InterruptGuard {})
+    }
+    #[cfg(not(any(unix, windows)))]
+    Ok(InterruptGuard {})
+}
+
+fn cancelled(local: &AtomicBool, external: Option<&AtomicBool>) -> bool {
+    local.load(Ordering::Acquire)
+        || INTERRUPTED.load(Ordering::Relaxed)
+        || external.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn execute(
+    gate: &config::Gate,
+    cwd: &Path,
+    stopped: impl Fn() -> bool,
+) -> Result<(i32, String, bool, bool)> {
+    if stopped() {
+        return Ok((130, String::new(), false, true));
+    }
     let limit = gate.max_output_chars;
     let mut command = shell(&gate.command);
     command
@@ -157,6 +249,7 @@ fn execute(gate: &config::Gate, cwd: &Path) -> Result<(i32, String, bool)> {
                     crate::paths::display(cwd)
                 ),
                 false,
+                false,
             ));
         }
     };
@@ -165,20 +258,31 @@ fn execute(gate: &config::Gate, cwd: &Path) -> Result<(i32, String, bool)> {
     let stdout = thread::spawn(move || capture(out, limit));
     let stderr = thread::spawn(move || capture(err, limit));
     let start = Instant::now();
-    let (code, timed_out) = loop {
+    let status = (|| loop {
         if let Some(status) = group.inner().try_wait()?
             && stdout.is_finished()
             && stderr.is_finished()
         {
-            break (status.code().unwrap_or(1), false);
+            break Ok::<_, io::Error>((status.code().unwrap_or(1), false, false));
+        }
+        if stopped() {
+            group.kill()?;
+            group.inner().wait()?;
+            break Ok((130, false, true));
         }
         if gate.timeout_ms != 0 && start.elapsed() >= Duration::from_millis(gate.timeout_ms) {
             group.kill()?;
             group.inner().wait()?;
-            break (124, true);
+            break Ok((124, true, false));
         }
         thread::sleep(Duration::from_millis(4));
-    };
+    })();
+    if status.is_err() {
+        // On wait/kill errors, make a best-effort cleanup of this gate only.
+        let _ = group.kill();
+        let _ = group.inner().wait();
+    }
+    let (code, timed_out, was_cancelled) = status?;
     let out = stdout
         .join()
         .map_err(|_| anyhow::anyhow!("gate stdout reader failed"))??;
@@ -207,7 +311,7 @@ fn execute(gate: &config::Gate, cwd: &Path) -> Result<(i32, String, bool)> {
         }
         output.push_str(&format!("[timed out after {}ms]", gate.timeout_ms));
     }
-    Ok((code, output, timed_out))
+    Ok((code, output, timed_out, was_cancelled))
 }
 
 pub(crate) fn run(
@@ -215,6 +319,8 @@ pub(crate) fn run(
     names: &[&str],
     fail_fast: bool,
     selection: Option<git::Changes<'_>>,
+    jobs: Option<config::Jobs>,
+    cancellation: Option<&AtomicBool>,
 ) -> Result<Report> {
     let config = config::load(root)?;
     let requested: Vec<_> = names
@@ -231,7 +337,6 @@ pub(crate) fn run(
         bail!("Unknown verification gate(s): {}", missing.join(", "));
     }
 
-    let mut results = Vec::new();
     let changes = selection
         .filter(|_| requested.is_empty())
         .map(|mode| git::changed_files(root, mode))
@@ -252,31 +357,95 @@ pub(crate) fn run(
         }
         selected.push(gate);
     }
-    for gate in selected {
-        let cwd = gate
-            .cwd
-            .as_ref()
-            .map_or_else(|| root.to_owned(), |dir| root.join(dir));
-        let start = Instant::now();
-        let (exit_code, output, timed_out) = execute(&gate, &cwd)?;
-        let duration_ms = start.elapsed().as_millis();
-        let passed = exit_code == 0;
-        results.push(GateResult {
-            name: gate.name,
-            command: gate.command,
-            passed,
-            exit_code,
-            duration_ms,
-            output,
-            timed_out: timed_out.then_some(true),
-        });
-        if !passed && fail_fast {
-            break;
+    let jobs = jobs.unwrap_or(config.jobs).resolve(selected.len());
+    let start = Instant::now();
+    let stop = AtomicBool::new(false);
+    let (send, recv) = mpsc::channel();
+    let mut pending = (0..selected.len()).collect::<VecDeque<_>>();
+    let mut running: Vec<usize> = Vec::new();
+    let mut results = Vec::new();
+    let mut error = None;
+    thread::scope(|scope| {
+        loop {
+            while running.len() < jobs && !cancelled(&stop, cancellation) {
+                // Do not skip an exclusive gate: it is a barrier in config
+                // order. A grouped gate may wait while distinct groups run.
+                let mut next = None;
+                for (position, &index) in pending.iter().enumerate() {
+                    let gate = &selected[index];
+                    if gate.serial {
+                        if running.is_empty() {
+                            next = Some(position);
+                        }
+                        break;
+                    }
+                    if running.iter().all(|&active| {
+                        !selected[active].serial
+                            && (gate.group.is_none() || gate.group != selected[active].group)
+                    }) {
+                        next = Some(position);
+                        break;
+                    }
+                }
+                let Some(index) = next.and_then(|pos| pending.remove(pos)) else {
+                    break;
+                };
+                let gate = &selected[index];
+                let send = send.clone();
+                let stop = &stop;
+                running.push(index);
+                scope.spawn(move || {
+                    let cwd = gate
+                        .cwd
+                        .as_ref()
+                        .map_or_else(|| root.to_path_buf(), |dir| root.join(dir));
+                    let began = Instant::now();
+                    let result = execute(gate, &cwd, || cancelled(stop, cancellation)).map(
+                        |(exit_code, output, timed_out, was_cancelled)| GateResult {
+                            name: gate.name.clone(),
+                            command: gate.command.clone(),
+                            passed: exit_code == 0 && !was_cancelled,
+                            exit_code,
+                            duration_ms: began.elapsed().as_millis(),
+                            started_at_ms: began.duration_since(start).as_millis(),
+                            output,
+                            timed_out: timed_out.then_some(true),
+                            cancelled: was_cancelled.then_some(true),
+                        },
+                    );
+                    if result.as_ref().is_err()
+                        || (fail_fast && result.as_ref().is_ok_and(|gate| !gate.passed))
+                    {
+                        stop.store(true, Ordering::Release);
+                    }
+                    let _ = send.send((index, result));
+                });
+            }
+            if running.is_empty() {
+                break;
+            }
+            // Return regularly so external cancellation is observable without
+            // having to wait for a previously running gate to finish normally.
+            if let Ok((index, result)) = recv.recv_timeout(Duration::from_millis(10)) {
+                running.retain(|active| *active != index);
+                match result {
+                    Ok(report) => results.push((index, report)),
+                    Err(failure) => {
+                        error.get_or_insert(failure);
+                    }
+                }
+            }
         }
+    });
+    if let Some(error) = error {
+        return Err(error);
     }
+    results.sort_unstable_by_key(|(index, _)| *index);
     Ok(Report {
-        passed: results.iter().all(|gate| gate.passed),
-        gates: results,
+        passed: !cancelled(&stop, cancellation) && results.iter().all(|(_, gate)| gate.passed),
+        jobs,
+        wall_ms: start.elapsed().as_millis(),
+        gates: results.into_iter().map(|(_, report)| report).collect(),
         skipped,
     })
 }
@@ -293,5 +462,110 @@ mod tests {
         assert_eq!(captured.body.chars.into_iter().collect::<String>(), "x🚀文");
         assert_eq!(captured.leading.count, 1);
         assert_eq!(captured.trailing.count, 2);
+    }
+    fn test_repo(config: &str) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".keel")).unwrap();
+        std::fs::write(repo.path().join(".keel/config.yaml"), config).unwrap();
+        repo
+    }
+
+    fn delay(ms: u64) -> String {
+        if cfg!(windows) {
+            format!(
+                "powershell -NoProfile -NonInteractive -Command \"Start-Sleep -Milliseconds {ms}\""
+            )
+        } else {
+            format!("sleep {:.3}", ms as f64 / 1000.0)
+        }
+    }
+
+    #[test]
+    fn parallel_runs_finish_faster_and_preserve_config_order() {
+        let slow = delay(900);
+        let repo = test_repo(&format!(
+            "verify:\n  jobs: 3\n  gates:\n  - {{name: slow, command: '{slow}'}}\n  - {{name: quick, command: 'echo quick'}}\n  - {{name: other, command: '{slow}'}}\n"
+        ));
+        let parallel = run(repo.path(), &[], false, None, None, None).unwrap();
+        let sequential = run(
+            repo.path(),
+            &[],
+            false,
+            None,
+            Some("1".parse().unwrap()),
+            None,
+        )
+        .unwrap();
+        assert!(parallel.passed && sequential.passed);
+        assert_eq!(parallel.jobs, 3);
+        assert_eq!(sequential.jobs, 1);
+        assert!(
+            parallel.wall_ms + 300 < sequential.wall_ms,
+            "parallel {}, sequential {}",
+            parallel.wall_ms,
+            sequential.wall_ms
+        );
+        assert_eq!(
+            parallel
+                .gates
+                .iter()
+                .map(|gate| gate.name.as_str())
+                .collect::<Vec<_>>(),
+            ["slow", "quick", "other"],
+        );
+    }
+
+    #[test]
+    fn exclusive_barrier_and_groups_do_not_overlap() {
+        let delay = delay(250);
+        let repo = test_repo(&format!(
+            "verify:\n  jobs: 4\n  gates:\n  - {{name: a, command: '{delay}', group: x}}\n  - {{name: b, command: '{delay}', group: x}}\n  - {{name: sole, command: '{delay}', serial: true}}\n  - {{name: c, command: '{delay}', group: z}}\n"
+        ));
+        let report = run(repo.path(), &[], false, None, None, None).unwrap();
+        assert!(report.passed);
+        for pair in report.gates.windows(2) {
+            assert!(pair[0].started_at_ms + pair[0].duration_ms <= pair[1].started_at_ms);
+        }
+    }
+
+    #[test]
+    fn fail_fast_terminates_running_gate_without_starting_pending_gates() {
+        let fast = delay(600);
+        let slow = delay(6000);
+        let failure = if cfg!(windows) {
+            format!("{fast} & exit /b 7")
+        } else {
+            format!("{fast}; exit 7")
+        };
+        let repo = test_repo(&format!(
+            "verify:\n  jobs: 2\n  gates:\n  - {{name: fail, command: '{failure}'}}\n  - {{name: slow, command: '{slow}'}}\n  - {{name: pending, command: 'echo should-not-run'}}\n"
+        ));
+        let report = run(repo.path(), &[], true, None, None, None).unwrap();
+        assert!(!report.passed);
+        assert_eq!(report.gates.len(), 2);
+        assert_eq!(report.gates[0].exit_code, 7);
+        assert_eq!(report.gates[1].cancelled, Some(true));
+        assert_eq!(report.gates[1].timed_out, None);
+        assert!(report.wall_ms < 5000);
+    }
+
+    #[test]
+    fn request_cancellation_stops_only_its_running_gate() {
+        let slow = delay(6000);
+        let repo = test_repo(&format!(
+            "verify:\n  jobs: 1\n  gates:\n  - {{name: running, command: '{slow}'}}\n  - {{name: pending, command: 'echo should-not-run'}}\n"
+        ));
+        let cancellation = AtomicBool::new(false);
+        let report = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(450));
+                cancellation.store(true, Ordering::Release);
+            });
+            run(repo.path(), &[], false, None, None, Some(&cancellation)).unwrap()
+        });
+        assert!(!report.passed);
+        assert_eq!(report.gates.len(), 1);
+        assert_eq!(report.gates[0].cancelled, Some(true));
+        assert!(report.wall_ms < 5000);
     }
 }
