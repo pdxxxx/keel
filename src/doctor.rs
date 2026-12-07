@@ -1,4 +1,4 @@
-use crate::{config, init, rules};
+use crate::{config, init, paths, rules};
 use serde::Serialize;
 use std::{
     fs,
@@ -12,8 +12,14 @@ pub(crate) struct Health {
     pub warnings: Vec<String>,
 }
 
-pub(crate) fn check(root: &Path) -> Health {
+pub(crate) fn check_from(root: &Path, start: &Path) -> Health {
     let mut report = Health::default();
+    for directory in paths::orphan_keel(start) {
+        report.warnings.push(format!(
+            "Orphan .keel directory (no config.yaml): {}. Review its contents and move or archive it only if it is not needed, or explicitly initialize its project.",
+            paths::display(&directory),
+        ));
+    }
     for dir in [".keel", ".keel/rules", ".keel/tasks"] {
         if !root.join(dir).is_dir() {
             report.errors.push(format!("Missing directory: {dir}"));
@@ -63,4 +69,25 @@ pub(crate) fn check(root: &Path) -> Health {
         Err(err) => report.errors.push(format!(".keel/rules: {err}")),
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_reports_an_orphan_marker_without_removing_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repo");
+        let nested = root.join("nested");
+        let orphan = nested.join(".keel");
+        fs::create_dir_all(&orphan).unwrap();
+
+        let report = check_from(&root, &nested);
+
+        assert!(report.warnings.iter().any(|warning| {
+            warning.contains("Orphan .keel directory") && warning.contains(&paths::display(&orphan))
+        }));
+        assert!(orphan.is_dir());
+    }
 }

@@ -56,22 +56,114 @@ pub fn resolve(base: &Path, path: &Path) -> io::Result<PathBuf> {
     Ok(normalized)
 }
 
-pub fn discover(start: &Path) -> io::Result<PathBuf> {
-    let start = resolve(start, Path::new(""))?;
-    Ok(find_repo(&start).unwrap_or(&start).to_owned())
+#[derive(Debug)]
+pub(crate) struct RootSelection {
+    pub(crate) path: PathBuf,
+    pub(crate) fallback: bool,
 }
 
-pub(crate) fn find_repo(start: &Path) -> Option<&Path> {
+fn boundaries() -> (Option<PathBuf>, Vec<PathBuf>) {
+    let normalize = |path: PathBuf| {
+        let absolute = resolve(&path, Path::new("")).ok()?;
+        Some(canonicalize(&absolute).unwrap_or(absolute))
+    };
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
+    }
+    .filter(|value| !value.is_empty())
+    .map(PathBuf::from)
+    .and_then(normalize);
+    let ceilings = std::env::var_os("KEEL_CEILING_DIRS")
+        .into_iter()
+        .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+        .filter(|path| !path.as_os_str().is_empty())
+        .filter_map(normalize)
+        .collect();
+    (home, ceilings)
+}
+
+fn boundary(directory: &Path, home: Option<&Path>, ceilings: &[PathBuf]) -> bool {
+    directory.parent().is_none()
+        || home == Some(directory)
+        || ceilings.iter().any(|p| p == directory)
+}
+
+fn find_repo_with<'a>(
+    start: &'a Path,
+    explicit: bool,
+    home: Option<&Path>,
+    ceilings: &[PathBuf],
+) -> Option<&'a Path> {
     let mut git = None;
-    for directory in start.ancestors() {
-        if directory.join(".keel").is_dir() {
+    for (index, directory) in start.ancestors().enumerate() {
+        let stop = boundary(directory, home, ceilings);
+        if stop && !(explicit && index == 0) {
+            break;
+        }
+        if directory.join(".keel/config.yaml").is_file() {
             return Some(directory);
         }
         if git.is_none() && directory.join(".git").exists() {
             git = Some(directory);
         }
+        if stop {
+            break;
+        }
     }
     git
+}
+
+pub(crate) fn find_repo(start: &Path) -> Option<&Path> {
+    let (home, ceilings) = boundaries();
+    find_repo_with(start, false, home.as_deref(), &ceilings)
+}
+
+pub(crate) fn select_root(
+    start: &Path,
+    explicit: bool,
+    writing: bool,
+) -> anyhow::Result<RootSelection> {
+    let start = resolve(start, Path::new(""))?;
+    let (home, ceilings) = boundaries();
+    let found = find_repo_with(&start, explicit, home.as_deref(), &ceilings);
+    if let Some(path) = found {
+        return Ok(RootSelection {
+            path: path.to_owned(),
+            fallback: false,
+        });
+    }
+    anyhow::ensure!(
+        !writing,
+        "No .keel/config.yaml or .git repository found; pass -C/--root (CLI) or \"root\" (MCP) pointing to the repository, or run keel init first."
+    );
+    Ok(RootSelection {
+        path: start,
+        fallback: true,
+    })
+}
+
+#[cfg(test)]
+fn discover(start: &Path) -> io::Result<PathBuf> {
+    let start = resolve(start, Path::new(""))?;
+    let start = canonicalize(&start).unwrap_or(start);
+    Ok(find_repo(&start).unwrap_or(&start).to_owned())
+}
+
+pub(crate) fn orphan_keel(start: &Path) -> Vec<PathBuf> {
+    let (home, ceilings) = boundaries();
+    let mut result = Vec::new();
+    for directory in start.ancestors() {
+        let keel = directory.join(".keel");
+        if keel.is_dir() && !keel.join("config.yaml").is_file() {
+            result.push(keel);
+        }
+        if boundary(directory, home.as_deref(), &ceilings) {
+            break;
+        }
+    }
+    result
 }
 
 pub(crate) fn posix(path: &str) -> String {
@@ -176,10 +268,38 @@ mod tests {
         fs::write(nested.parent().unwrap().join(".git"), "gitdir: elsewhere").unwrap();
         assert_eq!(discover(&nested).unwrap(), nested.parent().unwrap());
         fs::create_dir(temp.path().join(".keel")).unwrap();
+        assert_eq!(discover(&nested).unwrap(), nested.parent().unwrap());
+        fs::write(temp.path().join(".keel/config.yaml"), "version: 1").unwrap();
         assert_eq!(discover(&nested).unwrap(), temp.path());
         assert_eq!(
             resolve(&nested, Path::new(".././file")).unwrap(),
             temp.path().join("worktree/file")
         );
+    }
+
+    #[test]
+    fn implicit_boundaries_reject_home_and_filesystem_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let nested = home.join("nested");
+        fs::create_dir_all(home.join(".keel")).unwrap();
+        fs::write(home.join(".keel/config.yaml"), "version: 1").unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        assert!(find_repo_with(&nested, false, Some(&home), &[]).is_none());
+        assert_eq!(
+            find_repo_with(&home, true, Some(&home), &[]),
+            Some(home.as_path())
+        );
+        assert!(find_repo_with(&nested, false, None, &[home]).is_none());
+        let drive = temp.path().ancestors().last().unwrap();
+        assert!(find_repo_with(drive, false, None, &[]).is_none());
+    }
+
+    #[test]
+    fn unmarked_directory_can_only_be_read_as_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = canonicalize(temp.path()).unwrap();
+        assert!(select_root(&path, false, false).unwrap().fallback);
+        assert!(select_root(&path, false, true).is_err());
     }
 }

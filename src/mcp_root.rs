@@ -1,4 +1,4 @@
-use crate::paths::{find_repo, resolve, trim};
+use crate::paths::{RootSelection, find_repo, resolve, select_root, trim};
 use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,13 @@ fn file_uri(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let url = Url::parse(raw).ok()?;
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
     let path = url.path().as_bytes();
     for (index, byte) in path.iter().enumerate() {
         if *byte == b'%' {
@@ -42,7 +49,8 @@ pub struct McpRoots {
     cwd: PathBuf,
     startup: Option<PathBuf>,
     locked: Option<PathBuf>,
-    workspace: Option<PathBuf>,
+    workspaces: Vec<PathBuf>,
+    client_roots: bool,
 }
 
 impl McpRoots {
@@ -67,7 +75,8 @@ impl McpRoots {
             cwd,
             startup,
             locked,
-            workspace: None,
+            workspaces: Vec::new(),
+            client_roots: false,
         })
     }
 
@@ -81,65 +90,134 @@ impl McpRoots {
         Ok(())
     }
 
-    fn discover(&self, directory: &Path, raw: &str) -> Result<PathBuf> {
+    fn select(
+        &self,
+        directory: &Path,
+        raw: &str,
+        explicit: bool,
+        writing: bool,
+    ) -> Result<RootSelection> {
         let real = real_directory(directory, raw)?;
         self.check_lock(&real, raw)?;
-        let root = find_repo(&real).unwrap_or(&real);
-        self.check_lock(root, raw)?;
-        Ok(root.to_owned())
+        let selected = select_root(&real, explicit, writing)?;
+        self.check_lock(&selected.path, raw)?;
+        Ok(selected)
+    }
+
+    fn candidates<'a>(&self, uris: impl Iterator<Item = &'a str>) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        for raw in uris {
+            let Some(directory) = file_uri(raw) else {
+                continue;
+            };
+            if let Ok(root) = self.select(&directory, raw, false, true)
+                && !candidates.contains(&root.path)
+            {
+                candidates.push(root.path);
+            }
+        }
+        candidates
     }
 
     pub(super) fn initialize(&mut self, params: &Value) {
-        if self.startup.is_some() {
-            return;
-        }
-        self.workspace = None;
-        for uri in [&params["rootUri"], &params["workspaceFolders"][0]["uri"]] {
-            if let Some(root) = uri
-                .as_str()
-                .and_then(|raw| self.discover(&file_uri(raw)?, raw).ok())
-            {
-                self.workspace = Some(root);
-                return;
-            }
+        self.client_roots = params["capabilities"]["roots"].is_object();
+        self.workspaces = self.candidates(
+            params["rootUri"].as_str().into_iter().chain(
+                params["workspaceFolders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|folder| folder["uri"].as_str()),
+            ),
+        );
+    }
+
+    pub(super) fn supports_roots(&self) -> bool {
+        self.client_roots
+    }
+
+    pub(super) fn replace_roots(&mut self, roots: &Value) {
+        if self.client_roots
+            && let Some(roots) = roots.as_array()
+        {
+            self.workspaces = self.candidates(roots.iter().filter_map(|root| root["uri"].as_str()));
         }
     }
 
-    pub(super) fn for_tool(&self, name: &str, raw: Option<&str>) -> Result<PathBuf> {
-        let base = || {
-            self.startup
-                .as_deref()
-                .or(self.workspace.as_deref())
-                .or_else(|| find_repo(&self.cwd))
-        };
+    pub(super) fn for_call(
+        &self,
+        name: &str,
+        raw: Option<&str>,
+        paths: &[&str],
+    ) -> Result<RootSelection> {
+        let writing = matches!(
+            name,
+            "keel_task_create" | "keel_verify" | "keel_rules_add" | "keel_task_update"
+        );
         if let Some(raw) = raw.filter(|raw| !trim(raw).is_empty()) {
-            let input = Path::new(trim(raw));
-            if input.is_absolute() {
-                return self.discover(input, raw);
-            }
-            let target = resolve(base().unwrap_or(&self.cwd), input)
-                .map_err(|_| anyhow::anyhow!("Invalid root directory: {raw}"))?;
-            return self.discover(&target, raw);
+            let requested = Path::new(trim(raw));
+            let directory = if requested.is_absolute() {
+                requested.to_owned()
+            } else {
+                let base = self
+                    .startup
+                    .as_deref()
+                    .or_else(|| self.workspaces.first().map(PathBuf::as_path))
+                    .or_else(|| find_repo(&self.cwd))
+                    .unwrap_or(&self.cwd);
+                resolve(base, requested)?
+            };
+            return self.select(&directory, raw, true, writing);
         }
-        let base = base();
-        if base.is_none()
-            && matches!(
-                name,
-                "keel_task_create" | "keel_verify" | "keel_rules_add" | "keel_task_update"
-            )
-        {
+        if let Some(startup) = &self.startup {
+            // A startup root is an explicit operator choice, ahead of client workspace hints.
+            return self.select(startup, &startup.to_string_lossy(), true, writing);
+        }
+        let mut inferred = None::<RootSelection>;
+        for raw_path in paths {
+            let path = Path::new(raw_path);
+            if !path.is_absolute() {
+                continue;
+            }
+            let normalized = resolve(path, Path::new(""))?;
+            let directory = normalized
+                .ancestors()
+                .find(|part| part.is_dir())
+                .ok_or_else(|| anyhow::anyhow!("Invalid absolute project path: {raw_path}"))?;
+            let candidate = self.select(directory, raw_path, false, true)?;
+            if let Some(previous) = &inferred {
+                ensure!(
+                    previous.path == candidate.path,
+                    "Absolute paths resolve to different project roots: {}; {}. Split the calls by project.",
+                    crate::paths::display(&previous.path),
+                    crate::paths::display(&candidate.path)
+                );
+            } else {
+                inferred = Some(candidate);
+            }
+        }
+        if let Some(candidate) = inferred {
+            return Ok(candidate);
+        }
+        if writing && self.workspaces.len() > 1 {
+            let choices = self
+                .workspaces
+                .iter()
+                .map(|path| crate::paths::display(path))
+                .collect::<Vec<_>>()
+                .join("; ");
             bail!(
-                "No .keel/ or .git/ repository found from working directory; pass \"root\" pointing to the target repository."
+                "Multiple workspace roots: {choices}. Pass \"root\" explicitly to choose where to write."
             );
         }
-        let directory = base.unwrap_or(&self.cwd);
-        if self.locked.is_some() {
-            let raw = directory.to_string_lossy();
-            let real = real_directory(directory, &raw)?;
-            self.check_lock(&real, &raw)?;
-            return Ok(real);
+        if let Some(workspace) = self.workspaces.first() {
+            self.check_lock(workspace, &workspace.to_string_lossy())?;
+            return Ok(RootSelection {
+                path: workspace.clone(),
+                fallback: false,
+            });
         }
-        Ok(directory.to_owned())
+        self.select(&self.cwd, &self.cwd.to_string_lossy(), false, writing)
     }
 }
 
@@ -150,127 +228,110 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
-    #[test]
-    fn root_uri_and_first_workspace_folder_supply_a_session_default() {
-        let home = tempdir().unwrap();
-        let repo = tempdir().unwrap();
-        let nested = repo.path().join("space #文%25");
-        fs::create_dir_all(&nested).unwrap();
-        fs::create_dir(repo.path().join(".keel")).unwrap();
-        let uri = Url::from_directory_path(&nested).unwrap().to_string();
-        #[cfg(windows)]
-        let uri = format!(
-            "file:///{}",
-            uri.strip_prefix("file:///")
-                .unwrap()
-                .replacen(':', "%3A", 1)
-        );
-        let mut roots = McpRoots::new(home.path(), None, false).unwrap();
-        let home_uri = Url::from_directory_path(home.path()).unwrap().to_string();
-        roots.initialize(&json!({"rootUri": home_uri, "workspaceFolders": [{"uri":uri}]}));
-        assert_eq!(
-            roots.for_tool("keel_verify", None).unwrap(),
-            canonicalize(home.path()).unwrap()
-        );
-        roots.initialize(
-            &json!({"rootUri":"not a file URL", "workspaceFolders":[{"uri":uri},{"uri":home_uri}]}),
-        );
-        assert_eq!(
-            roots.for_tool("keel_verify", None).unwrap(),
-            canonicalize(repo.path()).unwrap()
-        );
-        assert_eq!(
-            roots.for_tool("keel_verify", home.path().to_str()).unwrap(),
-            canonicalize(home.path()).unwrap()
-        );
-        assert_eq!(
-            roots.for_tool("keel_verify", Some(".")).unwrap(),
-            canonicalize(repo.path()).unwrap()
-        );
+    fn marker(path: &Path) {
+        fs::create_dir_all(path.join(".keel")).unwrap();
+        fs::write(path.join(".keel/config.yaml"), "version: 1").unwrap();
+    }
+
+    fn uri(path: &Path) -> String {
+        Url::from_directory_path(path).unwrap().to_string()
     }
 
     #[test]
-    fn invalid_uri_or_missing_marker_does_not_authorize_writes() {
+    fn recognizes_all_folders_and_refuses_ambiguous_writes() {
         let temp = tempdir().unwrap();
+        let a = temp.path().join("space #文%25/a");
+        let b = temp.path().join("b");
+        marker(&a);
+        marker(&b);
         let mut roots = McpRoots::new(temp.path(), None, false).unwrap();
-        fs::write(temp.path().join(".keel"), "not a repository directory").unwrap();
-        let existing = Url::from_directory_path(temp.path()).unwrap();
-        for uri in [
-            "https://host/test".to_owned(),
-            format!("{existing}%zz"),
-            format!("{existing}%2F"),
-            format!("{existing}absent"),
-        ] {
-            roots.initialize(&json!({"rootUri":uri}));
-            for name in ["keel_verify", "keel_task_create"] {
-                assert_eq!(
-                    roots.for_tool(name, Some(" ")).unwrap_err().to_string(),
-                    "No .keel/ or .git/ repository found from working directory; pass \"root\" pointing to the target repository."
-                );
-            }
+        roots.initialize(&json!({
+            "capabilities": {"roots":{"listChanged":true}},
+            "rootUri": uri(&a),
+            "workspaceFolders": [{"uri":uri(&a)},{"uri":uri(&b)}]
+        }));
+        assert!(roots.supports_roots());
+        assert_eq!(
+            roots.for_call("keel_rules_list", None, &[]).unwrap().path,
+            canonicalize(&a).unwrap()
+        );
+        let message = roots
+            .for_call("keel_verify", None, &[])
+            .unwrap_err()
+            .to_string();
+        for path in [&a, &b] {
+            assert!(message.contains(&crate::paths::display(&canonicalize(path).unwrap())));
         }
-        assert!(roots.for_tool("keel_task_list", None).is_ok());
+        roots.replace_roots(&json!([{"uri":uri(&b)}]));
         assert_eq!(
-            roots
-                .for_tool("keel_verify", Some(" .keel "))
-                .unwrap_err()
-                .to_string(),
-            "Invalid root directory:  .keel "
-        );
-        fs::write(temp.path().join(".git"), "gitdir: elsewhere").unwrap();
-        assert!(roots.for_tool("keel_verify", None).is_ok());
-    }
-
-    #[test]
-    fn startup_beats_initialize_but_does_not_override_a_per_call_root() {
-        let temp = tempdir().unwrap();
-        let cwd = temp.path();
-        let first = cwd.join("repo");
-        let other = cwd.join("repo-other");
-        fs::create_dir_all(first.join(".keel")).unwrap();
-        fs::create_dir_all(other.join("src/.git")).unwrap();
-        fs::create_dir_all(other.join(".keel")).unwrap();
-        let mut roots = McpRoots::new(cwd, Some(Path::new("repo")), false).unwrap();
-        roots.initialize(&json!({"rootUri":Url::from_directory_path(&other).unwrap().as_str()}));
-        assert_eq!(
-            roots
-                .for_tool("keel_rules_list", Some("../repo-other/src"))
-                .unwrap(),
-            canonicalize(&other).unwrap()
-        );
-        assert_eq!(
-            roots.for_tool("keel_rules_list", None).unwrap(),
-            canonicalize(&first).unwrap()
+            roots.for_call("keel_verify", None, &[]).unwrap().path,
+            canonicalize(&b).unwrap()
         );
     }
 
     #[test]
-    fn locked_roots_check_both_the_requested_directory_and_its_discovered_parent() {
+    fn invalid_or_unmarked_client_roots_do_not_authorize_writes() {
         let temp = tempdir().unwrap();
-        let first = temp.path().join("repo");
-        let other = temp.path().join("repo-other");
-        fs::create_dir_all(first.join("nested")).unwrap();
-        fs::create_dir_all(other.join(".git")).unwrap();
-        fs::create_dir(first.join(".keel")).unwrap();
-        let roots = McpRoots::new(temp.path(), Some(&first), true).unwrap();
-        assert_eq!(
-            roots.for_tool("keel_verify", Some("nested")).unwrap(),
-            canonicalize(&first).unwrap()
-        );
+        let nested = temp.path().join("empty");
+        fs::create_dir(&nested).unwrap();
+        fs::create_dir(nested.join(".keel")).unwrap();
+        let mut roots = McpRoots::new(&nested, None, false).unwrap();
+        for value in [
+            "https://example.invalid/test".to_owned(),
+            format!("{}%zz", uri(&nested)),
+            format!("{}%2F", uri(&nested)),
+            uri(&nested),
+        ] {
+            roots.initialize(&json!({"rootUri":value}));
+            assert!(roots.for_call("keel_verify", Some(" "), &[]).is_err());
+            assert!(
+                roots
+                    .for_call("keel_rules_list", None, &[])
+                    .unwrap()
+                    .fallback
+            );
+        }
+        assert!(roots.for_call("keel_verify", nested.to_str(), &[]).is_err());
+    }
+
+    #[test]
+    fn absolute_paths_infer_a_root_or_require_split() {
+        let temp = tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        marker(&a);
+        marker(&b);
+        let ax = a.join("not-yet-created/file.rs");
+        let bx = b.join("file.rs");
+        let mut roots = McpRoots::new(temp.path(), None, false).unwrap();
+        roots.initialize(&json!({"workspaceFolders":[{"uri":uri(&b)}]}));
         assert_eq!(
             roots
-                .for_tool("keel_verify", Some("../repo-other"))
-                .unwrap_err()
-                .to_string(),
-            "Root path escapes locked root: ../repo-other"
+                .for_call("keel_rules_match", None, &[ax.to_str().unwrap()])
+                .unwrap()
+                .path,
+            canonicalize(&a).unwrap()
         );
-        let nested = McpRoots::new(temp.path(), Some(&first.join("nested")), true).unwrap();
-        assert_eq!(
-            nested
-                .for_tool("keel_task_create", Some("."))
+        assert!(
+            roots
+                .for_call(
+                    "keel_rules_match",
+                    None,
+                    &[ax.to_str().unwrap(), bx.to_str().unwrap()]
+                )
                 .unwrap_err()
-                .to_string(),
-            "Root path escapes locked root: ."
+                .to_string()
+                .contains("Split")
         );
+        let locked = McpRoots::new(temp.path(), Some(&a), true).unwrap();
+        assert!(
+            locked
+                .for_call("keel_rules_match", b.to_str(), &[])
+                .is_err()
+        );
+        let nested = a.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let locked = McpRoots::new(temp.path(), Some(&nested), true).unwrap();
+        assert!(locked.for_call("keel_rules_match", Some("."), &[]).is_err());
     }
 }
