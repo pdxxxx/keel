@@ -462,6 +462,86 @@ pub(crate) fn run(
     })
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MultiReport {
+    pub passed: bool,
+    wall_ms: u128,
+    repos: Vec<RepoReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped_repos: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct RepoReport {
+    name: String,
+    root: String,
+    #[serde(flatten)]
+    report: Report,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+pub(crate) fn run_many(
+    repos: &[crate::repos::RepoTarget],
+    skipped_repos: &[String],
+    names: &[&str],
+    fail_fast: bool,
+    selection: Option<git::Changes<'_>>,
+    jobs: Option<config::Jobs>,
+    cancellation: Option<&AtomicBool>,
+) -> Result<MultiReport> {
+    let start = Instant::now();
+    let policy_stop = AtomicBool::new(false);
+    let mut reports = Vec::with_capacity(repos.len());
+    let mut skipped_repos = skipped_repos.to_vec();
+    for repo in repos {
+        if cancelled(&policy_stop, cancellation) {
+            skipped_repos.push(repo.name.clone());
+            continue;
+        }
+        // Evaluate the same selection mode against each repository's own
+        // worktree. This remains sequential between repositories so a cancelled
+        // request never starts gates in the next repository.
+        let mode = selection.as_ref().map(|selection| match selection {
+            git::Changes::Working => git::Changes::Working,
+            git::Changes::Staged => git::Changes::Staged,
+            git::Changes::Base(base) => git::Changes::Base(base),
+            git::Changes::Head => git::Changes::Head,
+        });
+        let began = Instant::now();
+        let (report, error) = match run(&repo.root, names, fail_fast, mode, jobs, cancellation) {
+            Ok(report) => (report, None),
+            Err(error) => (
+                Report {
+                    passed: false,
+                    gates: Vec::new(),
+                    jobs: 0,
+                    wall_ms: began.elapsed().as_millis(),
+                    skipped: None,
+                },
+                Some(format!("{error:#}")),
+            ),
+        };
+        if fail_fast && !report.passed {
+            policy_stop.store(true, Ordering::Release);
+        }
+        reports.push(RepoReport {
+            name: repo.name.clone(),
+            root: crate::paths::display(&repo.root),
+            report,
+            error,
+        });
+    }
+    Ok(MultiReport {
+        passed: !cancelled(&policy_stop, cancellation)
+            && reports.iter().all(|repo| repo.report.passed),
+        wall_ms: start.elapsed().as_millis(),
+        repos: reports,
+        skipped_repos,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +639,105 @@ mod tests {
         assert_eq!(report.gates[1].cancelled, Some(true));
         assert_eq!(report.gates[1].timed_out, None);
         assert!(report.wall_ms < 5000);
+    }
+
+    fn target(name: &str, repo: &tempfile::TempDir) -> crate::repos::RepoTarget {
+        crate::repos::RepoTarget {
+            name: name.to_owned(),
+            root: repo.path().to_owned(),
+            selection: "explicit".to_owned(),
+        }
+    }
+
+    #[test]
+    fn multi_repository_failure_policy_reports_deterministic_order() {
+        let fail = if cfg!(windows) { "exit /b 9" } else { "exit 9" };
+        let a = test_repo(&format!(
+            "verify:\n  gates: [{{name: fail, command: '{fail}'}}]\n"
+        ));
+        let b = test_repo("verify:\n  gates: [{name: marker, command: 'echo ok>ran.marker'}]\n");
+        let repos = [target("a", &a), target("b", &b)];
+        let result = run_many(&repos, &["offline".into()], &[], true, None, None, None).unwrap();
+        assert!(!result.passed);
+        assert_eq!(result.repos[0].name, "a");
+        assert_eq!(result.repos[0].report.gates[0].exit_code, 9);
+        assert_eq!(result.skipped_repos, ["offline", "b"]);
+        assert!(!b.path().join("ran.marker").exists());
+        let result = run_many(&repos, &[], &[], false, None, None, None).unwrap();
+        assert!(!result.passed);
+        assert_eq!(result.repos[1].name, "b");
+        assert!(result.repos[1].report.passed);
+        assert!(b.path().join("ran.marker").exists());
+    }
+
+    #[test]
+    fn multi_repository_cancellation_stops_the_later_repository() {
+        let separator = if cfg!(windows) { " & " } else { "; " };
+        let slow = delay(6000);
+        let a = test_repo(&format!(
+            "verify:\n  gates: [{{name: slow, command: 'echo yes>started.marker{separator}{slow}'}}]\n"
+        ));
+        let b = test_repo("verify:\n  gates: [{name: marker, command: 'echo ok>ran.marker'}]\n");
+        let repos = [target("a", &a), target("b", &b)];
+        let cancellation = AtomicBool::new(false);
+        let result = thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                while !a.path().join("started.marker").exists()
+                    && start.elapsed() < Duration::from_secs(3)
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                cancellation.store(true, Ordering::Release);
+            });
+            run_many(&repos, &[], &[], false, None, None, Some(&cancellation)).unwrap()
+        });
+        assert!(a.path().join("started.marker").exists());
+        assert!(!result.passed);
+        assert_eq!(result.repos.len(), 1);
+        assert_eq!(result.repos[0].report.gates[0].cancelled, Some(true));
+        assert_eq!(result.skipped_repos, ["b"]);
+        assert!(!b.path().join("ran.marker").exists());
+    }
+
+    #[test]
+    fn multi_repository_staged_filters_are_calculated_separately() {
+        let settings = "verify:\n  gates:\n  - {name: left, command: 'echo left', paths: [left.flag]}\n  - {name: right, command: 'echo right', paths: [right.flag]}\n";
+        let a = test_repo(settings);
+        let b = test_repo(settings);
+        for (repo, changed) in [(&a, "left.flag"), (&b, "right.flag")] {
+            let invoke = |args: &[&str]| {
+                let output = Command::new("git")
+                    .args(args)
+                    .current_dir(repo.path())
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            invoke(&["init", "--quiet"]);
+            std::fs::write(repo.path().join(changed), "synthetic").unwrap();
+            invoke(&["add", "-f", "--", changed]);
+        }
+        let repos = [target("a", &a), target("b", &b)];
+        let result = run_many(
+            &repos,
+            &[],
+            &[],
+            false,
+            Some(git::Changes::Staged),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(result.passed);
+        assert_eq!(result.repos[0].report.gates[0].name, "left");
+        assert_eq!(result.repos[1].report.gates[0].name, "right");
+        assert_eq!(result.repos[0].report.skipped.as_ref().unwrap(), &["right"]);
+        assert_eq!(result.repos[1].report.skipped.as_ref().unwrap(), &["left"]);
     }
 
     #[test]

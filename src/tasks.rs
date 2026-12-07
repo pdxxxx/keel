@@ -1,11 +1,12 @@
 use crate::{
-    git,
+    git, linked, paths,
     paths::{ascii_slug, read_text, relative, trim},
+    repos,
 };
 use anyhow::{Result, bail};
 use chrono::{Local, SecondsFormat, Utc};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -18,6 +19,8 @@ struct Meta {
     status: String,
     created_at: String,
     updated_at: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    repos: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -29,6 +32,10 @@ pub(crate) struct Record {
     spec_file: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     distill_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -44,6 +51,8 @@ fn record(root: &Path, dir: &Path, meta: Meta) -> Record {
         dir: relative(root, dir),
         spec_file: relative(root, &dir.join("spec.md")),
         distill_hint: None,
+        repo: None,
+        root: None,
     }
 }
 
@@ -53,16 +62,40 @@ fn read_meta(dir: &Path) -> Option<Meta> {
     if !matches!(status, "open" | "done") {
         return None;
     }
+    let repos = match data.get("repos") {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()?
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_str()
+                    .filter(|selector| !trim(selector).is_empty())
+                    .map(str::to_owned)
+            })
+            .collect::<Option<_>>()?,
+    };
     Some(Meta {
         id: data["id"].as_str()?.to_owned(),
         title: data["title"].as_str()?.to_owned(),
         status: status.to_owned(),
         created_at: data["createdAt"].as_str().unwrap_or_default().to_owned(),
         updated_at: data["updatedAt"].as_str().unwrap_or_default().to_owned(),
+        repos,
     })
 }
 
-pub(crate) fn create(root: &Path, title: &str, slug: Option<&str>) -> Result<Record> {
+#[cfg(test)]
+fn create(root: &Path, title: &str, slug: Option<&str>) -> Result<Record> {
+    create_linked(root, title, slug, Vec::new())
+}
+
+pub(crate) fn create_linked(
+    root: &Path,
+    title: &str,
+    slug: Option<&str>,
+    repos: Vec<String>,
+) -> Result<Record> {
     let title = trim(title);
     if title.is_empty() {
         bail!("Task title cannot be empty.");
@@ -117,10 +150,14 @@ pub(crate) fn create(root: &Path, title: &str, slug: Option<&str>) -> Result<Rec
         status: "open".into(),
         created_at: timestamp.clone(),
         updated_at: timestamp,
+        repos,
     };
-    let spec = format!(
+    let mut spec = format!(
         "# {title}\n\n## Goal\n\n- What problem are we solving?\n\n## Non-Goals\n\n- What is explicitly out of scope?\n\n## Acceptance Criteria\n\n- [ ] Concrete, verifiable outcome\n\n## Decisions & Notes\n\n- Record tradeoffs or links to `research/` notes here so they survive session compaction.\n"
     );
+    if !meta.repos.is_empty() {
+        spec.push_str("\n## Linked Repositories\n\n- Record each repository’s role, cross-repository changes, and shared interfaces here. See `meta.json` for the selected repositories.\n");
+    }
     fs::write(dir.join("spec.md"), spec)?;
     fs::write(
         dir.join("meta.json"),
@@ -158,7 +195,7 @@ pub(crate) fn list(root: &Path, status: Option<&str>, archived: bool) -> Result<
     Ok(records)
 }
 
-fn task(root: &Path, id: &str) -> Result<(std::path::PathBuf, Meta)> {
+fn find_task(root: &Path, id: &str) -> Result<Option<(std::path::PathBuf, Meta)>> {
     let parts: Vec<_> = id
         .split(['/', '\\'])
         .filter(|part| !matches!(*part, "" | "."))
@@ -176,10 +213,101 @@ fn task(root: &Path, id: &str) -> Result<(std::path::PathBuf, Meta)> {
     let mut dir = root.join(".keel/tasks");
     dir.extend(parts);
     crate::paths::check_write(root, &dir.join("meta.json"))?;
-    let Some(meta) = read_meta(&dir) else {
+    Ok(read_meta(&dir).map(|meta| (dir, meta)))
+}
+
+fn task(root: &Path, id: &str) -> Result<(std::path::PathBuf, Meta)> {
+    find_task(root, id)?.ok_or_else(|| anyhow::anyhow!("Task not found: {id}"))
+}
+
+pub(crate) fn task_repos(root: &Path, id: &str) -> Result<Vec<String>> {
+    Ok(task(root, id)?.1.repos)
+}
+
+fn label(record: &mut Record, target: &repos::RepoTarget) {
+    record.repo = Some(target.name.clone());
+    record.root = Some(paths::display(&target.root));
+}
+
+pub(crate) fn list_selected(
+    root: &Path,
+    status: Option<&str>,
+    archived: bool,
+    options: linked::Options<'_>,
+) -> Result<Value> {
+    if !options.requested() {
+        return Ok(json!(list(root, status, archived)?));
+    }
+    let selected = options.resolve(root)?;
+    let mut records = Vec::new();
+    for target in &selected.targets {
+        for mut record in list(&target.root, status, archived)? {
+            label(&mut record, target);
+            records.push(record);
+        }
+    }
+    Ok(linked::items(records, &selected))
+}
+
+pub(crate) fn show_selected(root: &Path, id: &str, options: linked::Options<'_>) -> Result<Value> {
+    let qualified = id.rsplit_once(':');
+    if qualified.is_none() && !options.requested() {
+        return Ok(json!(show(root, id)?));
+    }
+    let (name, id) = qualified.map_or((None, id), |(name, id)| (Some(name), id));
+    let selected = options.resolve(root)?;
+    if name.is_none()
+        && let Some((dir, meta)) = find_task(root, id)?
+    {
+        let mut detail = read_detail(root, &dir, meta)?;
+        label(&mut detail.record, &selected.targets[0]);
+        let mut value = json!(detail);
+        linked::note_skips(&mut value, &selected);
+        return Ok(value);
+    }
+    let by_name = name.map(|name| {
+        selected
+            .targets
+            .iter()
+            .filter(|target| linked::target_name(target, name))
+            .collect::<Vec<_>>()
+    });
+    let additional;
+    let targets = match (name, by_name) {
+        (Some(name), Some(targets)) if targets.is_empty() => {
+            additional = repos::resolve(root, &[name.to_owned()], false, options.locked_root)?;
+            vec![
+                additional
+                    .targets
+                    .last()
+                    .expect("resolver includes the primary repository"),
+            ]
+        }
+        (_, Some(targets)) => targets,
+        _ => selected.targets.iter().skip(1).collect(),
+    };
+    let mut matching = Vec::new();
+    for target in targets {
+        if let Some((dir, meta)) = find_task(&target.root, id)? {
+            matching.push((target, dir, meta));
+        }
+    }
+    if matching.len() > 1 {
+        let candidates = matching
+            .iter()
+            .map(|(target, _, _)| format!("{}:{id}", paths::display(&target.root)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("Ambiguous task {id}; qualify it with one of: {candidates}");
+    }
+    let Some((target, dir, meta)) = matching.pop() else {
         bail!("Task not found: {id}");
     };
-    Ok((dir, meta))
+    let mut detail = read_detail(&target.root, &dir, meta)?;
+    label(&mut detail.record, target);
+    let mut value = json!(detail);
+    linked::note_skips(&mut value, &selected);
+    Ok(value)
 }
 
 fn distill_hint(root: &Path) -> String {
@@ -253,10 +381,14 @@ pub(crate) fn update(root: &Path, id: &str, action: &str) -> Result<Record> {
 
 pub(crate) fn show(root: &Path, id: &str) -> Result<Detail> {
     let (dir, meta) = task(root, id)?;
+    read_detail(root, &dir, meta)
+}
+
+fn read_detail(root: &Path, dir: &Path, meta: Meta) -> Result<Detail> {
     crate::paths::check_write(root, &dir.join("spec.md"))?;
     let spec = read_text(&dir.join("spec.md"))?;
     Ok(Detail {
-        record: record(root, &dir, meta),
+        record: record(root, dir, meta),
         spec,
     })
 }

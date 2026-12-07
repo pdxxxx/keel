@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
@@ -82,6 +82,14 @@ fn validate_source(source: Option<&str>) -> Result<()> {
 }
 
 fn locations(root: &Path, source: Option<&str>) -> Result<Vec<(&'static str, PathBuf)>> {
+    locations_scoped(root, source, true)
+}
+
+fn locations_scoped(
+    root: &Path,
+    source: Option<&str>,
+    include_custom_env: bool,
+) -> Result<Vec<(&'static str, PathBuf)>> {
     let config = config::load(root)?;
     let selected = |name: &str| source.is_none_or(|filter| filter.is_empty() || filter == name);
     let mut dirs = Vec::new();
@@ -118,7 +126,7 @@ fn locations(root: &Path, source: Option<&str>) -> Result<Vec<(&'static str, Pat
         for source in config.sources {
             add(resolve(root, Path::new(&source))?);
         }
-        if let Some(value) = env::var_os("KEEL_MEM_DIRS") {
+        if include_custom_env && let Some(value) = env::var_os("KEEL_MEM_DIRS") {
             for dir in env::split_paths(&value) {
                 let text = dir.to_string_lossy();
                 let text = trim(&text);
@@ -226,7 +234,7 @@ pub(crate) fn sources(root: &Path, source: Option<&str>) -> Result<Vec<Source>> 
         {
             stats.locations.push(display(&dir));
             stats.session_count += source_documents(name, dir)
-                .filter(|doc| detail(root, doc, false, 0).is_some())
+                .filter(|doc| detail(root, doc, &[], false, 0, false).is_some())
                 .count();
         }
     }
@@ -363,11 +371,28 @@ fn decode_raw_path(value: &str) -> Option<Cow<'_, str>> {
 
 fn normalized_path(value: &str) -> Option<String> {
     let decoded = decode_raw_path(value)?;
-    let value = decoded.replace('\\', "/").to_lowercase();
-    let (prefix, rest) = if let Some(rest) = value.strip_prefix('/') {
-        ("/", rest)
-    } else if matches!(value.as_bytes(), [letter,b':',b'/',..] if letter.is_ascii_alphabetic()) {
-        (&value[..2], &value[3..])
+    let separators = decoded.replace('\\', "/");
+    let value = if let Some(rest) = separators.strip_prefix("//?/") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("unc/"))
+        {
+            format!("//{}", &rest[4..])
+        } else {
+            rest.to_owned()
+        }
+    } else {
+        separators
+    };
+    let windows = value.starts_with("//")
+        || matches!(value.as_bytes(), [letter,b':',b'/',..] if letter.is_ascii_alphabetic());
+    let value = if windows { value.to_lowercase() } else { value };
+    let (prefix, rest, anchor) = if let Some(rest) = value.strip_prefix("//") {
+        ("//", rest, 2)
+    } else if let Some(rest) = value.strip_prefix('/') {
+        ("/", rest, 0)
+    } else if windows {
+        (&value[..2], &value[3..], 0)
     } else {
         return None;
     };
@@ -375,14 +400,18 @@ fn normalized_path(value: &str) -> Option<String> {
     for part in rest.split('/') {
         match part {
             "" | "." => {}
-            ".." => {
+            ".." if parts.len() > anchor => {
                 parts.pop();
             }
+            ".." => {}
             part => parts.push(part),
         }
     }
+    if parts.len() < anchor {
+        return None;
+    }
     let relative = parts.join("/");
-    Some(if prefix == "/" || relative.is_empty() {
+    Some(if prefix.ends_with('/') || relative.is_empty() {
         format!("{prefix}{relative}")
     } else {
         format!("{prefix}/{relative}")
@@ -412,54 +441,345 @@ fn path_matches_root(path: &str, root: &str) -> bool {
             .is_some_and(|suffix| root.ends_with('/') || suffix.starts_with('/'))
 }
 
-fn ownership(data: &Value, root: &str) -> Option<bool> {
-    fn inspect(value: &Value, root: &str) -> Option<bool> {
-        if let Some(text) = value.as_str() {
-            let path = normalized_path(text)?;
-            if path_matches_root(&path, root) {
-                return Some(true);
+const METADATA_KEYS: &[&str] = &[
+    "cwd",
+    "workspace",
+    "workspacePath",
+    "workspaceRoot",
+    "workspaceUri",
+    "workspaceFolders",
+    "workspaces",
+    "projectPath",
+];
+
+fn ignored_record(value: &Value) -> bool {
+    ["type", "role", "event"].into_iter().filter_map(|key| value[key].as_str()).any(|key| {
+        let key = key.to_ascii_lowercase();
+        matches!(key.as_str(), "tool" | "function" | "tool_result" | "toolresult" | "tool_output" |
+            "function_call_output" | "custom_tool_call_output" | "functionresponse" | "function_response" |
+            "tool_response" | "toolresponse" | "search_result" | "search_results")
+            // OpenCode's tool part is a call envelope, not the chat's role=tool output.
+            && !(key == "tool" && value["type"] == "tool" && value["role"].is_null() && !value["state"]["input"].is_null())
+    })
+}
+
+fn maybe_attribution(line: &str) -> bool {
+    static MARKER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i-u)"(?:cwd|workspace(?:s|path|root|uri|folders)?|projectpath|tool_calls|toolcalls|functioncall|function_call|arguments|parameters|params|input|command|cmd|workdir|directory|file_path|target_file|absolute_path|search_path|paths|filepath|fspath|root|path|uri)"[ \t]*:"#).unwrap()
+    });
+    MARKER.is_match(line)
+}
+
+fn memory_call(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace('-', "_");
+    name.ends_with("keel_mem_search")
+}
+
+fn memory_command(command: &str) -> bool {
+    static MEMORY: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(r#"(?i-u)\b(?:keel(?:\.exe)?["']?[ \t]+(?:[^\r\n;&|]*[ \t]+)?mem[ \t]+search|keel_mem_search)\b"#).unwrap()
+    });
+    MEMORY.is_match(command.as_bytes())
+}
+
+fn command_paths(command: &str, mut path: impl FnMut(&str)) {
+    if memory_command(command) {
+        return;
+    }
+    static ARGV: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^ \t\r\n"';&|]+))"#).unwrap()
+    });
+    for item in ARGV.captures_iter(command) {
+        let part = item
+            .get(1)
+            .or_else(|| item.get(2))
+            .or_else(|| item.get(3))
+            .unwrap()
+            .as_str();
+        let candidate = if let Some((key, value)) = part.split_once('=') {
+            if !matches!(
+                key,
+                "--root" | "--cwd" | "--workdir" | "--directory" | "--path" | "--file" | "--repo"
+            ) {
+                continue;
             }
-            if let Some(raw) = decode_raw_path(text)
-                && let Some(canon) = canonical_normalized_path(Path::new(raw.as_ref()))
-            {
-                return Some(path_matches_root(&canon, root));
+            value
+        } else {
+            part
+        };
+        path(candidate);
+    }
+}
+
+fn keyed_paths(value: &Value, mut path: impl FnMut(&str)) {
+    fn path_values(value: &Value, path: &mut impl FnMut(&str)) {
+        match value {
+            Value::String(text) => path(text),
+            Value::Array(items) => items.iter().for_each(|item| path_values(item, path)),
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    if is_path_key(key) {
+                        path_values(value, path);
+                    }
+                }
             }
-            return Some(false);
+            _ => {}
         }
-        let mut known = None;
+    }
+    fn is_path_key(key: &str) -> bool {
+        matches!(
+            key.to_ascii_lowercase().replace(['_', '-'], "").as_str(),
+            "root"
+                | "cwd"
+                | "workdir"
+                | "workingdirectory"
+                | "directory"
+                | "path"
+                | "paths"
+                | "filepath"
+                | "targetfile"
+                | "absolutepath"
+                | "searchpath"
+                | "uri"
+                | "fspath"
+                | "workspace"
+                | "workspaces"
+                | "workspacepath"
+                | "workspaceroot"
+                | "workspaceuri"
+                | "workspacefolders"
+                | "projectpath"
+        )
+    }
+    fn input_fields(value: &Value, path: &mut impl FnMut(&str)) {
+        if ignored_record(value)
+            || ["command", "cmd", "script", "argv"].into_iter().any(|key| {
+                let command = &value[key];
+                command.as_str().is_some_and(memory_command)
+                    || command.as_array().is_some_and(|parts| {
+                        memory_command(
+                            &parts
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        )
+                    })
+            })
+        {
+            return;
+        }
+        if let Some(fields) = value.as_object() {
+            for (key, value) in fields {
+                let key = key.to_ascii_lowercase();
+                if is_path_key(&key) {
+                    path_values(value, path);
+                } else if matches!(key.as_str(), "command" | "cmd" | "script" | "argv") {
+                    if let Some(command) = value.as_str() {
+                        command_paths(command, &mut *path);
+                    } else if let Some(args) = value.as_array() {
+                        let strings: Vec<_> = args.iter().filter_map(Value::as_str).collect();
+                        let command = strings.join(" ");
+                        if !strings.iter().any(|part| memory_call(part))
+                            && !command.to_ascii_lowercase().contains("keel mem search")
+                        {
+                            for arg in strings {
+                                let arg = arg.split_once('=').map_or(arg, |(_, value)| value);
+                                path(arg);
+                            }
+                        }
+                    }
+                } else if matches!(
+                    key.as_str(),
+                    "options"
+                        | "params"
+                        | "parameters"
+                        | "input"
+                        | "args"
+                        | "arguments"
+                        | "files"
+                        | "targets"
+                ) {
+                    input_fields(value, path);
+                }
+            }
+        } else if let Some(items) = value.as_array() {
+            for item in items {
+                input_fields(item, path);
+            }
+        } else if let Some(text) = value.as_str()
+            && matches!(trim(text).chars().next(), Some('{' | '['))
+            && let Ok(parsed) = serde_json::from_str::<Value>(text)
+        {
+            input_fields(&parsed, path);
+        }
+    }
+    fn calls(value: &Value, trusted_call: bool, path: &mut impl FnMut(&str)) {
+        if ignored_record(value) {
+            return;
+        }
         if let Some(items) = value.as_array() {
             for item in items {
-                if let Some(owner) = inspect(item, root) {
-                    known = Some(known.unwrap_or(false) || owner);
-                }
+                calls(item, trusted_call, path);
             }
-        } else if value.is_object() {
-            for key in ["path", "uri", "root", "fsPath"] {
-                if let Some(owner) = value[key].as_str().and_then(|_| inspect(&value[key], root)) {
-                    known = Some(known.unwrap_or(false) || owner);
-                }
+            return;
+        }
+        if !value.is_object() {
+            return;
+        }
+        let kind = value["type"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let is_call = trusted_call
+            || matches!(
+                kind.as_str(),
+                "tool_use"
+                    | "tool_call"
+                    | "toolcall"
+                    | "function_call"
+                    | "functioncall"
+                    | "custom_tool_call"
+                    | "tool_invocation"
+                    | "tool"
+            );
+        if is_call {
+            let name = ["name", "tool", "toolName", "tool_name", "functionName"]
+                .into_iter()
+                .find_map(|key| value[key].as_str())
+                .or(value["function"]["name"].as_str());
+            if name.is_some_and(memory_call) {
+                return;
+            }
+            for key in ["input", "args", "arguments", "parameters", "params"] {
+                input_fields(&value[key], path);
+            }
+            input_fields(&value["state"]["input"], path);
+            if value["content"].is_object() || value["content"].is_array() {
+                calls(&value["content"], true, path);
+            }
+            if value["function"].is_object() {
+                calls(&value["function"], true, path);
             }
         }
-        known
-    }
-    let mut known = None;
-    for record in [data, &data["payload"], &data["metadata"]] {
         for key in [
-            "cwd",
-            "workspace",
-            "workspacePath",
-            "workspaceRoot",
-            "workspaceUri",
-            "workspaceFolders",
-            "workspaces",
-            "projectPath",
+            "tool_calls",
+            "toolCalls",
+            "functionCall",
+            "function_call",
+            "toolCall",
+            "tool_call",
+            "toolUse",
         ] {
-            if let Some(owner) = inspect(&record[key], root) {
-                known = Some(known.unwrap_or(false) || owner);
+            calls(&value[key], true, path);
+        }
+        for key in [
+            "message",
+            "payload",
+            "parts",
+            "content",
+            "steps",
+            "contentBlocks",
+            "toolInvocations",
+        ] {
+            calls(&value[key], false, path);
+        }
+    }
+    if ignored_record(value) {
+        return;
+    }
+    for record in [
+        value,
+        &value["payload"],
+        &value["metadata"],
+        &value["message"],
+        &value["payload"]["metadata"],
+    ] {
+        if !ignored_record(record) {
+            for key in METADATA_KEYS {
+                path_values(&record[*key], &mut path);
             }
         }
     }
-    known
+    calls(value, false, &mut path);
+}
+
+fn claude_project(root: &str, name: &str) -> bool {
+    let encoded: String = root
+        .encode_utf16()
+        .map(|unit| {
+            char::from_u32(u32::from(unit))
+                .filter(char::is_ascii_alphanumeric)
+                .unwrap_or('-')
+        })
+        .collect();
+    name == encoded
+        || (root.as_bytes().get(1) == Some(&b':')
+            && name == format!("{}{}", &encoded[..1], &encoded[2..]))
+}
+
+struct Attribution<'a> {
+    roots: &'a [String],
+    matched: Vec<bool>,
+    remaining: usize,
+}
+impl<'a> Attribution<'a> {
+    fn new(roots: &'a [String], doc: &Document) -> Self {
+        let matched: Vec<_> = roots
+            .iter()
+            .map(|root| {
+                doc.claude_dir
+                    .as_ref()
+                    .is_some_and(|name| claude_project(root, name))
+            })
+            .collect();
+        let remaining = matched.iter().filter(|&&owner| !owner).count();
+        Self {
+            roots,
+            matched,
+            remaining,
+        }
+    }
+
+    fn observe(&mut self, record: &Value) {
+        keyed_paths(record, |path| {
+            if self.remaining == 0 {
+                return;
+            }
+            if let Some(path) = normalized_path(path) {
+                for (owned, root) in self.matched.iter_mut().zip(self.roots) {
+                    if !*owned && path_matches_root(&path, root) {
+                        *owned = true;
+                        self.remaining -= 1;
+                    }
+                }
+            }
+        });
+    }
+
+    fn observe_line(&mut self, line: &str) {
+        if self.remaining != 0
+            && maybe_attribution(line)
+            && let Ok(record) = serde_json::from_str::<Value>(line)
+        {
+            self.observe(&record);
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.remaining < self.roots.len()
+    }
+}
+
+#[cfg(test)]
+fn ownership(data: &Value, root: &str) -> Option<bool> {
+    let mut result = None;
+    keyed_paths(data, |text| {
+        if let Some(path) = normalized_path(text) {
+            result = Some(result.unwrap_or(false) || path_matches_root(&path, root));
+        }
+    });
+    result
 }
 
 fn gemini_text(value: &Value) -> String {
@@ -503,13 +823,12 @@ impl<'de, F: FnMut(&Value)> Visitor<'de> for Messages<'_, F> {
     }
 }
 
-struct Chat<'a, F> {
-    root: &'a str,
+struct Chat<F> {
     message: F,
 }
 
-impl<'de, F: FnMut(&Value)> Visitor<'de> for Chat<'_, F> {
-    type Value = Option<bool>;
+impl<'de, F: FnMut(&Value)> Visitor<'de> for Chat<F> {
+    type Value = ();
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a Gemini chat object")
     }
@@ -523,8 +842,9 @@ impl<'de, F: FnMut(&Value)> Visitor<'de> for Chat<'_, F> {
                     map.next_value_seed(Messages(&mut self.message))?;
                     found = true;
                 }
-                "cwd" | "workspace" | "workspacePath" | "workspaceRoot" | "workspaceUri"
-                | "workspaceFolders" | "workspaces" | "projectPath" | "payload" | "metadata" => {
+                _ if METADATA_KEYS.contains(&key.as_str())
+                    || matches!(key.as_str(), "payload" | "metadata") =>
+                {
                     record[&key] = map.next_value()?
                 }
                 _ => {
@@ -535,19 +855,15 @@ impl<'de, F: FnMut(&Value)> Visitor<'de> for Chat<'_, F> {
         if !found {
             return Err(de::Error::missing_field("messages"));
         }
-        Ok(ownership(&record, self.root))
+        (self.message)(&record);
+        Ok(())
     }
 }
 
-fn gemini_pass(
-    reader: &mut impl BufRead,
-    root: &str,
-    message: impl FnMut(&Value),
-) -> serde_json::Result<Option<bool>> {
+fn gemini_pass(reader: &mut impl BufRead, message: impl FnMut(&Value)) -> serde_json::Result<()> {
     let mut parser = serde_json::Deserializer::from_reader(reader);
-    let owner = de::Deserializer::deserialize_map(&mut parser, Chat { root, message })?;
-    parser.end()?;
-    Ok(owner)
+    de::Deserializer::deserialize_map(&mut parser, Chat { message })?;
+    parser.end()
 }
 
 fn text_chunks(reader: &mut impl Read, mut accept: impl FnMut(&str)) -> io::Result<()> {
@@ -614,37 +930,27 @@ fn artifact_preview(file: &mut File, full: bool) -> io::Result<Option<String>> {
     }
 }
 
-fn visit_document(
+fn read_document(
     doc: &Document,
-    root: &str,
+    roots: &[String],
     full_artifact: bool,
-    mut visit: impl FnMut(&'static str, &str, Option<&str>, bool),
-) {
+    mut visit: impl FnMut(&'static str, &str, Option<&str>),
+) -> Option<bool> {
     let intrinsic = matches!(doc.source, "keel" | "custom");
-    let Ok(mut file) = File::open(&doc.path) else {
-        return;
-    };
+    let mut file = File::open(&doc.path).ok()?;
     if doc.path.extension().is_some_and(|ext| ext == "md") {
         if let Ok(Some(text)) = artifact_preview(&mut file, full_artifact) {
-            visit("artifact", trim(&text), None, intrinsic);
+            visit("artifact", trim(&text), None);
         }
-        return;
+        return Some(intrinsic);
     }
+    let mut rate = Attribution::new(if intrinsic { &[] } else { roots }, doc);
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     if doc.source == "gemini" {
-        let mut first_owner = None;
-        let Ok(owner) = gemini_pass(&mut reader, root, |msg| {
-            if first_owner.is_none() {
-                first_owner = ownership(msg, root);
+        gemini_pass(&mut reader, |msg| {
+            if rate.remaining != 0 {
+                rate.observe(msg);
             }
-        }) else {
-            return;
-        };
-        if reader.rewind().is_err() {
-            return;
-        }
-        let project = owner.or(first_owner).unwrap_or(false);
-        let _ = gemini_pass(&mut reader, root, |msg| {
             let role = match msg["type"].as_str().or_else(|| msg["role"].as_str()) {
                 Some("user") => "user",
                 Some("gemini" | "model" | "assistant") => "assistant",
@@ -668,66 +974,28 @@ fn visit_document(
                         .as_str()
                         .or_else(|| msg["created_at"].as_str())
                         .filter(|s| !s.is_empty()),
-                    project,
                 );
             }
-        });
-        return;
+        })
+        .ok()?;
+        return Some(rate.any());
     }
+
     let mut line = Vec::new();
-    let mut project = None;
-    if matches!(doc.source, "claude" | "codex" | "antigravity") {
-        let inspect_lines = if doc.source == "antigravity" {
-            usize::MAX
-        } else {
-            32
-        };
-        for _ in 0..inspect_lines {
-            line.clear();
-            if !matches!(reader.read_until(b'\n', &mut line), Ok(size) if size > 0) {
-                break;
-            }
-            if let Ok(text) = std::str::from_utf8(&line)
-                && let Ok(data) = serde_json::from_str::<Value>(trim(text))
-            {
-                project = ownership(&data, root);
-            }
-            if project.is_some() {
-                break;
-            }
-        }
-        if reader.rewind().is_err() {
-            return;
-        }
-    }
-    let project = project.unwrap_or_else(|| {
-        intrinsic
-            || doc.claude_dir.as_ref().is_some_and(|name| {
-                let encoded: String = root
-                    .encode_utf16()
-                    .map(|unit| {
-                        char::from_u32(u32::from(unit))
-                            .filter(char::is_ascii_alphanumeric)
-                            .unwrap_or('-')
-                    })
-                    .collect();
-                *name == encoded
-                    || (root.as_bytes().get(1) == Some(&b':')
-                        && *name == format!("{}{}", &encoded[..1], &encoded[2..]))
-            })
-    });
-    let mut emit = |role, text: &str, stamp: Option<&str>| visit(role, text, stamp, project);
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 if let Ok(text) = std::str::from_utf8(&line) {
-                    json_turn(doc.source, trim(text), &mut emit);
+                    let text = trim(text);
+                    rate.observe_line(text);
+                    json_turn(doc.source, text, &mut visit);
                 }
             }
         }
     }
+    Some(intrinsic || rate.any())
 }
 
 #[derive(Serialize)]
@@ -739,6 +1007,35 @@ pub(crate) struct Session {
     title: String,
     updated_at: String,
     turn_count: usize,
+}
+
+fn selected_documents(
+    root: &Path,
+    linked: Option<&[PathBuf]>,
+    source: Option<&str>,
+) -> Result<impl Iterator<Item = Document> + use<>> {
+    let mut locations = locations_scoped(root, source, linked.is_none())?;
+    if let Some(roots) = linked {
+        for target in roots {
+            if target != root {
+                locations.extend(locations_scoped(target, source, false)?);
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    locations.retain(|location| seen.insert(location.clone()));
+    Ok(locations
+        .into_iter()
+        .flat_map(|(source, dir)| source_documents(source, dir)))
+}
+
+fn normalized_roots(root: &Path, linked: Option<&[PathBuf]>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    std::iter::once(root)
+        .chain(linked.into_iter().flatten().map(PathBuf::as_path))
+        .filter_map(canonical_normalized_path)
+        .filter(|root| seen.insert(root.clone()))
+        .collect()
 }
 
 fn title(text: &str, path: &Path) -> String {
@@ -773,39 +1070,42 @@ pub(crate) struct Detail {
     turns: Vec<Turn>,
 }
 
-fn detail(root: &Path, doc: &Document, project_only: bool, turn_limit: usize) -> Option<Detail> {
+fn detail(
+    root: &Path,
+    doc: &Document,
+    roots: &[String],
+    project_only: bool,
+    turn_limit: usize,
+    linked: bool,
+) -> Option<Detail> {
     let mut turns = Vec::new();
     let mut count = 0;
     let mut first_user = false;
     let mut name = String::new();
-    visit_document(
-        doc,
-        &canonical_normalized_path(root).unwrap_or_default(),
-        turn_limit > 0,
-        |role, text, stamp, project| {
-            if project_only && !project {
-                return;
-            }
-            if turns.len() < turn_limit {
-                turns.push(Turn {
-                    role,
-                    text: text.to_owned(),
-                    timestamp: stamp.map(str::to_owned),
-                });
-            }
-            if count == 0 || (role == "user" && !first_user) {
-                name = title(text, &doc.path);
-                first_user = role == "user";
-            }
-            count += 1;
-        },
-    );
-    (count != 0).then(|| Detail {
+    let project = read_document(doc, roots, turn_limit > 0, |role, text, stamp| {
+        if turns.len() < turn_limit {
+            turns.push(Turn {
+                role,
+                text: text.to_owned(),
+                timestamp: stamp.map(str::to_owned),
+            });
+        }
+        if count == 0 || (role == "user" && !first_user) {
+            name = title(text, &doc.path);
+            first_user = role == "user";
+        }
+        count += 1;
+    })?;
+    (count != 0 && (!project_only || project)).then(|| Detail {
         turns,
         summary: Session {
             id: doc.id(),
             source: doc.source,
-            file: doc.file(root),
+            file: if linked {
+                display(&doc.path)
+            } else {
+                doc.file(root)
+            },
             title: name,
             updated_at: DateTime::from_timestamp_millis(doc.modified_ms)
                 .unwrap_or(DateTime::UNIX_EPOCH)
@@ -821,12 +1121,40 @@ pub(crate) fn sessions(
     limit: usize,
     project: bool,
 ) -> Result<Vec<Session>> {
+    sessions_for(root, None, source, limit, project)
+}
+
+pub(crate) fn sessions_linked(
+    root: &Path,
+    roots: &[PathBuf],
+    source: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Session>> {
+    sessions_for(root, Some(roots), source, limit, true)
+}
+
+fn sessions_for(
+    root: &Path,
+    linked: Option<&[PathBuf]>,
+    source: Option<&str>,
+    limit: usize,
+    project: bool,
+) -> Result<Vec<Session>> {
     validate_source(source)?;
+    let roots = if project {
+        normalized_roots(root, linked)
+    } else {
+        Vec::new()
+    };
     let mut best: Vec<(i64, Session)> = Vec::new();
     if limit == 0 {
         return Ok(Vec::new());
     }
-    for doc in documents(root, source)? {
+    let mut seen = HashSet::new();
+    for doc in selected_documents(root, linked, source)? {
+        if !seen.insert((doc.source, doc.path.clone())) {
+            continue;
+        }
         if best.len() == limit
             && best
                 .last()
@@ -834,7 +1162,9 @@ pub(crate) fn sessions(
         {
             continue;
         }
-        if let Some(Detail { summary, .. }) = detail(root, &doc, project, 0) {
+        if let Some(Detail { summary, .. }) =
+            detail(root, &doc, &roots, project, 0, linked.is_some())
+        {
             let index = best.partition_point(|(modified, current)| {
                 *modified > doc.modified_ms
                     || (*modified == doc.modified_ms && current.file <= summary.file)
@@ -856,7 +1186,7 @@ pub(crate) fn show(root: &Path, id: &str, limit: usize) -> Result<Detail> {
     for doc in documents(root, None)? {
         let key = doc.id();
         if key.ends_with(id)
-            && let Some(result) = detail(root, &doc, false, limit)
+            && let Some(result) = detail(root, &doc, &[], false, limit, false)
         {
             if key == id {
                 return Ok(result);
@@ -1469,7 +1799,7 @@ impl Corpus {
 }
 
 struct SearchContext<'a> {
-    normalized_root: &'a str,
+    roots: &'a [String],
     query: &'a Query,
     echo_terms: &'a [&'a str],
     options: &'a SearchOptions<'a>,
@@ -1478,54 +1808,92 @@ struct SearchContext<'a> {
 
 fn scan_one(doc: &Document, order: usize, context: &SearchContext<'_>, corpus: &mut Corpus) {
     let mut turn = 0;
-    visit_document(
-        doc,
-        context.normalized_root,
-        true,
-        |role, text, timestamp, project| {
-            turn += 1;
-            if (context.options.project_only && !project)
-                || context.options.role.is_some_and(|filter| filter != role)
-            {
-                return;
-            }
-            let effective_ms = || timestamp.and_then(date_ms).unwrap_or(doc.modified_ms);
-            if context
-                .since
-                .is_some_and(|threshold| effective_ms() < threshold)
-                || (text
-                    .as_bytes()
-                    .windows(4)
-                    .any(|bytes| bytes.eq_ignore_ascii_case(b"keel"))
-                    && search_echo(&text.to_lowercase(), context.echo_terms))
-            {
-                return;
-            }
-            let relevance = analyze(text, context.query);
-            corpus.turns += 1;
-            corpus.length += relevance.length;
-            for (seen, &count) in corpus.df.iter_mut().zip(&relevance.counts) {
-                *seen += usize::from(count != 0);
-            }
-            if relevance.counts.iter().all(|&count| count == 0) {
-                return;
-            }
-            let snippet = snippet(text, relevance.center);
-            corpus.hits.push(Candidate {
-                role,
-                relevance,
-                snippet,
-                timestamp: timestamp.map(str::to_owned),
-                effective_ms: effective_ms(),
-                project,
-                document: order,
-                turn,
-            });
-        },
-    );
+    let first = corpus.hits.len();
+    // Gemini visits messages as it parses them. Do not commit any contribution
+    // until the entire object and trailing input have been validated.
+    let staged = context.options.project_only || doc.source == "gemini";
+    let mut df = if staged {
+        vec![0; corpus.df.len()]
+    } else {
+        Vec::new()
+    };
+    let counts = if staged { &mut df } else { &mut corpus.df };
+    let (mut total, mut size) = (0, 0);
+    let Some(project) = read_document(doc, context.roots, true, |role, text, timestamp| {
+        turn += 1;
+        if context.options.role.is_some_and(|filter| filter != role) {
+            return;
+        }
+        let effective_ms = || timestamp.and_then(date_ms).unwrap_or(doc.modified_ms);
+        if context
+            .since
+            .is_some_and(|threshold| effective_ms() < threshold)
+            || (text
+                .as_bytes()
+                .windows(4)
+                .any(|bytes| bytes.eq_ignore_ascii_case(b"keel"))
+                && search_echo(&text.to_lowercase(), context.echo_terms))
+        {
+            return;
+        }
+        let relevance = analyze(text, context.query);
+        total += 1;
+        size += relevance.length;
+        for (seen, &count) in counts.iter_mut().zip(&relevance.counts) {
+            *seen += usize::from(count != 0);
+        }
+        if relevance.counts.iter().all(|&count| count == 0) {
+            return;
+        }
+        let snippet = snippet(text, relevance.center);
+        corpus.hits.push(Candidate {
+            role,
+            relevance,
+            snippet,
+            timestamp: timestamp.map(str::to_owned),
+            effective_ms: effective_ms(),
+            project: false,
+            document: order,
+            turn,
+        });
+    }) else {
+        corpus.hits.truncate(first);
+        return;
+    };
+    if context.options.project_only && !project {
+        corpus.hits.truncate(first);
+        return;
+    }
+    for (target, count) in corpus.df.iter_mut().zip(df) {
+        *target += count;
+    }
+    corpus.turns += total;
+    corpus.length += size;
+    for hit in &mut corpus.hits[first..] {
+        hit.project = project;
+    }
 }
 
 pub(crate) fn search(root: &Path, query: &str, options: SearchOptions<'_>) -> Result<Vec<Hit>> {
+    search_for(root, None, query, options)
+}
+
+pub(crate) fn search_linked(
+    root: &Path,
+    roots: &[PathBuf],
+    query: &str,
+    mut options: SearchOptions<'_>,
+) -> Result<Vec<Hit>> {
+    options.project_only = true;
+    search_for(root, Some(roots), query, options)
+}
+
+fn search_for(
+    root: &Path,
+    linked: Option<&[PathBuf]>,
+    query: &str,
+    options: SearchOptions<'_>,
+) -> Result<Vec<Hit>> {
     validate_source(options.source)?;
     if options.per_session == 0 {
         bail!("--per-session must be at least 1");
@@ -1568,9 +1936,9 @@ pub(crate) fn search(root: &Path, query: &str, options: SearchOptions<'_>) -> Re
         .collect::<Vec<_>>();
     let mut transcripts = explicit.clone();
     transcripts.extend(active.iter().map(|id| trim(id)).filter(|id| !id.is_empty()));
-    let normalized = canonical_normalized_path(root).unwrap_or_default();
+    let roots = normalized_roots(root, linked);
     let mut seen_documents = HashSet::new();
-    let documents: Vec<_> = documents(root, options.source)?
+    let documents: Vec<_> = selected_documents(root, linked, options.source)?
         .filter(|doc| seen_documents.insert((doc.source, doc.path.clone())))
         .filter(|doc| {
             let artifact = doc.path.extension().is_some_and(|ext| ext == "md");
@@ -1592,7 +1960,7 @@ pub(crate) fn search(root: &Path, query: &str, options: SearchOptions<'_>) -> Re
         .max(1);
     let cursor = std::sync::atomic::AtomicUsize::new(0);
     let context = SearchContext {
-        normalized_root: &normalized,
+        roots: &roots,
         query: &parsed_query,
         echo_terms: &echo_terms,
         options: &options,
@@ -1680,7 +2048,11 @@ pub(crate) fn search(root: &Path, query: &str, options: SearchOptions<'_>) -> Re
             Some(Hit {
                 session_id: id,
                 source: doc.source,
-                file: doc.file(root),
+                file: if linked.is_some() {
+                    display(&doc.path)
+                } else {
+                    doc.file(root)
+                },
                 role: hit.role,
                 score: f64::from(score) / 1000.0,
                 matches: highlights(&snippet, &parsed_query),
@@ -1728,7 +2100,7 @@ mod tests {
         );
         assert_eq!(
             ownership(
-                &serde_json::json!({"workspaceFolders":[{"uri":"file:///somewhere"},{"uri":"file:///Work/Repo"}]}),
+                &serde_json::json!({"workspaceFolders":[{"uri":"file:///somewhere"},{"uri":"file:///work/repo"}]}),
                 "/work/repo"
             ),
             Some(true)
@@ -1809,6 +2181,203 @@ mod tests {
         assert!(message.contains("Tasks and rules use `keel`"));
         assert!(sessions(root, Some("docs"), 0, false).is_err());
         assert!(validate_source(Some("")).is_ok());
+    }
+
+    #[test]
+    fn ownership_paths_keep_posix_case_and_unc_namespace_separate() {
+        assert!(!path_matches_root(
+            &normalized_path("/work/Repo/src").unwrap(),
+            "/work/repo"
+        ));
+        assert!(path_matches_root(
+            &normalized_path(r"\\?\C:\WORK\Repo\src").unwrap(),
+            "c:/work/repo"
+        ));
+        assert_eq!(
+            normalized_path("file://host/share/Repo/src"),
+            Some("//host/share/repo/src".into())
+        );
+        assert_eq!(
+            normalized_path(r"\\?\UNC\HOST\SHARE\Repo\..\src"),
+            Some("//host/share/src".into())
+        );
+        assert!(!path_matches_root(
+            &normalized_path("file://host/share/repo/src").unwrap(),
+            "/host/share/repo"
+        ));
+    }
+
+    #[test]
+    fn five_transcript_sources_collect_late_multiple_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = ["c:/work/repo".to_owned(), "d:/sdk workspace".to_owned()];
+        let frames = [
+            (
+                "claude",
+                r#"{"cwd":"C:/work/wrong"}
+{"message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"C:\\WORK\\repo\\lib.rs"}}]}}
+{"message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"uri":"file:///D:/sdk%20workspace/lib.rs"}}]}}"#,
+            ),
+            (
+                "codex",
+                r#"{"type":"session_meta","payload":{"cwd":"C:/work/wrong"}}
+{"type":"response_item","payload":{"type":"function_call","name":"shell_command","arguments":"{\"command\":\"git -C 'D:/sdk workspace' status\"}"}}
+{"type":"turn_context","payload":{"cwd":"C:/work/repo/src"}}"#,
+            ),
+            (
+                "opencode",
+                r#"{"cwd":"C:/work/wrong"}
+{"type":"tool","tool":"read","state":{"input":{"filePath":"C:/work/repo/src"}}}
+{"tool_calls":[{"function":{"name":"read","arguments":{"paths":["D:/sdk workspace/lib.rs"]}}}]}"#,
+            ),
+            (
+                "antigravity",
+                r#"{"type":"USER_INPUT","cwd":"C:/work/wrong","content":"hello"}
+{"type":"TOOL_CALL","content":{"name":"read_file","arguments":{"absolute_path":"D:/sdk workspace/lib.rs"}}}
+{"type":"TOOL_CALL","content":{"name":"read_file","arguments":{"root":"C:/work/repo"}}}"#,
+            ),
+            (
+                "gemini",
+                r#"{"cwd":"C:/work/wrong","messages":[{"type":"user","content":"opening"},
+{"type":"gemini","content":{"parts":[{"functionCall":{"name":"read_file","args":{"paths":["C:/work/repo/src","D:/sdk workspace/lib.rs"]}}}]}}]}"#,
+            ),
+        ];
+        for (source, data) in frames {
+            let file = temp.path().join(format!(
+                "{source}.{}",
+                if source == "gemini" { "json" } else { "jsonl" }
+            ));
+            fs::write(&file, data).unwrap();
+            let doc = Document {
+                source,
+                path: file,
+                modified_ms: 0,
+                claude_dir: None,
+            };
+            for root in &roots {
+                assert!(
+                    read_document(&doc, std::slice::from_ref(root), true, |_, _, _| {})
+                        == Some(true),
+                    "{source} {root}"
+                );
+            }
+            assert!(
+                read_document(&doc, &["c:/work/repo-other".into()], true, |_, _, _| {})
+                    == Some(false),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_gemini_document_leaves_no_partial_search_or_session_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let doc = Document {
+            source: "gemini",
+            path: temp.path().join("bad.json"),
+            modified_ms: 0,
+            claude_dir: None,
+        };
+        fs::write(
+            &doc.path,
+            r#"{"messages":[{"type":"user","content":"needle"}],"cwd":"C:/repo","broken":}"#,
+        )
+        .unwrap();
+        let roots = ["c:/repo".to_owned()];
+        assert!(detail(temp.path(), &doc, &roots, false, 1, false).is_none());
+        for project_only in [false, true] {
+            let options = SearchOptions {
+                source: Some("gemini"),
+                limit: 10,
+                project_only,
+                exclude_sessions: &[],
+                include_active: true,
+                since: None,
+                role: None,
+                per_session: 1,
+            };
+            let query = parse_query("needle");
+            let context = SearchContext {
+                roots: &roots,
+                query: &query,
+                echo_terms: &["needle"],
+                options: &options,
+                since: None,
+            };
+            let mut corpus = Corpus::new(1);
+            scan_one(&doc, 0, &context, &mut corpus);
+            assert!(corpus.hits.is_empty());
+            assert_eq!((corpus.turns, corpus.length, corpus.df), (0, 0, vec![0]));
+        }
+    }
+
+    #[test]
+    fn attribution_ignores_outputs_echoes_and_path_prefix_lookalikes() {
+        let doc = Document {
+            source: "codex",
+            path: PathBuf::from("fixture"),
+            modified_ms: 0,
+            claude_dir: None,
+        };
+        let roots = ["c:/work/repo".to_owned(), "d:/sdk workspace".to_owned()];
+        let mut ownership = Attribution::new(&roots, &doc);
+        for line in [
+            r#"{"type":"function_call_output","cwd":"C:/work/repo","output":{"path":"D:/sdk workspace"}}"#,
+            r#"{"type":"tool","cwd":"C:/work/repo","state":{"output":{"root":"D:/sdk workspace"}}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"mcp__keel__keel_mem_search","arguments":{"cwd":"C:/work/repo","query":"D:/sdk workspace"}}}"#,
+            r#"{"type":"function_call","name":"shell","arguments":{"cwd":"C:/work/repo","command":"keel --json -C 'D:/sdk workspace' mem search 'secret'"}}"#,
+            r#"{"role":"assistant","content":[{"type":"tool_result","content":{"cwd":"C:/work/repo"}}]}"#,
+            r#"{"role":"user","content":"I opened C:/work/repo and D:/sdk workspace"}"#,
+            r#"{"type":"turn_context","payload":{"cwd":"C:/work/repo-other"}}"#,
+        ] {
+            ownership.observe_line(line);
+            assert!(!ownership.any(), "{line}");
+        }
+        ownership.observe_line(
+            r#"{"type":"tool_call","command":"read","input":{"cwd":"C:/Work/Repo/src"}}"#,
+        );
+        assert_eq!(ownership.remaining, 1);
+        ownership.observe_line(
+            r#"{"type":"TOOL_CALL","input":{"paths":["file:///D:/sdk%20workspace/src"]}}"#,
+        );
+        assert_eq!(ownership.remaining, 0);
+    }
+
+    #[test]
+    fn linked_memory_reads_all_selected_repo_artifacts_and_preserves_origin() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = ["a", "b", "c", "unrelated"]
+            .into_iter()
+            .map(|name| temp.path().join(name))
+            .collect();
+        for root in &roots {
+            let notes = root.join(".keel/rules");
+            fs::create_dir_all(&notes).unwrap();
+            fs::write(root.join(".keel/config.yaml"), "version: 1").unwrap();
+            fs::write(notes.join("same.md"), "linked marker documentation").unwrap();
+        }
+        let options = || SearchOptions {
+            source: Some("keel"),
+            limit: 20,
+            project_only: true,
+            exclude_sessions: &[],
+            include_active: true,
+            since: None,
+            role: None,
+            per_session: 1,
+        };
+        let hits = search_linked(&roots[0], &roots[..3], "marker", options()).unwrap();
+        let sessions = sessions_linked(&roots[0], &roots[..3], Some("keel"), 20).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(sessions.len(), 3);
+        for root in &roots[..3] {
+            let file = display(&root.join(".keel/rules/same.md"));
+            assert!(hits.iter().any(|hit| hit.file == file));
+            assert!(sessions.iter().any(|session| session.file == file));
+        }
+        let local = search(&roots[0], "marker", options()).unwrap();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].file, ".keel/rules/same.md");
     }
 
     #[test]
@@ -2040,7 +2609,7 @@ mod tests {
         );
         fs::write(&doc.path, bytes).unwrap();
         let mut parsed = Vec::new();
-        visit_document(&doc, "/repo", false, |role, text, timestamp, _| {
+        let _ = read_document(&doc, &["/repo".into()], false, |role, text, timestamp| {
             parsed.push((role, text.to_owned(), timestamp.map(str::to_owned)))
         });
         assert_eq!(

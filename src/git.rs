@@ -42,6 +42,7 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Changes<'a> {
     Working,
     Staged,

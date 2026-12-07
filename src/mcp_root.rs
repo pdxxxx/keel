@@ -110,10 +110,11 @@ impl McpRoots {
             let Some(directory) = file_uri(raw) else {
                 continue;
             };
-            if let Ok(root) = self.select(&directory, raw, false, true)
-                && !candidates.contains(&root.path)
+            if directory.is_dir()
+                && let Ok(root) = crate::repos::infer_rule_root(&directory, self.locked_root())
+                && !candidates.contains(&root)
             {
-                candidates.push(root.path);
+                candidates.push(root);
             }
         }
         candidates
@@ -144,11 +145,54 @@ impl McpRoots {
         }
     }
 
+    pub(crate) fn locked_root(&self) -> Option<&Path> {
+        self.locked.as_deref()
+    }
+
+    pub(crate) fn has_startup_root(&self) -> bool {
+        self.startup.is_some()
+    }
+
+    pub(crate) fn workspace_refs(&self, selection: &Path) -> Vec<String> {
+        self.workspaces
+            .iter()
+            .filter(|root| root.as_path() != selection)
+            .map(|root| root.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// No alias registry exists without an anchor repository. Rebase all
+    /// explicit path selectors to the original working directory so later
+    /// selections cannot accidentally resolve relative to the first target.
+    pub(crate) fn unrooted_repos(
+        &self,
+        explicit: &[String],
+    ) -> Result<Option<(PathBuf, Vec<String>)>> {
+        if explicit.is_empty()
+            || self.startup.is_some()
+            || !self.workspaces.is_empty()
+            || find_repo(&self.cwd).is_some()
+        {
+            return Ok(None);
+        }
+        crate::repos::anchor_paths(&self.cwd, explicit, self.locked_root()).map(Some)
+    }
+
     pub(super) fn for_call(
         &self,
         name: &str,
         raw: Option<&str>,
         paths: &[&str],
+    ) -> Result<RootSelection> {
+        self.for_linked_call(name, raw, paths, false)
+    }
+
+    pub(super) fn for_linked_call(
+        &self,
+        name: &str,
+        raw: Option<&str>,
+        paths: &[&str],
+        linked: bool,
     ) -> Result<RootSelection> {
         let writing = matches!(
             name,
@@ -173,33 +217,14 @@ impl McpRoots {
             // A startup root is an explicit operator choice, ahead of client workspace hints.
             return self.select(startup, &startup.to_string_lossy(), true, writing);
         }
-        let mut inferred = None::<RootSelection>;
-        for raw_path in paths {
-            let path = Path::new(raw_path);
-            if !path.is_absolute() {
-                continue;
-            }
-            let normalized = resolve(path, Path::new(""))?;
-            let directory = normalized
-                .ancestors()
-                .find(|part| part.is_dir())
-                .ok_or_else(|| anyhow::anyhow!("Invalid absolute project path: {raw_path}"))?;
-            let candidate = self.select(directory, raw_path, false, true)?;
-            if let Some(previous) = &inferred {
-                ensure!(
-                    previous.path == candidate.path,
-                    "Absolute paths resolve to different project roots: {}; {}. Split the calls by project.",
-                    crate::paths::display(&previous.path),
-                    crate::paths::display(&candidate.path)
-                );
-            } else {
-                inferred = Some(candidate);
-            }
+        if let Some(path) = paths.iter().find(|value| Path::new(value).is_absolute()) {
+            let selected = crate::repos::infer_rule_root(Path::new(path), self.locked_root())?;
+            return Ok(RootSelection {
+                path: selected,
+                fallback: false,
+            });
         }
-        if let Some(candidate) = inferred {
-            return Ok(candidate);
-        }
-        if writing && self.workspaces.len() > 1 {
+        if writing && !(linked && name == "keel_verify") && self.workspaces.len() > 1 {
             let choices = self
                 .workspaces
                 .iter()
@@ -255,6 +280,18 @@ mod tests {
             roots.for_call("keel_rules_list", None, &[]).unwrap().path,
             canonicalize(&a).unwrap()
         );
+        assert_eq!(
+            roots
+                .for_linked_call("keel_verify", None, &[], true)
+                .unwrap()
+                .path,
+            canonicalize(&a).unwrap()
+        );
+        assert!(
+            roots
+                .for_linked_call("keel_task_create", None, &[], true)
+                .is_err()
+        );
         let message = roots
             .for_call("keel_verify", None, &[])
             .unwrap_err()
@@ -295,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn absolute_paths_infer_a_root_or_require_split() {
+    fn absolute_paths_infer_a_primary_root_and_keep_lock_checks() {
         let temp = tempdir().unwrap();
         let a = temp.path().join("a");
         let b = temp.path().join("b");
@@ -312,16 +349,20 @@ mod tests {
                 .path,
             canonicalize(&a).unwrap()
         );
-        assert!(
+        assert_eq!(
             roots
                 .for_call(
                     "keel_rules_match",
                     None,
                     &[ax.to_str().unwrap(), bx.to_str().unwrap()]
                 )
-                .unwrap_err()
-                .to_string()
-                .contains("Split")
+                .unwrap()
+                .path,
+            canonicalize(&a).unwrap()
+        );
+        assert_eq!(
+            roots.workspace_refs(&a),
+            [canonicalize(&b).unwrap().to_string_lossy()]
         );
         let locked = McpRoots::new(temp.path(), Some(&a), true).unwrap();
         assert!(

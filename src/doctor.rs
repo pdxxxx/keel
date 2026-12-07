@@ -31,7 +31,14 @@ pub(crate) fn check_from(root: &Path, start: &Path) -> Health {
             .push("Missing file: .keel/rules/index.md".into());
     }
     match config::inspect(root) {
-        Ok((_, errors)) => report.errors.extend(errors),
+        Ok((config, errors)) => {
+            if errors.is_empty() {
+                report
+                    .warnings
+                    .extend(crate::repos::missing_link_warnings(root, &config.repos));
+            }
+            report.errors.extend(errors);
+        }
         Err(err) => report.errors.push(format!(".keel/config.yaml: {err}")),
     }
     for (file, required) in [("AGENTS.md", true), ("CLAUDE.md", false)] {

@@ -1,7 +1,7 @@
 use crate::{
     ablate,
     config::Jobs,
-    doctor, git, init, mcp, mem, migrate, paths, rules,
+    doctor, git, init, linked, mcp, mem, migrate, paths, rules,
     snapshot::{self, Operation},
     tasks, verify,
 };
@@ -9,7 +9,6 @@ use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
     env,
     io::{self, BufReader, BufWriter, Write},
     path::PathBuf,
@@ -79,6 +78,10 @@ enum Action {
         fail_fast: bool,
         #[arg(short = 'j', long, value_name = "N|auto")]
         jobs: Option<Jobs>,
+        #[command(flatten)]
+        linked: LinkedArgs,
+        #[arg(long, value_name = "ID")]
+        task: Option<String>,
     },
     #[command(about = "Rank existing files by recent Git bug-fix activity")]
     Hotspots {
@@ -108,6 +111,27 @@ enum Action {
         #[arg(long, help = "Reject tool roots outside the startup directory")]
         lock_root: bool,
     },
+}
+
+#[derive(Args)]
+struct LinkedArgs {
+    #[arg(long, help = "Include directly configured repositories")]
+    linked: bool,
+    #[arg(
+        long = "repo",
+        value_name = "NAME|PATH",
+        help = "Add a repository by configured name or path; repeatable"
+    )]
+    repos: Vec<String>,
+}
+impl LinkedArgs {
+    fn options(&self) -> linked::Options<'_> {
+        linked::Options {
+            explicit: &self.repos,
+            include_linked: self.linked,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Args)]
@@ -141,6 +165,8 @@ enum Rules {
         selection: Selection,
         #[arg(long)]
         no_global: bool,
+        #[command(flatten)]
+        linked: LinkedArgs,
     },
     Add {
         id: String,
@@ -168,15 +194,21 @@ enum Task {
         title: String,
         #[arg(long)]
         slug: Option<String>,
+        #[arg(long = "repo", value_name = "NAME|PATH")]
+        repos: Vec<String>,
     },
     List {
         #[arg(long)]
         all: bool,
         #[arg(long,value_parser=["open","done"])]
         status: Option<String>,
+        #[command(flatten)]
+        linked: LinkedArgs,
     },
     Show {
         id: String,
+        #[command(flatten)]
+        linked: LinkedArgs,
     },
     Done {
         id: String,
@@ -193,8 +225,19 @@ enum Task {
 struct Filter {
     #[arg(long)]
     source: Option<String>,
-    #[arg(long,default_value="all",value_parser=["all","project"])]
+    #[arg(long,default_value="all",value_parser=["all","project","linked"])]
     scope: String,
+    #[arg(long = "repo", value_name = "NAME|PATH")]
+    repos: Vec<String>,
+}
+impl Filter {
+    fn options(&self) -> linked::Options<'_> {
+        linked::Options {
+            explicit: &self.repos,
+            include_linked: self.scope == "linked" || !self.repos.is_empty(),
+            ..Default::default()
+        }
+    }
 }
 #[derive(Subcommand)]
 enum Memory {
@@ -281,6 +324,22 @@ fn refs(names: &[String]) -> Vec<&str> {
 }
 
 impl Cli {
+    fn ad_hoc_repos(&mut self) -> Option<&mut Vec<String>> {
+        match &mut self.command {
+            Action::Verify {
+                linked, task: None, ..
+            }
+            | Action::Rules(Rules::Match { linked, .. })
+            | Action::Task(Task::List { linked, .. } | Task::Show { linked, .. }) => {
+                Some(&mut linked.repos)
+            }
+            Action::Mem(Memory::Search { filter, .. } | Memory::Sessions { filter, .. }) => {
+                Some(&mut filter.repos)
+            }
+            _ => None,
+        }
+    }
+
     fn print(&self, value: &impl Serialize) -> Result<()> {
         let mut stdout = io::stdout().lock();
         if let Some(selection) = &self.resolved
@@ -358,7 +417,23 @@ pub(crate) fn run() -> Result<()> {
             | Action::Ablate { command: None, .. }
             | Action::Restore(_)
     );
-    cli.resolved = Some(if matches!(cli.command, Action::Init { .. }) {
+    let can_anchor = cli.root.is_none();
+    let mut anchored = None;
+    if can_anchor
+        && paths::select_root(&base, false, false)?.fallback
+        && let Some(refs) = cli.ad_hoc_repos()
+        && !refs.is_empty()
+    {
+        let (root, rewritten) = crate::repos::anchor_paths(&base, refs, None)?;
+        *refs = rewritten;
+        anchored = Some(paths::RootSelection {
+            path: root,
+            fallback: false,
+        });
+    }
+    cli.resolved = Some(if let Some(root) = anchored {
+        root
+    } else if matches!(cli.command, Action::Init { .. }) {
         paths::RootSelection {
             path: paths::canonicalize(&base)?,
             fallback: false,
@@ -406,16 +481,15 @@ pub(crate) fn run() -> Result<()> {
                 paths,
                 selection,
                 no_global,
-            } => {
-                let mut targets: BTreeSet<_> =
-                    paths.iter().map(|p| crate::paths::posix(p)).collect();
-                if let Some(mode) = selection.mode() {
-                    targets.extend(git::changed_files(root, mode)?);
-                }
-                let targets: Vec<_> = targets.into_iter().collect();
-                let matched = rules::matching(root, &targets, !no_global)?;
-                cli.print(&serde_json::json!({"targets":targets,"matched":matched}))
-            }
+                linked,
+            } => cli.print(&rules::match_across(
+                cli.resolved.as_ref().expect("root was selected"),
+                paths,
+                selection.mode(),
+                !no_global,
+                cli.root.is_some(),
+                linked.options(),
+            )?),
             Rules::Add {
                 id,
                 summary,
@@ -443,11 +517,37 @@ pub(crate) fn run() -> Result<()> {
             }
         },
         Action::Task(task) => match task {
-            Task::Create { title, slug } => {
-                cli.print(&tasks::create(root, title, slug.as_deref())?)
+            Task::Create { title, slug, repos } => {
+                let selections = if repos.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::repos::resolve(root, repos, false, None)?
+                        .targets
+                        .into_iter()
+                        .skip(1)
+                        .map(|repo| repo.selection)
+                        .collect()
+                };
+                cli.print(&tasks::create_linked(
+                    root,
+                    title,
+                    slug.as_deref(),
+                    selections,
+                )?)
             }
-            Task::List { all, status } => cli.print(&tasks::list(root, status.as_deref(), *all)?),
-            Task::Show { id } => cli.print(&tasks::show(root, id)?),
+            Task::List {
+                all,
+                status,
+                linked,
+            } => cli.print(&tasks::list_selected(
+                root,
+                status.as_deref(),
+                *all,
+                linked.options(),
+            )?),
+            Task::Show { id, linked } => {
+                cli.print(&tasks::show_selected(root, id, linked.options())?)
+            }
             Task::Done { id } => cli.print(&tasks::update(root, id, "done")?),
             Task::Reopen { id } => cli.print(&tasks::update(root, id, "reopen")?),
             Task::Archive { id } => cli.print(&tasks::update(root, id, "archive")?),
@@ -457,31 +557,71 @@ pub(crate) fn run() -> Result<()> {
             selection,
             fail_fast,
             jobs,
+            linked,
+            task,
         } => {
             let _interrupt = verify::install_interrupt_handler()?;
-            let report = verify::run(
-                root,
-                &refs(gates),
-                *fail_fast,
-                selection.mode(),
-                *jobs,
-                None,
-            );
-            verify::check_interrupted()?;
-            let report = report?;
-            cli.print(&report)?;
-            ensure!(report.passed, "Verification failed");
+            let options = linked.options();
+            if options.requested() || task.is_some() {
+                let task_repos = task
+                    .as_deref()
+                    .map(|id| tasks::task_repos(root, id))
+                    .transpose()?
+                    .unwrap_or_default();
+                let targets = options.with_task(root, &task_repos)?;
+                let report = verify::run_many(
+                    &targets.targets,
+                    &targets.skipped_repos,
+                    &refs(gates),
+                    *fail_fast,
+                    selection.mode(),
+                    *jobs,
+                    None,
+                );
+                verify::check_interrupted()?;
+                let report = report?;
+                cli.print(&report)?;
+                ensure!(report.passed, "Verification failed");
+            } else {
+                let report = verify::run(
+                    root,
+                    &refs(gates),
+                    *fail_fast,
+                    selection.mode(),
+                    *jobs,
+                    None,
+                );
+                verify::check_interrupted()?;
+                let report = report?;
+                cli.print(&report)?;
+                ensure!(report.passed, "Verification failed");
+            }
             Ok(())
         }
         Action::Hotspots { commits, limit } => cli.print(&git::hotspots(root, *commits, *limit)),
         Action::Mem(action) => match action {
             Memory::Sources { source } => cli.print(&mem::sources(root, source.as_deref())?),
-            Memory::Sessions { filter, limit } => cli.print(&mem::sessions(
-                root,
-                filter.source.as_deref(),
-                *limit,
-                filter.scope == "project",
-            )?),
+            Memory::Sessions { filter, limit } => {
+                let options = filter.options();
+                if options.requested() {
+                    let targets = options.resolve(root)?;
+                    let roots = targets
+                        .targets
+                        .iter()
+                        .map(|repo| repo.root.clone())
+                        .collect::<Vec<_>>();
+                    let rows =
+                        mem::sessions_linked(root, &roots, filter.source.as_deref(), *limit)?;
+                    cli.print(&linked::items(rows, &targets))
+                } else {
+                    cli.print(&mem::sessions(
+                        root,
+                        filter.source.as_deref(),
+                        *limit,
+                        filter.scope == "project",
+                    )?)
+                }
+            }
             Memory::Search {
                 query,
                 filter,
@@ -491,20 +631,32 @@ pub(crate) fn run() -> Result<()> {
                 since,
                 role,
                 per_session,
-            } => cli.print(&mem::search(
-                root,
-                query,
-                mem::SearchOptions {
+            } => {
+                let excludes = refs(exclude_session);
+                let filters = mem::SearchOptions {
                     source: filter.source.as_deref(),
                     limit: *limit,
                     project_only: filter.scope == "project",
-                    exclude_sessions: &refs(exclude_session),
+                    exclude_sessions: &excludes,
                     include_active: *include_active,
                     since: since.as_deref(),
                     role: role.as_deref(),
                     per_session: *per_session,
-                },
-            )?),
+                };
+                let options = filter.options();
+                if options.requested() {
+                    let targets = options.resolve(root)?;
+                    let roots = targets
+                        .targets
+                        .iter()
+                        .map(|repo| repo.root.clone())
+                        .collect::<Vec<_>>();
+                    let rows = mem::search_linked(root, &roots, query, filters)?;
+                    cli.print(&linked::items(rows, &targets))
+                } else {
+                    cli.print(&mem::search(root, query, filters)?)
+                }
+            }
             Memory::Show { session_id, limit } => cli.print(&mem::show(root, session_id, *limit)?),
         },
         Action::Migrate(action) => match action {

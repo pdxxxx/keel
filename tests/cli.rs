@@ -1111,6 +1111,187 @@ fn snapshot_refuses_unrepresentable_filenames_instead_of_backup_under_an_alias()
     }
 }
 
+#[test]
+fn linked_cli_operates_on_arbitrary_repositories_and_skips_partial_checkouts() {
+    let a = Repo::new();
+    a.ok(&["init", "--no-detect"]);
+    let b = a.temp.path().join("SDK");
+    let c = a.temp.path().join("systems").join("worker");
+    let gate = |name| {
+        format!("version: 1\nverify:\n  gates:\n    - name: {name}\n      command: echo {name}\n")
+    };
+    a.put(
+        ".keel/config.yaml",
+        format!(
+            "{}repos:\n  - {{name: shared, path: ../SDK}}\n  - {{name: absent, path: ../absent}}\n",
+            gate("main")
+        ),
+    );
+    put(
+        &b.join(".keel/config.yaml"),
+        format!(
+            "{}repos: [{{name: downstream, path: ../systems/worker}}]\n",
+            gate("sdk")
+        ),
+    );
+    put(&c.join(".keel/config.yaml"), gate("worker"));
+    for (root, rule) in [(&a.root, "app"), (&b, "library"), (&c, "worker")] {
+        put(
+            &root.join(format!(".keel/rules/{rule}.md")),
+            format!(
+                "---\nid: {rule}\nsummary: synthetic {rule}\npaths: [src/**]\n---\n\nSynthetic orchestrationless fixture.\n"
+            ),
+        );
+    }
+    let task = a.ok(&[
+        "task",
+        "create",
+        "Cross repo",
+        "--slug",
+        "coordinated",
+        "--repo",
+        "shared",
+        "--repo",
+        "../systems/worker",
+        "--repo",
+        "../SDK",
+    ]);
+    assert_eq!(task["repos"], json!(["shared", "../systems/worker"]));
+    let id = task["id"].as_str().unwrap();
+    assert!(
+        a.ok(&["task", "show", id])["spec"]
+            .as_str()
+            .unwrap()
+            .contains("## Linked Repositories")
+    );
+    let report = a.ok(&["verify", "--task", id, "--linked"]);
+    assert_eq!(report["passed"], true);
+    assert_eq!(report["repos"].as_array().unwrap().len(), 3);
+    assert_eq!(report["repos"][1]["name"], "shared");
+    assert_eq!(report["repos"][2]["gates"][0]["name"], "worker");
+    assert_eq!(report["skippedRepos"], json!(["absent"]));
+    assert_eq!(
+        a.ok(&["verify", "--linked"])["repos"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        a.ok(&["doctor"])["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().is_some_and(|w| w.contains("absent")))
+    );
+    a.fail(&["verify", "--repo", "absent"]);
+    let profile = |path: &Path| {
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(path)
+            .env("HOME", &a.home)
+            .env("USERPROFILE", &a.home)
+            .env("KEEL_CEILING_DIRS", a.temp.path())
+            .arg("--json");
+        command
+    };
+    let qualified = |root: &Path| {
+        let result = profile(root)
+            .args(["task", "create", "Synthetic B/C", "--slug", "ambiguous"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let remote = qualified(&b);
+    assert_eq!(qualified(&c)["id"], remote["id"]);
+    let remote_id = remote["id"].as_str().unwrap();
+    assert!(
+        String::from_utf8_lossy(
+            &a.fail(&[
+                "task",
+                "show",
+                remote_id,
+                "--linked",
+                "--repo",
+                "../systems/worker"
+            ])
+            .stderr
+        )
+        .contains("Ambiguous task")
+    );
+    let shown = a.ok(&["task", "show", &format!("shared:{remote_id}")]);
+    assert_eq!(shown["repo"], "shared");
+    assert!(shown["root"].as_str().unwrap().ends_with("/SDK"));
+    let listed = a.ok(&["task", "list", "--linked", "--repo", "../systems/worker"]);
+    assert_eq!(listed.as_array().unwrap().len(), 3);
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["repo"].is_string() && item["root"].is_string())
+    );
+    let paths = [
+        a.root.join("src/app.rs"),
+        b.join("src/library.rs"),
+        c.join("src/worker.rs"),
+    ];
+    let grouped = profile(a.temp.path())
+        .args(["rules", "match"])
+        .args(&paths)
+        .output()
+        .unwrap();
+    assert!(
+        grouped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&grouped.stderr)
+    );
+    let value: Value = serde_json::from_slice(&grouped.stdout).unwrap();
+    assert_eq!(value["projects"].as_array().unwrap().len(), 3);
+    assert_eq!(value["projects"][0]["matched"][0]["id"], "app");
+    assert_eq!(value["projects"][1]["targets"], json!(["src/library.rs"]));
+    assert_eq!(value["projects"][2]["matched"][0]["id"], "worker");
+    a.fail(&["rules", "match", paths[1].to_str().unwrap()]);
+    let adhoc = profile(a.temp.path())
+        .args(["verify", "--repo", "SDK", "--repo", "systems/worker"])
+        .output()
+        .unwrap();
+    assert!(
+        adhoc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&adhoc.stderr)
+    );
+    let adhoc: Value = serde_json::from_slice(&adhoc.stdout).unwrap();
+    assert_eq!(adhoc["repos"].as_array().unwrap().len(), 2);
+    assert_eq!(adhoc["repos"][1]["gates"][0]["name"], "worker");
+    for (root, path) in [
+        (&a.root, "src/app.rs"),
+        (&b, "src/library.rs"),
+        (&c, "src/worker.rs"),
+    ] {
+        git(root, &["init", "--quiet"]);
+        put(&root.join(path), "synthetic changed file");
+    }
+    let git_result = a.ok(&[
+        "rules",
+        "match",
+        "--git",
+        "--linked",
+        "--repo",
+        "../systems/worker",
+    ]);
+    assert_eq!(git_result["projects"].as_array().unwrap().len(), 3);
+    assert_eq!(git_result["skippedRepos"], json!(["absent"]));
+    for (index, rule) in ["app", "worker", "library"].into_iter().enumerate() {
+        assert_eq!(git_result["projects"][index]["matched"][0]["id"], rule);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn rollback_restores_original_unix_permissions_and_empty_directories() {

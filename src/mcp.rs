@@ -1,13 +1,12 @@
 use crate::config::Jobs;
 pub use crate::mcp_root::McpRoots;
 use crate::paths::{self, RootSelection, trim};
-use crate::{git, mem, rules, tasks, verify};
+use crate::{git, linked, mem, repos, rules, tasks, verify};
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -27,39 +26,44 @@ fn tool(name: &str, description: &str, mut properties: Value, required: &[&str])
 }
 
 fn tools() -> Value {
-    let scope = json!({"type":"string", "enum":["project","all"], "default":"all"});
+    let scope = json!({"type":"string", "enum":["project","linked","all"], "default":"all"});
+    let repos = json!({"type":"array","items":{"type":"string","minLength":1},"description":"Repositories by configured alias or a path relative to the target root."});
+    let include_linked = json!({"type":"boolean","description":"Include directly configured and IDE-advertised repositories."});
     let source = json!({"type":"string", "enum":mem::SOURCES, "description":"Filter by memory source; use keel for .keel tasks and rules. Omit to include all sources."});
     json!({"tools": [
         tool("keel_rules_list", "List all engineering rules, invariants, and ADRs in .keel/rules/.", json!({}), &[]),
         tool("keel_rules_match", "Match scoped engineering invariants for target repository paths or current git changes.", json!({
-            "paths": {"type": "array", "items": {"type": "string"}, "description": "Repository-relative file paths to match."},
+            "paths": {"type": "array", "items": {"type": "string"}, "description": "Repository-relative paths, or absolute paths grouped by their repositories when no root is pinned."},
             "git": {"type": "boolean", "description": "If true, include current git changed files."},
+            "includeLinked": include_linked, "repos": repos,
             "includeGlobal": {"type": "boolean", "description": "Include global rules with no path filter (default true)."}
         }), &[]),
         tool("keel_rules_check", "Validate frontmatter, IDs, and severities of all .keel/rules/ files.", json!({
             "stale": {"type":"boolean", "description":"Check unmatched paths and rule hygiene."}
         }), &[]),
         tool("keel_task_list", "List lightweight task specs under .keel/tasks/.", json!({
-            "status": {"type": "string", "enum": ["open", "done"]}, "includeArchived": {"type": "boolean"}
+            "status": {"type": "string", "enum": ["open", "done"]}, "includeArchived": {"type": "boolean"}, "includeLinked": include_linked, "repos": repos
         }), &[]),
         tool("keel_task_create", "Create a lightweight task directory with spec.md and meta.json.", json!({
-            "title": {"type": "string"}, "slug": {"type": "string"}
+            "title": {"type": "string"}, "slug": {"type": "string"}, "repos": repos
         }), &["title"]),
-        tool("keel_task_show", "Read a task's metadata and living spec.md contents.", json!({"id": {"type": "string"}}), &["id"]),
+        tool("keel_task_show", "Read a task's metadata and living spec.md contents, optionally by repository-qualified ID.", json!({"id": {"type": "string"}, "includeLinked": include_linked, "repos": repos}), &["id"]),
         tool("keel_verify", "Run configured deterministic verification gates from .keel/config.yaml.", json!({
             "gates": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of gate names to run."},
             "failFast": {"type": "boolean"},
             "jobs": {"oneOf":[{"type":"integer","minimum":1},{"const":"auto"}]},
-            "git": {"type":"boolean", "description":"Filter by uncommitted changes unless gate names are supplied."}
+            "git": {"type":"boolean", "description":"Filter by uncommitted changes unless gate names are supplied."},
+            "staged": {"type":"boolean"}, "base": {"type":"string"},
+            "linked": include_linked, "repos": repos, "task": {"type":"string"}
         }), &[]),
         tool("keel_mem_search", "Search across local AI coding transcripts and repository Keel task/rule artifacts.", json!({
-            "query": {"type": "string"}, "source": source, "limit": {"type": "number"}, "scope": scope,
+            "query": {"type": "string"}, "source": source, "limit": {"type": "number"}, "scope": scope, "repos": repos,
             "since": {"type":"string"}, "role": {"type":"string","enum":["user","assistant","artifact"]}, "perSession": {"type":"integer","minimum":1,"default":1},
             "excludeSession": {"type": "string", "description": "Exclude a session by full ID, ID suffix, or part of its transcript filename stem."},
             "includeActive": {"type": "boolean", "default": false, "description": "Ignore environment-based session exclusions; still apply excludeSession."}
         }), &["query"]),
         tool("keel_mem_sessions", "List recent local AI coding sessions and repository artifacts.", json!({
-            "source": source, "limit": {"type": "number"}, "scope":scope
+            "source": source, "limit": {"type": "number"}, "scope":scope, "repos": repos
         }), &[]),
         tool("keel_mem_show", "Read a memory session by full ID or unique suffix.", json!({"sessionId":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":30}}), &["sessionId"]),
         tool("keel_rules_add", "Create or replace a scoped engineering rule.", json!({"id":{"type":"string"},"summary":{"type":"string"},"severity":{"type":"string","enum":["invariant","guideline","adr"]},"paths":{"type":"array","items":{"type":"string"}},"body":{"type":"string"},"force":{"type":"boolean"}}), &["id","summary"]),
@@ -87,6 +91,42 @@ fn strings<'args>(args: &'args Value, field: &str) -> Vec<&'args str> {
         .flatten()
         .filter_map(Value::as_str)
         .collect()
+}
+
+fn repo_selectors(args: &Value) -> Result<Vec<String>> {
+    let Some(raw) = args.get("repos") else {
+        return Ok(Vec::new());
+    };
+    let values = raw
+        .as_array()
+        .ok_or_else(|| anyhow!("Invalid repos: expected an array of nonempty strings"))?;
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|value| !trim(value).is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow!("Invalid repos: expected an array of nonempty strings"))
+        })
+        .collect()
+}
+
+fn verify_mode(args: &Value) -> Result<Option<git::Changes<'_>>> {
+    let base = optional_string(args, "base")?;
+    let working = args["git"] == true;
+    let staged = args["staged"] == true;
+    anyhow::ensure!(
+        u8::from(working) + u8::from(staged) + u8::from(base.is_some()) <= 1,
+        "Specify at most one of git, staged or base"
+    );
+    Ok(if working {
+        Some(git::Changes::Working)
+    } else if staged {
+        Some(git::Changes::Staged)
+    } else {
+        base.map(git::Changes::Base)
+    })
 }
 
 fn required<'args>(args: &'args Value, field: &str) -> Result<&'args str> {
@@ -119,42 +159,67 @@ pub(crate) fn with_root(value: Value, root: &RootSelection) -> Value {
         Value::Array(_) => json!({"items": value}),
         _ => json!({"value": value}),
     };
-    result["root"] = json!(paths::display(&root.path));
-    result["rootFallback"] = json!(root.fallback);
+    if result.get("root").is_none() {
+        result["root"] = json!(paths::display(&root.path));
+    }
+    if result.get("rootFallback").is_none() {
+        result["rootFallback"] = json!(root.fallback);
+    }
     result
 }
 
 fn rooted_call(
+    roots: &McpRoots,
     selection: &RootSelection,
     name: &str,
     args: &Value,
     cancel: Option<&AtomicBool>,
 ) -> Value {
-    let mut result = match call(&selection.path, name, args, cancel) {
+    let mut meta = json!({
+        "root": paths::display(&selection.path),
+        "rootFallback": selection.fallback,
+    });
+    let mut result = match call(roots, selection, name, args, cancel) {
         Ok(mut result) => {
             if let Some(value) = result["content"][0]["text"]
                 .as_str()
                 .and_then(|s| serde_json::from_str(s).ok())
             {
-                result["content"][0]["text"] = json!(with_root(value, selection).to_string());
+                let value = with_root(value, selection);
+                meta["root"] = value["root"].clone();
+                meta["rootFallback"] = value["rootFallback"].clone();
+                result["content"][0]["text"] = json!(value.to_string());
             }
             result
         }
         Err(err) => text(err.to_string(), true),
     };
-    result["_meta"] = json!({
-        "root": paths::display(&selection.path),
-        "rootFallback": selection.fallback,
-    });
+    result["_meta"] = meta;
     result
 }
 
-fn call(root: &Path, name: &str, args: &Value, cancel: Option<&AtomicBool>) -> Result<Value> {
-    let project = || match args.get("scope") {
-        None => Ok(false),
-        Some(value) if value == "all" => Ok(false),
-        Some(value) if value == "project" => Ok(true),
-        _ => Err(anyhow!("Invalid scope: expected project or all")),
+fn call(
+    roots: &McpRoots,
+    selected: &RootSelection,
+    name: &str,
+    args: &Value,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value> {
+    let root = &selected.path;
+    let repo_refs = repo_selectors(args)?;
+    let advertised = roots.workspace_refs(root);
+    let options = |include_linked| linked::Options {
+        explicit: &repo_refs,
+        include_linked,
+        advertised: if include_linked { &advertised } else { &[] },
+        locked_root: roots.locked_root(),
+    };
+    let scope = || match args.get("scope") {
+        None => Ok("all"),
+        Some(value) if value == "all" => Ok("all"),
+        Some(value) if value == "project" => Ok("project"),
+        Some(value) if value == "linked" => Ok("linked"),
+        _ => Err(anyhow!("Invalid scope: expected project, linked or all")),
     };
     let positive = |name: &str, default| {
         args[name]
@@ -165,34 +230,21 @@ fn call(root: &Path, name: &str, args: &Value, cancel: Option<&AtomicBool>) -> R
     match name {
         "keel_rules_list" => payload(rules::list(root)?, false),
         "keel_rules_match" => {
-            let mut targets: BTreeSet<String> = strings(args, "paths")
+            let values = strings(args, "paths")
                 .into_iter()
-                .map(|value| {
-                    let path = Path::new(value);
-                    if !path.is_absolute() {
-                        return Ok(paths::posix(value));
-                    }
-                    let resolved = paths::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-                    let relative = resolved
-                        .strip_prefix(root)
-                        .map_err(|_| anyhow!("Path is outside the selected repository: {value}"))?;
-                    if relative
-                        .components()
-                        .any(|component| component == std::path::Component::ParentDir)
-                    {
-                        bail!("Path has an unresolved parent component: {value}");
-                    }
-                    Ok(paths::posix(&relative.to_string_lossy()))
-                })
-                .collect::<Result<_>>()?;
-            if args["git"] == true {
-                targets.extend(git::changed_files(root, git::Changes::Working)?);
-            }
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
             payload(
-                rules::matching(
-                    root,
-                    &targets.into_iter().collect::<Vec<_>>(),
+                rules::match_across(
+                    selected,
+                    &values,
+                    (args["git"] == true).then_some(git::Changes::Working),
                     args["includeGlobal"] != false,
+                    args["root"]
+                        .as_str()
+                        .is_some_and(|value| !trim(value).is_empty())
+                        || roots.has_startup_root(),
+                    options(args["includeLinked"] == true),
                 )?,
                 false,
             )
@@ -206,60 +258,131 @@ fn call(root: &Path, name: &str, args: &Value, cancel: Option<&AtomicBool>) -> R
                 .as_str()
                 .filter(|status| matches!(*status, "open" | "done"));
             payload(
-                tasks::list(root, status, args["includeArchived"] == true)?,
+                tasks::list_selected(
+                    root,
+                    status,
+                    args["includeArchived"] == true,
+                    options(args["includeLinked"] == true),
+                )?,
                 false,
             )
         }
-        "keel_task_create" => payload(
-            tasks::create(root, required(args, "title")?, args["slug"].as_str())?,
+        "keel_task_create" => {
+            let selection = if repo_refs.is_empty() {
+                Vec::new()
+            } else {
+                repos::resolve(root, &repo_refs, false, roots.locked_root())?
+                    .targets
+                    .into_iter()
+                    .skip(1)
+                    .map(|repo| repo.selection)
+                    .collect()
+            };
+            payload(
+                tasks::create_linked(
+                    root,
+                    required(args, "title")?,
+                    args["slug"].as_str(),
+                    selection,
+                )?,
+                false,
+            )
+        }
+        "keel_task_show" => payload(
+            tasks::show_selected(
+                root,
+                required(args, "id")?,
+                options(args["includeLinked"] == true),
+            )?,
             false,
         ),
-        "keel_task_show" => payload(tasks::show(root, required(args, "id")?)?, false),
         "keel_verify" => {
             let jobs = args
                 .get("jobs")
                 .cloned()
                 .map(serde_json::from_value::<Jobs>)
                 .transpose()?;
-            let report = verify::run(
-                root,
-                &strings(args, "gates"),
-                args["failFast"] == true,
-                (args["git"] == true).then_some(git::Changes::Working),
-                jobs,
-                cancel,
-            )?;
-            payload(&report, !report.passed)
+            let names = strings(args, "gates");
+            let fail_fast = args["failFast"] == true;
+            let mode = verify_mode(args)?;
+            let options = options(args["linked"] == true);
+            let task_id = optional_string(args, "task")?;
+            if options.requested() || task_id.is_some() {
+                let refs = task_id
+                    .map(|id| tasks::task_repos(root, id))
+                    .transpose()?
+                    .unwrap_or_default();
+                let targets = options.with_task(root, &refs)?;
+                let report = verify::run_many(
+                    &targets.targets,
+                    &targets.skipped_repos,
+                    &names,
+                    fail_fast,
+                    mode,
+                    jobs,
+                    cancel,
+                )?;
+                payload(&report, !report.passed)
+            } else {
+                let report = verify::run(root, &names, fail_fast, mode, jobs, cancel)?;
+                payload(&report, !report.passed)
+            }
         }
-        "keel_mem_search" => payload(
-            mem::search(
-                root,
-                required(args, "query")?,
-                mem::SearchOptions {
-                    source: args["source"].as_str(),
-                    limit: limit(args, 15),
-                    project_only: project()?,
-                    exclude_sessions: args["excludeSession"].as_str().as_slice(),
-                    include_active: args["includeActive"] == true,
-                    since: optional_string(args, "since")?,
-                    role: optional_string(args, "role")?,
-                    per_session: args.get("perSession").map_or(Ok(1), |value| {
-                        value
-                            .as_u64()
-                            .and_then(|v| usize::try_from(v).ok())
-                            .filter(|n| *n > 0)
-                            .ok_or_else(|| {
-                                anyhow!("Invalid perSession: expected a positive integer")
-                            })
-                    })?,
-                },
-            )?,
-            false,
-        ),
-        "keel_mem_sessions" => payload(
-            mem::sessions(root, args["source"].as_str(), limit(args, 20), project()?)?,
-            false,
-        ),
+        "keel_mem_search" => {
+            let scope = scope()?;
+            let exclude_session = args["excludeSession"].as_str();
+            let filters = mem::SearchOptions {
+                source: args["source"].as_str(),
+                limit: limit(args, 15),
+                project_only: scope == "project",
+                exclude_sessions: exclude_session.as_slice(),
+                include_active: args["includeActive"] == true,
+                since: optional_string(args, "since")?,
+                role: optional_string(args, "role")?,
+                per_session: args.get("perSession").map_or(Ok(1), |value| {
+                    value
+                        .as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| anyhow!("Invalid perSession: expected a positive integer"))
+                })?,
+            };
+            let query = required(args, "query")?;
+            let options = options(scope == "linked" || !repo_refs.is_empty());
+            if options.requested() {
+                let targets = options.resolve(root)?;
+                let roots = targets
+                    .targets
+                    .iter()
+                    .map(|repo| repo.root.clone())
+                    .collect::<Vec<_>>();
+                let rows = mem::search_linked(root, &roots, query, filters)?;
+                payload(linked::items(rows, &targets), false)
+            } else {
+                payload(mem::search(root, query, filters)?, false)
+            }
+        }
+        "keel_mem_sessions" => {
+            let scope = scope()?;
+            let source = args["source"].as_str();
+            let limit = limit(args, 20);
+            let options = options(scope == "linked" || !repo_refs.is_empty());
+            if options.requested() {
+                let targets = options.resolve(root)?;
+                let roots = targets
+                    .targets
+                    .iter()
+                    .map(|repo| repo.root.clone())
+                    .collect::<Vec<_>>();
+                let rows = mem::sessions_linked(root, &roots, source, limit)?;
+                payload(linked::items(rows, &targets), false)
+            } else {
+                payload(
+                    mem::sessions(root, source, limit, scope == "project")?,
+                    false,
+                )
+            }
+        }
         "keel_mem_show" => payload(
             mem::show(root, required(args, "sessionId")?, positive("limit", 30))?,
             false,
@@ -346,8 +469,51 @@ fn handle_request(
                 } else {
                     Vec::new()
                 };
-                match roots.for_call(name, args["root"].as_str(), &match_paths) {
-                    Ok(selection) => rooted_call(&selection, name, args, cancel),
+                let resolve_call = || -> Result<(RootSelection, Option<Value>)> {
+                    if args.get("root").is_none()
+                        && matches!(
+                            name,
+                            "keel_rules_match"
+                                | "keel_task_list"
+                                | "keel_task_show"
+                                | "keel_verify"
+                                | "keel_mem_search"
+                                | "keel_mem_sessions"
+                        )
+                        && args.get("task").is_none()
+                        && let Some((root, rebased)) =
+                            roots.unrooted_repos(&repo_selectors(args)?)?
+                    {
+                        let mut args = args.clone();
+                        args["repos"] = json!(rebased);
+                        return Ok((
+                            RootSelection {
+                                path: root,
+                                fallback: false,
+                            },
+                            Some(args),
+                        ));
+                    }
+                    let raw = args["root"].as_str();
+                    let select_many = args["linked"] == true
+                        || args["repos"]
+                            .as_array()
+                            .is_some_and(|repos| !repos.is_empty());
+                    let selected = if name == "keel_verify" && select_many {
+                        roots.for_linked_call(name, raw, &match_paths, true)?
+                    } else {
+                        roots.for_call(name, raw, &match_paths)?
+                    };
+                    Ok((selected, None))
+                };
+                match resolve_call() {
+                    Ok((selection, rebased)) => rooted_call(
+                        roots,
+                        &selection,
+                        name,
+                        rebased.as_ref().unwrap_or(args),
+                        cancel,
+                    ),
                     Err(err) => {
                         let mut result = text(err.to_string(), true);
                         result["_meta"] = json!({"root": null});
@@ -522,6 +688,7 @@ pub fn serve_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn malformed_frames_do_not_interrupt_following_requests() {

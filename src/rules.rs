@@ -1,10 +1,12 @@
 use crate::config::glob_paths;
 use crate::paths::{ascii_slug, js_whitespace, posix, read_text, relative, trim};
+use crate::{git, linked, paths, repos};
 use anyhow::{Result, bail};
 use regex::Regex;
 use serde::Serialize;
+use serde_json::{Value as JsonValue, json};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 use yaml_serde::Value;
@@ -32,6 +34,70 @@ pub(crate) struct Validation {
     pub issues: Vec<Issue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<Issue>>,
+}
+
+// CLI and MCP share the same path attribution and repository selection.
+pub(crate) fn match_across(
+    fallback: &paths::RootSelection,
+    targets: &[String],
+    git_mode: Option<git::Changes<'_>>,
+    include_global: bool,
+    pinned: bool,
+    options: linked::Options<'_>,
+) -> Result<JsonValue> {
+    let mut groups = if targets.is_empty() {
+        Vec::new()
+    } else {
+        repos::group_rule_paths(targets, &fallback.path, pinned, options.locked_root)?
+    };
+    if options.requested() && git_mode.is_none() {
+        bail!("Linked rule matching requires Git changes; pass --git, --staged or --base");
+    }
+    let selected = if options.requested() {
+        let selected = options.resolve(&fallback.path)?;
+        // Git-only mode follows resolver order; explicit paths keep their inferred order.
+        for repo in &selected.targets {
+            if !groups.iter().any(|group| group.root == repo.root) {
+                groups.push(repos::RulePathGroup {
+                    root: repo.root.clone(),
+                    paths: Vec::new(),
+                });
+            }
+        }
+        Some(selected)
+    } else {
+        None
+    };
+    if groups.is_empty() {
+        groups.push(repos::RulePathGroup {
+            root: fallback.path.clone(),
+            paths: Vec::new(),
+        });
+    }
+    let mut projects = Vec::new();
+    for group in groups {
+        let mut targets: BTreeSet<_> = group.paths.into_iter().collect();
+        if let Some(mode) = git_mode {
+            targets.extend(git::changed_files(&group.root, mode)?);
+        }
+        let targets: Vec<_> = targets.into_iter().collect();
+        let matched = matching(&group.root, &targets, include_global)?;
+        projects.push(json!({
+            "root": paths::display(&group.root),
+            "rootFallback": fallback.fallback && group.root == fallback.path,
+            "targets": targets,
+            "matched": matched,
+        }));
+    }
+    let mut value = if projects.len() == 1 {
+        projects.pop().expect("one resolved project")
+    } else {
+        json!({ "projects": projects })
+    };
+    if let Some(selected) = selected {
+        linked::note_skips(&mut value, &selected);
+    }
+    Ok(value)
 }
 
 fn files(dir: &Path) -> Result<Vec<PathBuf>> {

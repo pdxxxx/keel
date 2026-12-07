@@ -256,25 +256,41 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
     );
     let expected_keys: [&[&str]; 13] = [
         &["root"],
-        &["git", "includeGlobal", "paths", "root"],
+        &[
+            "git",
+            "includeGlobal",
+            "includeLinked",
+            "paths",
+            "repos",
+            "root",
+        ],
         &["root", "stale"],
-        &["includeArchived", "root", "status"],
-        &["root", "slug", "title"],
-        &["id", "root"],
-        &["failFast", "gates", "git", "jobs", "root"],
+        &[
+            "includeArchived",
+            "includeLinked",
+            "repos",
+            "root",
+            "status",
+        ],
+        &["repos", "root", "slug", "title"],
+        &["id", "includeLinked", "repos", "root"],
+        &[
+            "base", "failFast", "gates", "git", "jobs", "linked", "repos", "root", "staged", "task",
+        ],
         &[
             "excludeSession",
             "includeActive",
             "limit",
             "perSession",
             "query",
+            "repos",
             "role",
             "root",
             "scope",
             "since",
             "source",
         ],
-        &["limit", "root", "scope", "source"],
+        &["limit", "repos", "root", "scope", "source"],
         &["limit", "root", "sessionId"],
         &[
             "body", "force", "id", "paths", "root", "severity", "summary",
@@ -301,7 +317,13 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
         json!(["open", "done"])
     );
     for tool in &tools[7..9] {
-        let source = &tool["inputSchema"]["properties"]["source"];
+        let properties = &tool["inputSchema"]["properties"];
+        assert_eq!(
+            properties["scope"]["enum"],
+            json!(["project", "linked", "all"])
+        );
+        assert_eq!(properties["repos"]["items"]["type"], "string");
+        let source = &properties["source"];
         assert_eq!(
             source["enum"],
             json!([
@@ -420,7 +442,7 @@ fn scoped_rules_include_staged_unstaged_untracked_and_global() {
         json!({"git":true,"paths":[".\\src\\test1.rs",null],"includeGlobal":false}),
     );
     assert_eq!(
-        matched
+        matched["matched"]
             .as_array()
             .unwrap()
             .iter()
@@ -429,7 +451,7 @@ fn scoped_rules_include_staged_unstaged_untracked_and_global() {
         ["direct", "staged", "untracked", "working"]
     );
     assert_eq!(
-        server.data("keel_rules_match", json!({}))[0],
+        server.data("keel_rules_match", json!({}))["matched"][0],
         json!({"id":"global","file":".keel/rules/global.md","summary":"Everywhere","severity":"adr","paths":[],"global":true})
     );
     assert_eq!(
@@ -1023,6 +1045,27 @@ fn stdio_locked_root_rejects_siblings_and_invalid_paths_without_writes() {
             "{error}"
         );
     }
+    let sibling = fixture._temp.path().join("sibling");
+    put(&sibling.join(".keel/config.yaml"), "version: 1");
+    put(
+        &fixture.root.join(".keel/config.yaml"),
+        "repos: [{name: sibling, path: ../sibling}]",
+    );
+    for (tool, args) in [
+        (
+            "keel_task_create",
+            json!({"title":"blocked","repos":["sibling"]}),
+        ),
+        ("keel_task_list", json!({"includeLinked":true})),
+        ("keel_verify", json!({"repos":[sibling]})),
+        (
+            "keel_mem_search",
+            json!({"query":"synthetic","scope":"linked"}),
+        ),
+    ] {
+        assert!(server.text(tool, args, true).contains("locked root"));
+    }
+    assert!(!fixture.root.join(".keel/tasks").exists() && !sibling.join(".keel/tasks").exists());
     server.data(
         "keel_task_create",
         json!({"root":fixture.root.join(".keel"),"title":"Inside"}),
@@ -1117,7 +1160,7 @@ fn root_text(path: &Path) -> String {
 }
 
 #[test]
-fn initialized_workspace_candidates_infer_and_reject_cross_project_paths() {
+fn initialized_workspaces_infer_and_group_paths_but_respect_pins() {
     let fixture = Fixture::new();
     let b = fixture._temp.path().join("project B");
     put(&fixture.root.join(".keel/config.yaml"), "version: 1");
@@ -1156,20 +1199,68 @@ fn initialized_workspace_candidates_infer_and_reject_cross_project_paths() {
     assert!(ambiguous.contains(&root_text(&fixture.root)) && ambiguous.contains(&root_text(&b)));
     let inferred = server.rooted("keel_rules_match", json!({"paths":[b_path]}));
     assert_eq!(inferred["root"], root_text(&b));
-    assert_eq!(inferred["items"][0]["id"], "hit");
+    assert_eq!(inferred["matched"][0]["id"], "hit");
+    let grouped = server.rooted("keel_rules_match", json!({"paths":[a_path,b_path]}));
+    assert_eq!(grouped["projects"].as_array().unwrap().len(), 2);
+    for (index, root) in [&fixture.root, &b].into_iter().enumerate() {
+        assert_eq!(grouped["projects"][index]["root"], root_text(root));
+        assert_eq!(
+            grouped["projects"][index]["targets"],
+            json!(["src/main.rs"])
+        );
+        assert_eq!(grouped["projects"][index]["matched"][0]["id"], "hit");
+    }
     assert!(
         server
-            .text("keel_rules_match", json!({"paths":[a_path,b_path]}), true)
-            .contains("Split")
+            .text(
+                "keel_rules_match",
+                json!({"root":fixture.root,"paths":[b_path]}),
+                true
+            )
+            .contains("outside the selected repository")
+    );
+    assert!(
+        server
+            .text(
+                "keel_rules_match",
+                json!({"paths":[fixture.home.join("file.rs")]}),
+                true
+            )
+            .contains("No repository marker")
     );
     let task = server.rooted(
         "keel_task_create",
-        json!({"root":b,"title":"explicit only"}),
+        json!({"root":b,"title":"explicit only","repos":[fixture.root]}),
     );
     assert_eq!(task["root"], root_text(&b));
     assert!(b.join(task["dir"].as_str().unwrap()).is_dir());
     assert!(!fixture.root.join(".keel/tasks").exists());
     assert!(fixture.home.join(".keel/tasks/synthetic.txt").is_file());
+    let listed = server.rooted("keel_task_list", json!({"includeLinked":true}));
+    assert_eq!(listed["items"][0]["root"], root_text(&b));
+    let shown = server.rooted(
+        "keel_task_show",
+        json!({"id":task["id"], "includeLinked":true}),
+    );
+    assert_eq!(shown["root"], root_text(&b));
+    assert!(
+        shown["spec"]
+            .as_str()
+            .unwrap()
+            .contains("## Linked Repositories")
+    );
+    let reports = server.rooted("keel_verify", json!({"linked":true}));
+    assert_eq!(reports["repos"].as_array().unwrap().len(), 2);
+    assert_eq!(reports["repos"][1]["root"], root_text(&b));
+    let memories = server.rooted(
+        "keel_mem_search",
+        json!({"query":"explicit only","scope":"linked","source":"keel"}),
+    );
+    assert!(memories["items"].as_array().unwrap().iter().any(|item| {
+        item["file"]
+            .as_str()
+            .is_some_and(|file| file.starts_with(&root_text(&b)))
+    }));
     server.finish();
 }
 
@@ -1233,9 +1324,21 @@ fn mcp_verify_cancellation_does_not_poison_the_next_request() {
     command: echo independent
 "#,
     );
+    let later = fixture._temp.path().join("late-repo");
+    put(
+        &later.join(".keel/config.yaml"),
+        r#"verify:
+  gates:
+  - name: active
+    command: >-
+      node -e "require('node:fs').writeFileSync('later-started','unexpected')"
+  - name: next
+    command: echo later
+"#,
+    );
     let mut server = fixture.start();
     let request = json!({"jsonrpc":"2.0","id":"review-cancel","method":"tools/call",
-        "params":{"name":"keel_verify","arguments":{"gates":["active","next"]}}});
+        "params":{"name":"keel_verify","arguments":{"gates":["active","next"],"repos":[later]}}});
     server.send(format!("{request}\n").as_bytes());
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !fixture.root.join("gate-ready").exists() {
@@ -1254,10 +1357,14 @@ fn mcp_verify_cancellation_does_not_poison_the_next_request() {
     let cancelled: Value =
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(cancelled["passed"], false);
-    assert_eq!(cancelled["gates"].as_array().unwrap().len(), 1);
-    assert_eq!(cancelled["gates"][0]["name"], "active");
-    assert_eq!(cancelled["gates"][0]["cancelled"], true);
-    assert_eq!(cancelled["gates"][0]["exitCode"], 130);
+    assert_eq!(cancelled["repos"].as_array().unwrap().len(), 1);
+    assert_eq!(cancelled["skippedRepos"], json!(["late-repo"]));
+    let gates = cancelled["repos"][0]["gates"].as_array().unwrap();
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0]["name"], "active");
+    assert_eq!(gates[0]["cancelled"], true);
+    assert_eq!(gates[0]["exitCode"], 130);
+    assert!(!later.join("later-started").exists());
 
     let next = server.rooted("keel_verify", json!({"gates":["next"]}));
     assert_eq!(next["passed"], true);

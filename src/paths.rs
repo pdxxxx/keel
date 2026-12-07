@@ -106,6 +106,11 @@ fn find_repo_with<'a>(
             return Some(directory);
         }
         if git.is_none() && directory.join(".git").exists() {
+            // Explicitly targeting a nested checkout (including worktrees)
+            // must not silently redirect to an outer Keel configuration.
+            if explicit {
+                return Some(directory);
+            }
             git = Some(directory);
         }
         if stop {
@@ -118,6 +123,18 @@ fn find_repo_with<'a>(
 pub(crate) fn find_repo(start: &Path) -> Option<&Path> {
     let (home, ceilings) = boundaries();
     find_repo_with(start, false, home.as_deref(), &ceilings)
+}
+
+// Linked targets and individual absolute paths choose the nearest marker,
+// including a Git submodule nested under an older parent Keel project.
+pub(crate) fn nearest_repo(start: &Path) -> Option<&Path> {
+    let (home, ceilings) = boundaries();
+    start
+        .ancestors()
+        .take_while(|directory| !boundary(directory, home.as_deref(), &ceilings))
+        .find(|directory| {
+            directory.join(".keel/config.yaml").is_file() || directory.join(".git").exists()
+        })
 }
 
 pub(crate) fn select_root(
@@ -271,6 +288,10 @@ mod tests {
         assert_eq!(discover(&nested).unwrap(), nested.parent().unwrap());
         fs::write(temp.path().join(".keel/config.yaml"), "version: 1").unwrap();
         assert_eq!(discover(&nested).unwrap(), temp.path());
+        assert_eq!(
+            select_root(&nested, true, true).unwrap().path,
+            nested.parent().unwrap()
+        );
         assert_eq!(
             resolve(&nested, Path::new(".././file")).unwrap(),
             temp.path().join("worktree/file")

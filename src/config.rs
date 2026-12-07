@@ -65,11 +65,18 @@ pub(crate) struct Gate {
     pub group: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RepoLink {
+    pub name: String,
+    pub path: String,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Config {
     pub gates: Vec<Gate>,
     pub sources: Vec<String>,
     pub jobs: Jobs,
+    pub repos: Vec<RepoLink>,
 }
 
 pub(crate) fn glob_paths(value: &Value) -> Vec<String> {
@@ -158,7 +165,7 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
     let mut schema = Schema::default();
     let mut config = Config::default();
     let mut names = HashSet::new();
-    schema.object(&data, "config", &["version", "verify", "memory"]);
+    schema.object(&data, "config", &["version", "verify", "memory", "repos"]);
     if data
         .get("version")
         .is_some_and(|value| value.as_u64() != Some(1))
@@ -240,6 +247,21 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
     {
         config.sources = schema.strings(memory, "sources", "memory");
     }
+    let mut repo_names = HashSet::new();
+    for (index, item) in schema.array(&data, "repos", "config").iter().enumerate() {
+        let field = format!("config.repos[{index}]");
+        if !schema.object(item, &field, &["name", "path"]) {
+            continue;
+        }
+        let name = schema.text(item, "name", &field);
+        let path = schema.text(item, "path", &field);
+        if !name.is_empty() && !repo_names.insert(name.clone()) {
+            schema
+                .errors
+                .push(format!("{field}.name: duplicate repository alias `{name}`"));
+        }
+        config.repos.push(RepoLink { name, path });
+    }
     Ok((config, schema.errors))
 }
 
@@ -297,6 +319,24 @@ mod tests {
         fs::write(&file, "verify: [unclosed").unwrap();
         assert!(load(temp.path()).is_err());
     }
+    #[test]
+    fn repository_links_are_optional_and_strict() {
+        let repo = tempfile::tempdir().unwrap();
+        assert!(load(repo.path()).unwrap().repos.is_empty());
+        fs::create_dir(repo.path().join(".keel")).unwrap();
+        let config = repo.path().join(".keel/config.yaml");
+        fs::write(&config, "repos: [{name: sdk, path: ../sdk}]").unwrap();
+        assert_eq!(load(repo.path()).unwrap().repos[0].name, "sdk");
+        fs::write(&config, "repos: [{name: sdk, path: ../sdk}, {name: sdk, path: ' ', extra: true}, {name: '', path: ../x}]").unwrap();
+        let (_, errors) = inspect(repo.path()).unwrap();
+        assert_eq!(errors.len(), 4);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("duplicate repository alias"))
+        );
+    }
+
     #[test]
     fn concurrency_settings_are_strict_and_opt_in_per_gate() {
         assert_eq!("auto".parse::<Jobs>().unwrap(), Jobs::Auto);
