@@ -1,5 +1,10 @@
 # 更新日志
 
+## 3.0.0 — 2026-12-07
+
+- **破坏性变更：** JSON 裸数组移入 `items`，同时返回根目录元数据；没有仓库标记或多根不明确时，写入会报错。
+- MCP 支持多工作区及 roots 刷新；记忆支持中英文排序与过滤；门禁支持有限并行、取消和计时。
+
 ## 2.1.0 — 2026-12-03
 
 - **实时会话记忆检索增强**：修复 `--scope all` 下 `keel`/`custom` 文档评分倒挂，统一本仓库加权；按会话去重仅保留最高分代表轮次；跳过 `keel mem search` / `keel_mem_search` 回显（兼容前置 CLI 选项）；新增 `--exclude-session` / `excludeSession`、`--include-active` / `includeActive` 与活跃会话环境变量自动排除；校验无效 `source` 并补全 MCP `enum`。

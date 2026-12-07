@@ -76,7 +76,7 @@ keel migrate cleanup --dry-run   # preview safe removal (backed up; undo with `k
 
 ## Commands
 
-Global flags: `-C, --root <PATH>` and `--json`.
+Global flags: `-C, --root <PATH>` and `--json`. Writes require a real `.keel/config.yaml` or `.git` marker (except `init`). JSON includes `root` and `rootFallback`; former arrays are under `items`.
 
 | Command | Description |
 | --- | --- |
@@ -85,14 +85,14 @@ Global flags: `-C, --root <PATH>` and `--json`.
 | `keel doctor` | Validates `.keel/config.yaml`, managed `AGENTS.md` and `CLAUDE.md` markers, `git`, and stale rules. |
 | `keel rules` | `list`, `match [paths...] [--git \| --staged \| --base <ref>]`, `add <id>`, `check [--stale \| --strict]`. |
 | `keel task` | `create`, `list`, `show`, `done`, `reopen`, `archive`. Task IDs use today's date, replacing any date prefix in the slug; `done` suggests a gate or rule and can name relevant Git hotspots. |
-| `keel verify` | Runs gates in `.keel/config.yaml` (`--gate`, `--git`, `--staged`, `--base <ref>`, `--fail-fast`) with timeout and output-cap protection. |
+| `keel verify` | Runs gates in `.keel/config.yaml` (`--gate`, `--git`, `--staged`, `--base <ref>`, `--jobs N\|auto`, `--fail-fast`) with timeout and output-cap protection. |
 | `keel hotspots` | Ranks existing files by recent churn and bugfix commits (`--commits`, `--limit`). |
 | `keel mem` | `sources`, `sessions`, `search`, `show` (`--scope project \| all`) across `.keel/`, Claude Code, Codex, OpenCode, Antigravity, Gemini, and custom dirs. |
 | `keel migrate` | `scan`, `plan`, `cleanup [--dry-run]`, `rollback` backed by SHA-256 external snapshots. |
 | `keel ablate` / `restore` | Temporarily removes Keel surfaces, including the managed blocks in both guidance files, and restores byte-for-byte. |
 | `keel mcp` | Starts the stdio MCP server (13 tools, multi-repo per-call `root`, optional `--lock-root`). |
 
-`keel mem search` returns the best match per session and boosts all project matches in `--scope all`. Use `--source keel` for `.keel/` tasks and rules; unknown sources are errors. Search skips command echoes and excludes active transcripts identified by `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. Pass `--include-active` to ignore those environment variables, or repeat `--exclude-session <ID>` to exclude specific sessions. Use `keel mem show <ID>` to read the transcript.
+`keel mem search` ranks CJK and Latin tokens, identifiers, and quoted phrases. By default it returns one match per session; adjust with `--per-session`, `--since`, and `--role`. `--scope all` retains the project boost. Use `--source keel` for `.keel/` tasks and rules; unknown sources are errors. Search skips command echoes and excludes active transcripts identified by `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. Pass `--include-active` to ignore those environment variables, or repeat `--exclude-session <ID>` to exclude specific sessions. Use `keel mem show <ID>` to read the transcript.
 
 ## MCP Server
 

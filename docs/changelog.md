@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.0 - 2026-12-07
+
+- **Breaking:** Machine output includes `root` and `rootFallback`; former top-level arrays are under `items`. Writes and verification now require a valid repository marker; ambiguous workspaces require an explicit root.
+- MCP supports multi-workspace root refresh, memory adds mixed-language ranking and filters, and gates add bounded parallelism, cancellation, and timing.
+
 ## 2.1.0 — 2026-12-03
 
 - **Live-session memory search**: equalized `--scope all` project boosting across `keel`, `custom`, and transcript sources; deduplicated results to the best turn per session; filtered search command echoes (including leading CLI options); added `--exclude-session` / `excludeSession`, `--include-active` / `includeActive`, and automatic active-session env exclusions; validated `source` with explicit errors and MCP enum metadata.

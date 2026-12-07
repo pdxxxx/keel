@@ -6,16 +6,11 @@
 
 单个常驻 `keel mcp` 进程即可安全并发服务多个仓库（完美适配 Magpie、MetaMCP、OneMCP 等 MCP 聚合器或全局 Codex 配置）。全部 13 个工具均接受可选参数 `root`。
 
-单次请求的 `root` 解析优先级（从高到低）：
+根目录优先级：单次 `arguments.root` > 启动 `--root` > 路径推断（未指定根的绝对规则路径） > MCP 会话候选 > 向上发现。客户端声明 roots 能力时，服务在初始化后及收到变更通知时发送 `roots/list`。不支持的客户端仍可通过初始化提供 `rootUri` 与所有 `workspaceFolders`。
 
-1. **`arguments.root`**（最高优先级——传入目标仓库根目录或仓库内任意子目录，内部向上解析 `.keel/` → `.git/` → 传入目录）。
-2. **启动参数 `--root <path>`**
-3. **MCP `initialize` 工作区声明**（未传 `--root` 时读取 `params.rootUri` 或 `params.workspaceFolders[0].uri`）。
-4. **进程 `cwd`** 向上发现。
+有多个候选时，读操作选择第一个，写操作列出候选并要求显式 `root`；绝对路径横跨仓库时请拆成多次调用。发现需要真实的 `.keel/config.yaml` 或 `.git`，不会隐式跨越 HOME、盘符根和 `KEEL_CEILING_DIRS`。单独的 `.keel/` 不授权写。所有解析结果仍受 `--lock-root` 限制。
 
-内置安全护栏：
-- **无家目录防误写保护**：当未提供显式 root 且 `cwd` 向上既无 `.keel/` 也无 `.git/` 时，写操作与验证工具（`keel_task_create`、`keel_task_update`、`keel_rules_add`、`keel_verify`）会直接报错提示传入 `root`，绝不会把 `.keel/` 写进 `~` 或聚合器目录。
-- **可选 `--lock-root` 沙箱锁**：启动时传入 `keel mcp --root /path/to/repo --lock-root`，会拒绝任何真实路径越出锁定目录树的 `arguments.root`。
+工具 JSON 返回实际 `root` 和 `rootFallback`；原数组现在在 `items` 中。无法解析根的工具错误不声称已操作任何项目。取消验证请发送 `notifications/cancelled`，只终止该请求启动的门禁进程树。
 
 ## 暴露的 13 个工具
 
@@ -29,9 +24,9 @@
 | `keel_task_create` | `{ title, slug?, root? }` | 创建任务目录、`meta.json` 与 `spec.md` |
 | `keel_task_show` | `{ id, root? }` | 读取任务元数据与完整 `spec.md` |
 | `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive", root? }` | 更新任务状态或归档；`done` 返回 `distillHint` |
-| `keel_verify` | `{ gates?, git?, failFast?, root? }` | 运行门禁（自带超时强杀与末尾日志截断） |
+| `keel_verify` | `{ gates?, git?, failFast?, jobs?, root? }` | 运行门禁（自带超时强杀与末尾日志截断） |
 | `keel_hotspots` | `{ commits?, limit?, root? }` | 按近期 bugfix 频次对现存文件排序 |
-| `keel_mem_search` | `{ query, source?, scope?, limit?, excludeSession?, includeActive?, root? }` | 检索 7 类本地记忆源，每个会话返回最佳命中 |
+| `keel_mem_search` | `{ query, source?, scope?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, root? }` | 检索 7 类本地记忆源，每个会话返回最佳命中 |
 | `keel_mem_sessions` | `{ source?, scope?, limit?, root? }` | 按修改时间倒序列出最近会话摘要 |
 | `keel_mem_show` | `{ sessionId, limit?, root? }` | 查看某条会话的完整对话轮次 |
 

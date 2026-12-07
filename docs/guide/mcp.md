@@ -6,16 +6,11 @@
 
 A single long-lived `keel mcp` process can safely serve multiple repositories concurrently (e.g. behind Magpie, MetaMCP, OneMCP, or a global Codex config). Every tool accepts an optional `root` parameter.
 
-Root resolution precedence per request:
+The root precedence is per-call `arguments.root`, startup `--root`, absolute rules paths when no root was specified, session candidates, then upward discovery. All initialization workspace folders and `rootUri` are considered. Roots-capable clients receive `roots/list` after initialization and on change notifications.
 
-1. **`arguments.root`** (highest priority — pass the target repo root or any directory inside it; resolves upward `.keel/` → `.git/` → directory).
-2. **Startup `--root <path>`**
-3. **MCP `initialize` workspace** (`params.rootUri` or `params.workspaceFolders[0].uri`, when `--root` is omitted).
-4. **Process `cwd`** upward discovery.
+Reads can choose the first of several candidates and report the choice; writes list the candidates and require an explicit root. Split paths that resolve to different repositories into separate calls. Discovery recognizes `.keel/config.yaml` or `.git`, stops at HOME, filesystem root, and `KEEL_CEILING_DIRS`, and never authorizes a write from a bare `.keel/`. `--lock-root` still fences every resolved result.
 
-Safety guards:
-- **Homeless directory protection**: when no explicit root is provided and `cwd` has neither `.keel/` nor `.git/`, mutating and verification tools (`keel_task_create`, `keel_task_update`, `keel_rules_add`, `keel_verify`) refuse to run instead of writing into `~` or an aggregator install folder.
-- **Optional `--lock-root`**: launch `keel mcp --root /path/to/repo --lock-root` to reject any `arguments.root` whose canonical path escapes the locked repository.
+Tool JSON carries `root` and `rootFallback`; former arrays are in `items`. Tool errors without a resolved root do not claim a project was used. Cancel verification with `notifications/cancelled`; only the gate process trees started for that verification are stopped.
 
 ## Exposed tools (13)
 
@@ -29,9 +24,9 @@ Safety guards:
 | `keel_task_create` | `{ title, slug?, root? }` | Create task directory with `meta.json` and `spec.md` |
 | `keel_task_show` | `{ id, root? }` | Read task metadata and full `spec.md` |
 | `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive", root? }` | Update or archive a task; `done` returns `distillHint` |
-| `keel_verify` | `{ gates?, git?, failFast?, root? }` | Run configured gates with timeout and output-cap protection |
+| `keel_verify` | `{ gates?, git?, failFast?, jobs?, root? }` | Run configured gates with timeout and output-cap protection |
 | `keel_hotspots` | `{ commits?, limit?, root? }` | Rank existing files by recent bugfix churn |
-| `keel_mem_search` | `{ query, source?, scope?, limit?, excludeSession?, includeActive?, root? }` | Find the best match per session across 7 local sources |
+| `keel_mem_search` | `{ query, source?, scope?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, root? }` | Find the best match per session across 7 local sources |
 | `keel_mem_sessions` | `{ source?, scope?, limit?, root? }` | List recent local sessions sorted by mtime |
 | `keel_mem_show` | `{ sessionId, limit?, root? }` | Read turns from a specific memory session |
 

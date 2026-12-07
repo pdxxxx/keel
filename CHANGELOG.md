@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.0 - 2026-12-07
+
+- **Breaking:** Machine output includes `root` and `rootFallback`; former top-level arrays are under `items`. Writes and verification now require a valid repository marker; ambiguous workspaces require an explicit root. Applying ablation requires a Git marker so removing `.keel/` does not leave a root that cannot be restored.
+- MCP supports multi-workspace root refresh, memory adds mixed-language ranking and filters, and gates add bounded parallelism, cancellation, and timing.
+
 ## 2.1.0 - 2026-12-03
 
 - Improved `keel mem search` relevance and live-session hygiene: equal project boost for `keel`/`custom` docs in `--scope all`, best-turn-per-session deduplication, command-echo filtering (including leading CLI options), `--exclude-session` / `excludeSession`, `--include-active` / `includeActive`, automatic active-session exclusion via environment variables, and explicit validation + MCP enum for `source`.

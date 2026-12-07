@@ -58,6 +58,7 @@ Explain why this invariant exists.
 ```yaml
 version: 1
 verify:
+  jobs: auto
   gates:
     - name: api-test
       command: pnpm --filter api test
@@ -69,6 +70,7 @@ memory:
   sources: []
 ```
 
+- `jobs` bounds scheduling. `serial: true` is exclusive; a named `group` prevents overlapping gates from that group within a run. Fail-fast and cancellation stop only process trees owned by the run; output order follows configuration.
 - `timeoutMs` defaults to `120000` (`0` disables timeout). Timed-out gates terminate their process tree and report `exitCode: 124` with `timedOut: true`.
 - `maxOutputChars` defaults to `16000` (`0` disables truncation). Oversized logs keep the tail (preserving error summaries) with a truncation header.
 - Invalid or unknown keys in `.keel/config.yaml` are caught by `keel doctor` and fail closed before gates run.
@@ -85,7 +87,7 @@ Streaming, read-only scan across seven sources:
 - `gemini`: `~/.gemini/tmp/*/chats/*.json`
 - `custom`: directories in `.keel/config.yaml` (`memory.sources`) and `KEEL_MEM_DIRS`
 
-`--scope project` restricts results to project matches. Search in `--scope all` adds the same 5-point boost to project hits, including Keel and custom documents. Search selects the highest-scoring turn per session before ranking the bounded top results. Unknown `source` values are errors.
+`--scope project` restricts results to project matches. Search in `--scope all` adds the same 5-point boost to project hits, including Keel and custom documents. Search tokenizes mixed-language text and ranks with BM25-style statistics, phrase/proximity and recency bonuses. Search selects the highest-scoring turn per session by default; `--per-session` permits more results. Unknown `source` values are errors.
 
 Search ignores obvious search invocations and echoes of its current query in transcripts. CLI `--exclude-session <ID>` (repeatable) and MCP `excludeSession` match a full ID, an ID suffix, or part of a transcript filename stem. Unless `--include-active` / `includeActive` is set, search also excludes transcripts matched by nonempty `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. These filters are search-only; `mem show` still reads the original turns.
 
@@ -104,11 +106,9 @@ Search ignores obvious search invocations and echoes of its current query in tra
 
 ### Multi-repo MCP root resolution (`src/mcp_root.rs`)
 
-Per-call precedence (highest to lowest):
+1. Per-call `arguments.root` takes precedence over startup `--root`.
+2. Without either, `keel_rules_match` infers the repository from absolute `paths`. A single call with paths in different projects is rejected; split it by project. Relative paths are interpreted against the selected repository.
+3. Otherwise, the server uses distinct valid repositories from `initialize.rootUri` and all `initialize.workspaceFolders`, in that order. When the client advertises `roots`, the server requests `roots/list` after initialization and when notified that roots changed; a successful list replaces the initial candidates. With several candidates, reads choose the first and writes require an explicit `root`.
+4. Without session candidates, discovery tries the process working directory. An existing `.keel/config.yaml` is a strong marker; an orphan `.keel/` is not a marker and may be reported by `keel doctor`. Otherwise discovery can use the nearest `.git` file or directory. Implicit discovery stops before HOME, the filesystem root, or a directory in `KEEL_CEILING_DIRS` (native path-list syntax).
 
-1. `arguments.root` (accepted on all 13 tools; resolves upward `.keel/` -> `.git/` -> given dir)
-2. Startup `--root <path>`
-3. `initialize` `params.rootUri` or `params.workspaceFolders[0].uri` (when `--root` was omitted)
-4. Process `cwd` upward discovery
-
-When no explicit root is provided and `cwd` has neither `.keel/` nor `.git/`, mutating and verification tools (`keel_task_create`, `keel_task_update`, `keel_rules_add`, `keel_verify`) refuse to run instead of writing into a homeless aggregator directory. Pass `--root <dir> --lock-root` to restrict all calls within one canonical directory tree.
+Writes and verification refuse to run without a repository marker; initialize a repository first or select the right root. `--root <dir> --lock-root` also rejects any resolved repository outside the canonical lock. MCP results and CLI JSON identify the actual `root` and whether a read used the unmarked-directory `rootFallback`; arrays are carried in `items` so this metadata is preserved.

@@ -1,5 +1,7 @@
 use crate::{
-    ablate, doctor, git, init, mcp, mem, migrate, paths, rules,
+    ablate,
+    config::Jobs,
+    doctor, git, init, mcp, mem, migrate, paths, rules,
     snapshot::{self, Operation},
     tasks, verify,
 };
@@ -30,6 +32,8 @@ struct Cli {
     root: Option<PathBuf>,
     #[arg(long, global = true, help = "Print machine-readable JSON")]
     json: bool,
+    #[arg(skip)]
+    resolved: Option<paths::RootSelection>,
     #[command(subcommand)]
     command: Action,
 }
@@ -73,6 +77,8 @@ enum Action {
         selection: Selection,
         #[arg(long)]
         fail_fast: bool,
+        #[arg(short = 'j', long, value_name = "N|auto")]
+        jobs: Option<Jobs>,
     },
     #[command(about = "Rank existing files by recent Git bug-fix activity")]
     Hotspots {
@@ -219,6 +225,12 @@ enum Memory {
             help = "Ignore automatic session exclusions from the environment"
         )]
         include_active: bool,
+        #[arg(long, value_name = "DATE|DURATION")]
+        since: Option<String>,
+        #[arg(long, value_parser = ["user", "assistant", "artifact"])]
+        role: Option<String>,
+        #[arg(long, default_value_t = 1, value_parser = positive)]
+        per_session: usize,
     },
     Show {
         session_id: String,
@@ -271,7 +283,16 @@ fn refs(names: &[String]) -> Vec<&str> {
 impl Cli {
     fn print(&self, value: &impl Serialize) -> Result<()> {
         let mut stdout = io::stdout().lock();
-        if self.json {
+        if let Some(selection) = &self.resolved
+            && (self.json || selection.fallback)
+        {
+            let rooted = mcp::with_root(serde_json::to_value(value)?, selection);
+            if self.json {
+                serde_json::to_writer(&mut stdout, &rooted)?;
+            } else {
+                write!(stdout, "{}", yaml_serde::to_string(&rooted)?.trim_end())?;
+            }
+        } else if self.json {
             serde_json::to_writer(&mut stdout, value)?;
         } else {
             write!(stdout, "{}", yaml_serde::to_string(value)?.trim_end())?;
@@ -282,7 +303,7 @@ impl Cli {
 }
 
 pub(crate) fn run() -> Result<()> {
-    let cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err)
             if matches!(
@@ -305,9 +326,10 @@ pub(crate) fn run() -> Result<()> {
     let cwd = env::current_dir()?;
     if let Action::Mcp { lock_root } = &cli.command {
         let roots = mcp::McpRoots::new(&cwd, cli.root.as_deref(), *lock_root)?;
+        let _interrupt = verify::install_interrupt_handler()?;
         mcp::serve_session(
             roots,
-            BufReader::new(io::stdin().lock()),
+            BufReader::new(io::stdin()),
             BufWriter::new(io::stdout().lock()),
         )?;
         return Ok(());
@@ -321,7 +343,30 @@ pub(crate) fn run() -> Result<()> {
         "Invalid root directory: {}",
         paths::display(&base)
     );
-    let root = &paths::discover(&paths::canonicalize(&base)?)?;
+    let writing = matches!(
+        cli.command,
+        Action::Update { .. }
+            | Action::Verify { .. }
+            | Action::Rules(Rules::Add { .. })
+            | Action::Task(
+                Task::Create { .. }
+                    | Task::Done { .. }
+                    | Task::Reopen { .. }
+                    | Task::Archive { .. }
+            )
+            | Action::Migrate(Migration::Cleanup(_) | Migration::Rollback(_))
+            | Action::Ablate { command: None, .. }
+            | Action::Restore(_)
+    );
+    cli.resolved = Some(if matches!(cli.command, Action::Init { .. }) {
+        paths::RootSelection {
+            path: paths::canonicalize(&base)?,
+            fallback: false,
+        }
+    } else {
+        paths::select_root(&base, cli.root.is_some(), writing)?
+    });
+    let root = &cli.resolved.as_ref().expect("root was just selected").path;
     match &cli.command {
         Action::Init {
             force,
@@ -345,7 +390,7 @@ pub(crate) fn run() -> Result<()> {
             *no_skills,
         )?),
         Action::Doctor => {
-            let report = doctor::check(root);
+            let report = doctor::check_from(root, &base);
             cli.print(&report)?;
             ensure!(
                 report.errors.is_empty(),
@@ -411,8 +456,17 @@ pub(crate) fn run() -> Result<()> {
             gates,
             selection,
             fail_fast,
+            jobs,
         } => {
-            let report = verify::run(root, &refs(gates), *fail_fast, selection.mode())?;
+            let _interrupt = verify::install_interrupt_handler()?;
+            let report = verify::run(
+                root,
+                &refs(gates),
+                *fail_fast,
+                selection.mode(),
+                *jobs,
+                None,
+            )?;
             cli.print(&report)?;
             ensure!(report.passed, "Verification failed");
             Ok(())
@@ -432,6 +486,9 @@ pub(crate) fn run() -> Result<()> {
                 limit,
                 exclude_session,
                 include_active,
+                since,
+                role,
+                per_session,
             } => cli.print(&mem::search(
                 root,
                 query,
@@ -441,6 +498,9 @@ pub(crate) fn run() -> Result<()> {
                     project_only: filter.scope == "project",
                     exclude_sessions: &refs(exclude_session),
                     include_active: *include_active,
+                    since: since.as_deref(),
+                    role: role.as_deref(),
+                    per_session: *per_session,
                 },
             )?),
             Memory::Show { session_id, limit } => cli.print(&mem::show(root, session_id, *limit)?),
@@ -464,11 +524,17 @@ pub(crate) fn run() -> Result<()> {
         Action::Ablate {
             command: None,
             backup,
-        } => cli.print(&ablate::run(
-            root,
-            backup.state_dir.as_deref(),
-            backup.dry_run,
-        )?),
+        } => {
+            ensure!(
+                backup.dry_run || root.join(".git").exists(),
+                "Applying ablation requires a .git marker so restore can still find the repository after .keel is removed"
+            );
+            cli.print(&ablate::run(
+                root,
+                backup.state_dir.as_deref(),
+                backup.dry_run,
+            )?)
+        }
         Action::Ablate {
             command: Some(Ablate::Status { state_dir }),
             backup,

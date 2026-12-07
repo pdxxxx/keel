@@ -1,12 +1,18 @@
+use crate::config::Jobs;
 pub use crate::mcp_root::McpRoots;
-use crate::paths::trim;
+use crate::paths::{self, RootSelection, trim};
 use crate::{git, mem, rules, tasks, verify};
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -43,10 +49,12 @@ fn tools() -> Value {
         tool("keel_verify", "Run configured deterministic verification gates from .keel/config.yaml.", json!({
             "gates": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of gate names to run."},
             "failFast": {"type": "boolean"},
+            "jobs": {"oneOf":[{"type":"integer","minimum":1},{"const":"auto"}]},
             "git": {"type":"boolean", "description":"Filter by uncommitted changes unless gate names are supplied."}
         }), &[]),
         tool("keel_mem_search", "Search across local AI coding transcripts and repository Keel task/rule artifacts.", json!({
             "query": {"type": "string"}, "source": source, "limit": {"type": "number"}, "scope": scope,
+            "since": {"type":"string"}, "role": {"type":"string","enum":["user","assistant","artifact"]}, "perSession": {"type":"integer","minimum":1,"default":1},
             "excludeSession": {"type": "string", "description": "Exclude a session by full ID, ID suffix, or part of its transcript filename stem."},
             "includeActive": {"type": "boolean", "default": false, "description": "Ignore environment-based session exclusions; still apply excludeSession."}
         }), &["query"]),
@@ -88,6 +96,16 @@ fn required<'args>(args: &'args Value, field: &str) -> Result<&'args str> {
         .ok_or_else(|| anyhow!("Missing required string argument: {field}"))
 }
 
+fn optional_string<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>> {
+    args.get(name)
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| anyhow!("Invalid {name}: expected a string"))
+        })
+        .transpose()
+}
+
 fn limit(args: &Value, default: usize) -> usize {
     args["limit"]
         .as_f64()
@@ -95,7 +113,41 @@ fn limit(args: &Value, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn call(root: &Path, name: &str, args: &Value) -> Result<Value> {
+pub(crate) fn with_root(value: Value, root: &RootSelection) -> Value {
+    let mut result = match value {
+        Value::Object(_) => value,
+        Value::Array(_) => json!({"items": value}),
+        _ => json!({"value": value}),
+    };
+    result["root"] = json!(paths::display(&root.path));
+    result["rootFallback"] = json!(root.fallback);
+    result
+}
+
+fn rooted_call(
+    selection: &RootSelection,
+    name: &str,
+    args: &Value,
+    cancel: Option<&AtomicBool>,
+) -> Value {
+    let mut result = match call(&selection.path, name, args, cancel) {
+        Ok(mut result) => {
+            if let Some(value) = result["content"][0]["text"]
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+            {
+                result["content"][0]["text"] = json!(with_root(value, selection).to_string());
+            }
+            result
+        }
+        Err(err) => text(err.to_string(), true),
+    };
+    result["root"] = json!(paths::display(&selection.path));
+    result["rootFallback"] = json!(selection.fallback);
+    result
+}
+
+fn call(root: &Path, name: &str, args: &Value, cancel: Option<&AtomicBool>) -> Result<Value> {
     let project = || match args.get("scope") {
         None => Ok(false),
         Some(value) if value == "all" => Ok(false),
@@ -113,8 +165,24 @@ fn call(root: &Path, name: &str, args: &Value) -> Result<Value> {
         "keel_rules_match" => {
             let mut targets: BTreeSet<String> = strings(args, "paths")
                 .into_iter()
-                .map(str::to_owned)
-                .collect();
+                .map(|value| {
+                    let path = Path::new(value);
+                    if !path.is_absolute() {
+                        return Ok(paths::posix(value));
+                    }
+                    let resolved = paths::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+                    let relative = resolved
+                        .strip_prefix(root)
+                        .map_err(|_| anyhow!("Path is outside the selected repository: {value}"))?;
+                    if relative
+                        .components()
+                        .any(|component| component == std::path::Component::ParentDir)
+                    {
+                        bail!("Path has an unresolved parent component: {value}");
+                    }
+                    Ok(paths::posix(&relative.to_string_lossy()))
+                })
+                .collect::<Result<_>>()?;
             if args["git"] == true {
                 targets.extend(git::changed_files(root, git::Changes::Working)?);
             }
@@ -146,11 +214,18 @@ fn call(root: &Path, name: &str, args: &Value) -> Result<Value> {
         ),
         "keel_task_show" => payload(tasks::show(root, required(args, "id")?)?, false),
         "keel_verify" => {
+            let jobs = args
+                .get("jobs")
+                .cloned()
+                .map(serde_json::from_value::<Jobs>)
+                .transpose()?;
             let report = verify::run(
                 root,
                 &strings(args, "gates"),
                 args["failFast"] == true,
                 (args["git"] == true).then_some(git::Changes::Working),
+                jobs,
+                cancel,
             )?;
             payload(&report, !report.passed)
         }
@@ -164,6 +239,17 @@ fn call(root: &Path, name: &str, args: &Value) -> Result<Value> {
                     project_only: project()?,
                     exclude_sessions: args["excludeSession"].as_str().as_slice(),
                     include_active: args["includeActive"] == true,
+                    since: optional_string(args, "since")?,
+                    role: optional_string(args, "role")?,
+                    per_session: args.get("perSession").map_or(Ok(1), |value| {
+                        value
+                            .as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .filter(|n| *n > 0)
+                            .ok_or_else(|| {
+                                anyhow!("Invalid perSession: expected a positive integer")
+                            })
+                    })?,
                 },
             )?,
             false,
@@ -213,7 +299,11 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn handle_request(roots: &mut McpRoots, request: &Value) -> Option<Value> {
+fn handle_request(
+    roots: &mut McpRoots,
+    request: &Value,
+    cancel: Option<&AtomicBool>,
+) -> Option<Value> {
     let id = &request["id"];
     let Some(method) = request["method"].as_str() else {
         return Some(error(&Value::Null, -32600, "Invalid Request"));
@@ -245,12 +335,23 @@ fn handle_request(roots: &mut McpRoots, request: &Value) -> Option<Value> {
             };
             let args = &params["arguments"];
             if args.get("root").is_some_and(|raw| !raw.is_string()) {
-                text(format!("Invalid root directory: {}", args["root"]), true)
+                let mut result = text(format!("Invalid root directory: {}", args["root"]), true);
+                result["root"] = Value::Null;
+                result
             } else {
-                roots
-                    .for_tool(name, args["root"].as_str())
-                    .and_then(|root| call(&root, name, args))
-                    .unwrap_or_else(|err| text(err.to_string(), true))
+                let match_paths = if name == "keel_rules_match" {
+                    strings(args, "paths")
+                } else {
+                    Vec::new()
+                };
+                match roots.for_call(name, args["root"].as_str(), &match_paths) {
+                    Ok(selection) => rooted_call(&selection, name, args, cancel),
+                    Err(err) => {
+                        let mut result = text(err.to_string(), true);
+                        result["root"] = Value::Null;
+                        result
+                    }
+                }
             }
         }
         _ => return Some(error(id, -32601, &format!("Method not found: {method}"))),
@@ -258,31 +359,149 @@ fn handle_request(roots: &mut McpRoots, request: &Value) -> Option<Value> {
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-pub fn serve_session(
-    mut roots: McpRoots,
+type CancelFlags = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+struct Frame {
+    value: Value,
+    cancellation: Option<(String, Arc<AtomicBool>)>,
+}
+
+fn feed(
     mut input: impl BufRead,
-    mut output: impl Write,
-) -> io::Result<()> {
+    tx: mpsc::SyncSender<io::Result<Option<Frame>>>,
+    flags: CancelFlags,
+) {
     let mut line = Vec::new();
     loop {
         line.clear();
-        if input.read_until(b'\n', &mut line)? == 0 {
-            return Ok(());
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) => return,
+            Err(err) => {
+                let _ = tx.send(Err(err));
+                return;
+            }
+            Ok(_) => {}
         }
-        let frame = std::str::from_utf8(&line).ok().map(trim);
-        if frame == Some("") {
+        let raw = std::str::from_utf8(&line).ok().map(trim);
+        if raw == Some("") {
             continue;
         }
-        let response = match frame.and_then(|text| serde_json::from_str(text).ok()) {
-            Some(request) => handle_request(&mut roots, &request),
-            None => Some(error(&Value::Null, -32700, "Parse error")),
+        let Some(value) = raw.and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
+            if tx.send(Ok(None)).is_err() {
+                return;
+            }
+            continue;
         };
-        if let Some(response) = response {
-            serde_json::to_writer(&mut output, &response)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
+        if value["method"] == "notifications/cancelled" {
+            let id = &value["params"]["requestId"];
+            if !id.is_null()
+                && let Some(flag) = flags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id.to_string())
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+            continue;
+        }
+        let cancellation = (value["method"] == "tools/call"
+            && value["params"]["name"] == "keel_verify"
+            && (value["id"].is_number() || value["id"].is_string()))
+        .then(|| {
+            let id = value["id"].to_string();
+            let flag = Arc::new(AtomicBool::new(false));
+            flags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), flag.clone());
+            (id, flag)
+        });
+        if tx
+            .send(Ok(Some(Frame {
+                value,
+                cancellation,
+            })))
+            .is_err()
+        {
+            return;
         }
     }
+}
+
+fn write_frame(output: &mut impl Write, frame: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *output, frame)?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+
+pub fn serve_session(
+    mut roots: McpRoots,
+    input: impl BufRead + Send + 'static,
+    mut output: impl Write,
+) -> io::Result<()> {
+    let (tx, rx) = mpsc::sync_channel(16);
+    let flags: CancelFlags = Arc::new(Mutex::new(HashMap::new()));
+    let reader_flags = flags.clone();
+    std::thread::Builder::new()
+        .name("keel-mcp-reader".into())
+        .spawn(move || feed(input, tx, reader_flags))?;
+    let mut roots_query = None;
+    let mut roots_generation = 0_u64;
+    let mut refresh_pending = false;
+    for frame in rx {
+        let Some(Frame {
+            value,
+            cancellation,
+        }) = frame?
+        else {
+            write_frame(&mut output, &error(&Value::Null, -32700, "Parse error"))?;
+            continue;
+        };
+        let method = value["method"].as_str();
+        if method == Some("initialize") {
+            roots_query = None;
+            refresh_pending = false;
+        }
+        if matches!(
+            method,
+            Some("notifications/initialized" | "notifications/roots/list_changed")
+        ) && roots.supports_roots()
+        {
+            refresh_pending = true;
+        }
+        if method.is_none() && (value.get("result").is_some() || value.get("error").is_some()) {
+            if roots_query.as_ref() == Some(&value["id"]) {
+                roots_query = None;
+                roots.replace_roots(&value["result"]["roots"]);
+            }
+        } else if let Some(response) = handle_request(
+            &mut roots,
+            &value,
+            cancellation.as_ref().map(|(_, flag)| flag.as_ref()),
+        ) {
+            write_frame(&mut output, &response)?;
+        }
+        if let Some((id, flag)) = cancellation {
+            let mut locked = flags.lock().unwrap_or_else(|e| e.into_inner());
+            if locked
+                .get(&id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &flag))
+            {
+                locked.remove(&id);
+            }
+        }
+        if refresh_pending && roots_query.is_none() {
+            refresh_pending = false;
+            roots_generation += 1;
+            let id = json!(format!("keel/roots/{roots_generation}"));
+            write_frame(
+                &mut output,
+                &json!({"jsonrpc":"2.0", "id":id, "method":"roots/list", "params":{}}),
+            )?;
+            roots_query = Some(id);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

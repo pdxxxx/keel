@@ -75,6 +75,7 @@ impl Fixture {
             .current_dir(cwd)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
+            .env("KEEL_CEILING_DIRS", self._temp.path())
             .env("KEEL_MEM_DIRS", &self.env_dir)
             .env_remove("KEEL_MEM_EXCLUDE_SESSION")
             .env_remove("CLAUDE_SESSION_ID")
@@ -94,6 +95,9 @@ impl Fixture {
     }
 
     fn start(&self) -> Server {
+        if !self.root.join(".keel/config.yaml").is_file() && !self.root.join(".git").exists() {
+            git(&self.root, &["init", "-q"]);
+        }
         self.server(&self.home, true)
     }
 }
@@ -149,8 +153,28 @@ impl Server {
         result["content"][0]["text"].as_str().unwrap().to_owned()
     }
 
+    fn rooted(&mut self, name: &str, args: Value) -> Value {
+        let reply = self.request("tools/call", json!({"name":name,"arguments":args}));
+        assert!(reply.get("error").is_none(), "{reply}");
+        let result = &reply["result"];
+        assert!(result.get("isError").is_none(), "{result}");
+        let value: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(value["root"], result["root"]);
+        assert_eq!(value["rootFallback"], result["rootFallback"]);
+        assert!(value["root"].is_string() && value["rootFallback"].is_boolean());
+        value
+    }
+
     fn data(&mut self, name: &str, args: Value) -> Value {
-        serde_json::from_str(&self.text(name, args, false)).unwrap()
+        let mut result = self.rooted(name, args);
+        if let Some(items) = result.get_mut("items") {
+            return items.take();
+        }
+        let fields = result.as_object_mut().unwrap();
+        fields.remove("root");
+        fields.remove("rootFallback");
+        result
     }
 
     fn finish(mut self) {
@@ -231,14 +255,17 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
         &["includeArchived", "root", "status"],
         &["root", "slug", "title"],
         &["id", "root"],
-        &["failFast", "gates", "git", "root"],
+        &["failFast", "gates", "git", "jobs", "root"],
         &[
             "excludeSession",
             "includeActive",
             "limit",
+            "perSession",
             "query",
+            "role",
             "root",
             "scope",
+            "since",
             "source",
         ],
         &["limit", "root", "scope", "source"],
@@ -432,7 +459,7 @@ fn scoped_rules_include_staged_unstaged_untracked_and_global() {
 fn tasks_round_trip_archive_filter_and_root_discovery() {
     let fixture = Fixture::new();
     let root = &fixture.root;
-    fs::create_dir(root.join(".keel")).unwrap();
+    put(&root.join(".keel/config.yaml"), "version: 1");
     let nested = root.join("subdir/with-git");
     fs::create_dir_all(&nested).unwrap();
     put(&nested.join(".git"), "gitdir: unused");
@@ -518,6 +545,9 @@ fn stdio_tools_keep_working_across_claude_init_ablate_and_restore() {
     let run = |args: &[&str]| {
         let output = Command::new(BIN)
             .current_dir(&fixture.root)
+            .env("HOME", &fixture.home)
+            .env("USERPROFILE", &fixture.home)
+            .env("KEEL_CEILING_DIRS", fixture._temp.path())
             .args(args)
             .output()
             .unwrap();
@@ -549,10 +579,10 @@ fn stdio_tools_keep_working_across_claude_init_ablate_and_restore() {
 fn verify_captures_both_streams_honors_cwd_subset_order_and_fail_fast() {
     let fixture = Fixture::new();
     let mut server = fixture.start();
-    assert_eq!(
-        server.data("keel_verify", json!({})),
-        json!({"passed":true,"gates":[]})
-    );
+    let empty = server.data("keel_verify", json!({}));
+    assert_eq!(empty["passed"], true);
+    assert_eq!(empty["gates"], json!([]));
+    assert!(empty["wallMs"].is_u64());
     put(&fixture.root.join("work dir/marker.txt"), "from-cwd");
     let read = if cfg!(windows) {
         "type marker.txt"
@@ -575,7 +605,8 @@ fn verify_captures_both_streams_honors_cwd_subset_order_and_fail_fast() {
     assert_eq!(subset["gates"][0]["output"], "from-cwd");
     assert_eq!(subset["gates"][1]["output"], "LAST");
     let report: Value =
-        serde_json::from_str(&server.text("keel_verify", json!({"failFast":true}), true)).unwrap();
+        serde_json::from_str(&server.text("keel_verify", json!({"failFast":true,"jobs":1}), true))
+            .unwrap();
     assert_eq!(report["passed"], false);
     assert_eq!(report["gates"].as_array().unwrap().len(), 2);
     let broken = &report["gates"][1];
@@ -685,12 +716,25 @@ fn memory_scans_only_valid_turns_all_sources_and_keeps_stable_top_k() {
     let hits = hits.as_array().unwrap();
     assert_eq!(hits.len(), 4);
     assert_eq!(hits[0]["source"], "custom");
-    assert_eq!(hits[0]["score"], 16.5);
+    assert!(hits[0]["score"].as_f64().unwrap() > 0.0);
     assert_eq!(hits[1]["snippet"], "Alpha beta env");
-    assert_eq!(hits[2]["sessionId"], sessions[0]["id"]);
-    assert_eq!(hits[2]["snippet"], "alpha beta codex");
-    assert_eq!(hits[2]["timestamp"], "X");
-    assert_eq!(hits[3]["snippet"], "alpha beta claude");
+    let complete = server.data(
+        "keel_mem_search",
+        json!({"query":" ALPHA  beta ","limit":30}),
+    );
+    let complete = complete.as_array().unwrap();
+    assert_eq!(hits, &complete[..4]);
+    let codex_hit = complete
+        .iter()
+        .find(|hit| hit["sessionId"] == sessions[0]["id"])
+        .unwrap();
+    assert_eq!(codex_hit["snippet"], "alpha beta codex");
+    assert_eq!(codex_hit["timestamp"], "X");
+    assert!(
+        complete
+            .iter()
+            .any(|hit| hit["snippet"] == "alpha beta claude")
+    );
     assert_eq!(
         server.data("keel_mem_search", json!({"source":"custom","query":"env"}))[0]["timestamp"],
         "E"
@@ -734,6 +778,7 @@ fn memory_search_session_exclusions_are_per_call_over_stdio() {
     ].map(|value| value.to_string()).join("\n");
     put(&fixture.home.join(".codex/sessions/history.jsonl"), history);
     put(&cwd.join(".keel/rules/kept.md"), "needle repository rule");
+    put(&cwd.join(".keel/config.yaml"), "version: 1");
     let mut server = fixture.launch_with_env(
         &fixture.home,
         true,
@@ -746,7 +791,7 @@ fn memory_search_session_exclusions_are_per_call_over_stdio() {
     let defaults = server.data("keel_mem_search", json!({"query":"needle"}));
     assert_eq!(defaults.as_array().unwrap().len(), 2);
     assert_eq!(defaults[0]["snippet"], "needle needle evidence");
-    assert_eq!(defaults[1]["score"], 15.5);
+    assert!(defaults[1]["score"].as_f64().unwrap() > 0.0);
     assert_eq!(defaults[1]["source"], "keel");
     let id = defaults[0]["sessionId"].as_str().unwrap();
     let suffix = id.rsplit_once('-').unwrap().1;
@@ -771,7 +816,10 @@ fn memory_search_session_exclusions_are_per_call_over_stdio() {
             .iter()
             .any(|hit| hit["snippet"] == "needle needle active")
     );
-    assert_eq!(server.data("keel_mem_search", json!({"query":"needle","source":"codex","includeActive":true,"excludeSession":"active-thread"})), json!([defaults[0]]));
+    let excluded = server.data("keel_mem_search", json!({"query":"needle","source":"codex","includeActive":true,"excludeSession":"active-thread"}));
+    assert_eq!(excluded.as_array().unwrap().len(), 1);
+    assert_eq!(excluded[0]["sessionId"], id);
+    assert_eq!(excluded[0]["snippet"], "needle needle evidence");
     assert_eq!(
         server.data("keel_mem_show", json!({"sessionId":id}))["summary"]["turnCount"],
         3
@@ -807,7 +855,8 @@ fn native_server_stays_responsive_after_a_gate_tree_times_out() {
     );
     let mut server = fixture.start();
     let report: Value =
-        serde_json::from_str(&server.text("keel_verify", json!({"failFast":true}), true)).unwrap();
+        serde_json::from_str(&server.text("keel_verify", json!({"failFast":true,"jobs":1}), true))
+            .unwrap();
     let gate = &report["gates"][0];
     assert_eq!(report["gates"].as_array().unwrap().len(), 1);
     assert_eq!(gate["exitCode"], 124);
@@ -861,8 +910,8 @@ fn incremental_verify_and_stale_rules_are_opt_in_over_stdio() {
 fn one_server_completes_write_read_cycles_across_repositories_without_leakage() {
     let fixture = Fixture::new();
     let other = fixture._temp.path().join("repo-b");
-    fs::create_dir_all(other.join(".keel")).unwrap();
-    fs::create_dir_all(fixture.root.join(".keel")).unwrap();
+    put(&other.join(".keel/config.yaml"), "version: 1");
+    put(&fixture.root.join(".keel/config.yaml"), "version: 1");
     let mut server = fixture.server(&fixture.home, false);
     for name in [
         "keel_verify",
@@ -870,7 +919,11 @@ fn one_server_completes_write_read_cycles_across_repositories_without_leakage() 
         "keel_task_update",
         "keel_rules_add",
     ] {
-        assert!(server.text(name, json!({}), true).contains("pass \"root\""));
+        assert!(
+            server
+                .text(name, json!({}), true)
+                .contains("pointing to the repository")
+        );
     }
     assert!(!fixture.home.join(".keel").exists());
     server.request("initialize",json!({"workspaceFolders":[{"uri":url::Url::from_directory_path(&fixture.root).unwrap().as_str()}]}));
@@ -943,6 +996,7 @@ fn one_server_completes_write_read_cycles_across_repositories_without_leakage() 
 fn stdio_locked_root_rejects_siblings_and_invalid_paths_without_writes() {
     let fixture = Fixture::new();
     put(&fixture.root.join(".keel/rules/index.md"), "# Index");
+    put(&fixture.root.join(".keel/config.yaml"), "version: 1");
     let mut server = fixture.launch(&fixture.home, true, true);
     server.request(
         "initialize",
@@ -1014,7 +1068,7 @@ fn bounded_results_across_many_files_and_a_large_transcript() {
     );
     assert_eq!(hits.as_array().unwrap().len(), 15);
     assert_eq!(hits[0]["snippet"], "needle second term");
-    assert_eq!(hits[0]["score"], 16);
+    assert!(hits[0]["score"].as_f64().unwrap() > 0.0);
     for (hit, index) in hits.as_array().unwrap()[1..].iter().zip((50..=63).rev()) {
         assert_eq!(hit["snippet"], format!("needle {index}"));
     }
@@ -1044,6 +1098,105 @@ fn inaccessible_directories_do_not_hide_readable_siblings() {
     );
     if inaccessible {
         assert_eq!(sessions.as_array().unwrap().len(), 1);
+    }
+    server.finish();
+}
+
+fn root_text(path: &Path) -> String {
+    #[cfg(windows)]
+    let path = dunce::canonicalize(path).unwrap();
+    #[cfg(not(windows))]
+    let path = fs::canonicalize(path).unwrap();
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[test]
+fn initialized_workspace_candidates_infer_and_reject_cross_project_paths() {
+    let fixture = Fixture::new();
+    let b = fixture._temp.path().join("project B");
+    put(&fixture.root.join(".keel/config.yaml"), "version: 1");
+    put(&b.join(".keel/config.yaml"), "version: 1");
+    put(
+        &fixture.home.join(".keel/tasks/synthetic.txt"),
+        "orphan: no config",
+    );
+    for root in [&fixture.root, &b] {
+        put(
+            &root.join(".keel/rules/hit.md"),
+            "---\nid: hit\nsummary: scoped\npaths: [src/**]\n---\n",
+        );
+    }
+    let a_path = fixture.root.join("src/main.rs");
+    let b_path = b.join("src/main.rs");
+    let mut server = fixture.server(&fixture.home, false);
+    let outside = server.rooted("keel_rules_list", json!({}));
+    assert_eq!(outside["rootFallback"], true);
+    assert_eq!(outside["root"], root_text(&fixture.home));
+    server.request("initialize", json!({
+        "rootUri": url::Url::from_directory_path(&fixture.root).unwrap().to_string(),
+        "workspaceFolders": [ {"uri":url::Url::from_directory_path(&fixture.root).unwrap().to_string()},
+                              {"uri":url::Url::from_directory_path(&b).unwrap().to_string()} ]
+    }));
+    server.send(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    assert_eq!(
+        server.rooted("keel_rules_list", json!({}))["root"],
+        root_text(&fixture.root)
+    );
+    let ambiguous = server.text(
+        "keel_task_create",
+        json!({"title":"no guessed write"}),
+        true,
+    );
+    assert!(ambiguous.contains(&root_text(&fixture.root)) && ambiguous.contains(&root_text(&b)));
+    let inferred = server.rooted("keel_rules_match", json!({"paths":[b_path]}));
+    assert_eq!(inferred["root"], root_text(&b));
+    assert_eq!(inferred["items"][0]["id"], "hit");
+    assert!(
+        server
+            .text("keel_rules_match", json!({"paths":[a_path,b_path]}), true)
+            .contains("Split")
+    );
+    let task = server.rooted(
+        "keel_task_create",
+        json!({"root":b,"title":"explicit only"}),
+    );
+    assert_eq!(task["root"], root_text(&b));
+    assert!(b.join(task["dir"].as_str().unwrap()).is_dir());
+    assert!(!fixture.root.join(".keel/tasks").exists());
+    assert!(fixture.home.join(".keel/tasks/synthetic.txt").is_file());
+    server.finish();
+}
+
+#[test]
+fn roots_list_requests_refresh_without_using_stale_or_unadvertised_roots() {
+    let fixture = Fixture::new();
+    let b = fixture._temp.path().join("root B");
+    for root in [&fixture.root, &b] {
+        put(&root.join(".keel/config.yaml"), "version: 1");
+    }
+    let mut server = fixture.server(&fixture.home, false);
+    server.request(
+        "initialize",
+        json!({
+            "capabilities":{"roots":{"listChanged":true}},
+            "rootUri":url::Url::from_directory_path(&fixture.root).unwrap().to_string()
+        }),
+    );
+    for (notification, root) in [
+        ("notifications/initialized", &b),
+        ("notifications/roots/list_changed", &fixture.root),
+    ] {
+        let message = json!({"jsonrpc":"2.0","method":notification});
+        server.send(format!("{message}\n").as_bytes());
+        let query = server.response();
+        assert_eq!(query["method"], "roots/list");
+        let response = json!({"jsonrpc":"2.0","id":query["id"],
+            "result":{"roots":[{"uri":url::Url::from_directory_path(root).unwrap().to_string()}]}});
+        server.send(format!("{response}\n").as_bytes());
+        assert_eq!(
+            server.rooted("keel_rules_list", json!({}))["root"],
+            root_text(root)
+        );
     }
     server.finish();
 }

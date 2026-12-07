@@ -76,7 +76,7 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 
 ## 命令一览
 
-全局选项：`-C, --root <PATH>` 与 `--json`。
+全局选项：`-C, --root <PATH>` 与 `--json`。除 `init` 外，写操作必须确认 `.keel/config.yaml` 或 `.git` 仓库标记。JSON 返回 `root` 与 `rootFallback`，原裸数组放入 `items`。
 
 | 命令 | 说明 |
 | --- | --- |
@@ -85,14 +85,14 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 | `keel doctor` | 严格检查 `.keel/config.yaml`、`AGENTS.md` 和 `CLAUDE.md` 的托管标记、`git` 及过期规则。 |
 | `keel rules` | `list`、`match [paths...] [--git \| --staged \| --base <ref>]`、`add <id>`、`check [--stale \| --strict]`。 |
 | `keel task` | `create`、`list`、`show`、`done`、`reopen`、`archive`。任务 ID 用当天日期替换 slug 自带的日期前缀；`done` 提示补门禁或规则，有交集时列出 Git 热点。 |
-| `keel verify` | 运行 `.keel/config.yaml` 中的门禁（支持 `--gate`、`--git`、`--staged`、`--base <ref>`、`--fail-fast`），自带超时强杀与输出截断。 |
+| `keel verify` | 运行 `.keel/config.yaml` 中的门禁（支持 `--gate`、`--git`、`--staged`、`--base <ref>`、`--jobs N\|auto`、`--fail-fast`），自带超时强杀与输出截断。 |
 | `keel hotspots` | 按近期改动与 bugfix 频率列出高风险现存文件（`--commits`、`--limit`）。 |
 | `keel mem` | `sources`、`sessions`、`search`、`show`（支持 `--scope project \| all`），跨 `.keel/`、Claude Code、Codex、OpenCode、Antigravity、Gemini 与自定义目录流式检索。 |
 | `keel migrate` | `scan`、`plan`、`cleanup [--dry-run]`、`rollback`，由外部 SHA-256 快照保护。 |
 | `keel ablate` / `restore` | 临时移出 Keel 文件及两份入口文件里的托管块，随后逐字节恢复。 |
 | `keel mcp` | 启动 stdio MCP 服务（13 个工具，支持按次 `root` 切换多仓库与 `--lock-root`）。 |
 
-`keel mem search` 每个会话只返回得分最高的一条；`--scope all` 给所有本仓库命中统一加权。查 `.keel/` 下的任务和规则用 `--source keel`，无效来源会报错。检索会跳过命令回显，并根据 `KEEL_MEM_EXCLUDE_SESSION`、`CLAUDE_SESSION_ID`、`CODEX_THREAD_ID` 排除当前会话。用 `--include-active` 关闭自动排除，用可重复的 `--exclude-session <ID>` 手动排除。查看会话原文用 `keel mem show <ID>`。
+`keel mem search` 支持中英文词边界、标识符和引号短语，默认每会话返回一条，可用 `--per-session`、`--since`、`--role` 调整；`--scope all` 给所有本仓库命中统一加权。查 `.keel/` 下的任务和规则用 `--source keel`，无效来源会报错。检索会跳过命令回显，并根据 `KEEL_MEM_EXCLUDE_SESSION`、`CLAUDE_SESSION_ID`、`CODEX_THREAD_ID` 排除当前会话。用 `--include-active` 关闭自动排除，用可重复的 `--exclude-session <ID>` 手动排除。查看会话原文用 `keel mem show <ID>`。
 
 ## MCP 接入
 
