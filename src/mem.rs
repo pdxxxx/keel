@@ -2393,10 +2393,13 @@ mod tests {
     #[test]
     fn aliases_resolve_locally_and_remain_fenced() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("parent/actual project");
+        // Anchor the intentional links below a physical parent. macOS temp paths
+        // may already pass through the system /var -> /private/var alias.
+        let base = crate::paths::canonicalize(temp.path()).unwrap();
+        let root = base.join("parent/actual project");
         let parent = root.parent().unwrap();
         fs::create_dir_all(root.join("src")).unwrap();
-        let alias_parent = temp.path().join("alias_parent");
+        let alias_parent = base.join("alias_parent");
         let alias_root = parent.join("different_name");
         #[cfg(unix)]
         let link = |from: &Path, to: &Path| std::os::unix::fs::symlink(from, to).unwrap();
@@ -2457,8 +2460,11 @@ mod tests {
     #[test]
     fn real_worktree_group_adds_only_transcript_roots_and_respects_lock() {
         let temp = tempfile::tempdir().unwrap();
-        let primary = temp.path().join("primary");
-        let sibling = temp.path().join("sibling with spaces");
+        // Model transcripts written from the physical worktree roots. macOS
+        // may spell the temp directory via a system symlink.
+        let base = crate::paths::canonicalize(temp.path()).unwrap();
+        let primary = base.join("primary");
+        let sibling = base.join("sibling with spaces");
         fs::create_dir(&primary).unwrap();
         let git = |args: &[&str]| {
             let result = std::process::Command::new("git")
