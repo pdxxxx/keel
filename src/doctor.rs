@@ -41,6 +41,18 @@ pub(crate) fn check_from(root: &Path, start: &Path) -> Health {
         }
         Err(err) => report.errors.push(format!(".keel/config.yaml: {err}")),
     }
+    if config::local_present(root).unwrap_or(false)
+        && Command::new("git")
+            .current_dir(root)
+            .args(["check-ignore", "-q", "--", config::LOCAL_PATH])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.code() == Some(1))
+    {
+        report.warnings.push("Local configuration is not ignored; add .keel/config.local.yaml to .gitignore to keep its settings private.".into());
+    }
     for (file, required) in [("AGENTS.md", true), ("CLAUDE.md", false)] {
         let path = root.join(file);
         if !required && !path.is_file() {
@@ -81,6 +93,20 @@ pub(crate) fn check_from(root: &Path, start: &Path) -> Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_warns_about_unignored_local_config_in_git() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        assert!(Command::new("git").current_dir(root).args(["init", "-q"])
+            .status().unwrap().success());
+        fs::create_dir(root.join(".keel")).unwrap();
+        fs::write(root.join(".keel/config.yaml"), "version: 1").unwrap();
+        fs::write(root.join(config::LOCAL_PATH), "verify: {jobs: 1}").unwrap();
+        assert!(check_from(root, root).warnings.iter().any(|warning| warning.contains("Local configuration is not ignored")));
+        fs::write(root.join(".gitignore"), "/.keel/config.local.yaml\n").unwrap();
+        assert!(!check_from(root, root).warnings.iter().any(|warning| warning.contains("Local configuration is not ignored")));
+    }
 
     #[test]
     fn doctor_reports_an_orphan_marker_without_removing_it() {

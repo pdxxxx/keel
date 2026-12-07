@@ -1,6 +1,7 @@
 use crate::paths::{posix, trim};
 use anyhow::{Result, ensure};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::{fs, io};
 use std::path::Path;
 use std::{num::NonZeroUsize, str::FromStr};
 use yaml_serde::Value;
@@ -63,6 +64,8 @@ pub(crate) struct Gate {
     pub max_output_chars: usize,
     pub serial: bool,
     pub group: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub os: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +162,115 @@ impl Schema {
     }
 }
 
+pub(crate) const LOCAL_NAME: &str = "config.local.yaml";
+pub(crate) const LOCAL_PATH: &str = ".keel/config.local.yaml";
+
+fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => anyhow::bail!("cannot inspect local configuration ({:?})", error.kind()),
+    }
+}
+
+pub(crate) fn local_present(root: &Path) -> Result<bool> {
+    let Some(parent) = optional_metadata(&root.join(".keel"))? else { return Ok(false) };
+    ensure!(parent.is_dir() && !crate::paths::linked_entry(&parent), "expected a real .keel directory, not a link");
+    let Some(file) = optional_metadata(&root.join(LOCAL_PATH))? else { return Ok(false) };
+    ensure!(file.is_file() && !crate::paths::linked_entry(&file), "expected a regular local configuration file, not a link");
+    Ok(true)
+}
+
+fn apply_local(root: &Path, config: &mut Config, errors: &mut Vec<String>) {
+    let data = (|| -> Result<Option<Value>> {
+        if !local_present(root)? { return Ok(None); }
+        let raw = fs::read_to_string(root.join(LOCAL_PATH))
+            .map_err(|error| anyhow::anyhow!("cannot read regular file ({:?})", error.kind()))?;
+        yaml_serde::from_str(&raw).map(Some).map_err(|_| anyhow::anyhow!("invalid YAML"))
+    })();
+    let data = match data {
+        Ok(Some(data)) => data,
+        Ok(None) => return,
+        Err(error) => {
+            errors.push(format!("config.local.yaml: {error}"));
+            return;
+        }
+    };
+    let mut schema = Schema::default();
+    if schema.object(&data, "config", &["repos", "verify", "memory"]) {
+        let mut names = HashSet::new();
+        for (index, item) in schema.array(&data, "repos", "config").iter().enumerate() {
+            let field = format!("config.repos[{index}]");
+            if !schema.object(item, &field, &["name", "path"]) { continue; }
+            let name = schema.text(item, "name", &field);
+            let path = schema.text(item, "path", &field);
+            if !name.is_empty() && !names.insert(name.clone()) {
+                schema.errors.push(format!("{field}.name: duplicate repository alias"));
+            }
+            if let Some(existing) = config.repos.iter_mut().find(|item| item.name == name) {
+                existing.path = path;
+            } else {
+                config.repos.push(RepoLink { name, path });
+            }
+        }
+        if let Some(verify) = data.get("verify")
+            && schema.object(verify, "verify", &["jobs"])
+            && let Some(value) = verify.get("jobs")
+        {
+            match value {
+                Value::String(mode) if mode == "auto" => config.jobs = Jobs::Auto,
+                value => match value.as_u64().and_then(|n| usize::try_from(n).ok()).and_then(NonZeroUsize::new) {
+                    Some(n) => config.jobs = Jobs::Fixed(n),
+                    None => schema.errors.push("verify.jobs: expected auto or a positive integer".into()),
+                },
+            }
+        }
+        if let Some(memory) = data.get("memory")
+            && schema.object(memory, "memory", &["sources"])
+        {
+            config.sources.extend(schema.strings(memory, "sources", "memory"));
+            let mut seen = HashSet::new();
+            config.sources.retain(|source| {
+                let path = Path::new(source);
+                let normalized = crate::paths::resolve(root, path).unwrap_or_else(|_| path.to_owned());
+                seen.insert(normalized)
+            });
+        }
+    }
+    errors.extend(schema.errors.into_iter().map(|error| format!("config.local.yaml: {error}")));
+}
+
+fn gate_env(gate: &Value, path: &str, schema: &mut Schema) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let Some(value) = gate.get("env") else { return env };
+    let Some(map) = value.as_mapping() else {
+        schema.errors.push(format!("{path}.env: expected a mapping"));
+        return env;
+    };
+    for (index, (key, value)) in map.iter().enumerate() {
+        let key = key.as_str().filter(|s| !s.is_empty() && !s.contains(['=', '\0']));
+        let value = value.as_str().filter(|s| !s.contains('\0'));
+        if let (Some(key), Some(value)) = (key, value) {
+            env.insert(key.to_owned(), value.to_owned());
+        } else {
+            schema.errors.push(format!("{path}.env[{index}]: expected a non-empty string key without '=' or NUL, and a string value without NUL"));
+        }
+    }
+    env
+}
+
+fn gate_os(gate: &Value, path: &str, schema: &mut Schema) -> Option<Vec<String>> {
+    gate.get("os")?;
+    let mut platforms = Vec::new();
+    for (index, value) in schema.array(gate, "os", path).iter().enumerate() {
+        match value.as_str() {
+            Some(os @ ("windows" | "macos" | "linux" | "unix")) => platforms.push(os.to_owned()),
+            _ => schema.errors.push(format!("{path}.os[{index}]: expected windows, macos, linux, or unix")),
+        }
+    }
+    Some(platforms)
+}
+
 pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
     let raw = std::fs::read_to_string(root.join(".keel/config.yaml"))?;
     let data: Value = yaml_serde::from_str(&raw)?;
@@ -206,6 +318,8 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
                     "maxOutputChars",
                     "serial",
                     "group",
+                    "env",
+                    "os",
                 ],
             ) {
                 continue;
@@ -230,6 +344,8 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
                 name,
                 serial,
                 group: item.get("group").map(|_| schema.text(item, "group", &path)),
+                env: gate_env(item, &path, &mut schema),
+                os: gate_os(item, &path, &mut schema),
                 command: schema.text(item, "command", &path),
                 cwd: item.get("cwd").map(|_| schema.text(item, "cwd", &path)),
                 paths: schema
@@ -262,6 +378,7 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
         }
         config.repos.push(RepoLink { name, path });
     }
+    apply_local(root, &mut config, &mut schema.errors);
     Ok((config, schema.errors))
 }
 
@@ -335,6 +452,63 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("duplicate repository alias"))
         );
+    }
+
+    #[test]
+    fn local_config_merges_only_supported_values_and_preserves_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".keel")).unwrap();
+        fs::write(root.join(".keel/config.yaml"), "repos: [{name: api, path: ../api}, {name: sdk, path: ../sdk}]\nverify: {jobs: 1, gates: [{name: check, command: echo}]}\nmemory: {sources: [docs, shared]}").unwrap();
+        fs::write(root.join(LOCAL_PATH), "repos: [{name: api, path: ../local-api}, {name: extra, path: ../extra}]\nverify: {jobs: auto}\nmemory: {sources: [shared, './docs', private, private]}").unwrap();
+        let config = load(root).unwrap();
+        assert_eq!(config.jobs, Jobs::Auto);
+        assert_eq!(config.gates.len(), 1);
+        assert_eq!(config.sources, ["docs", "shared", "private"]);
+        assert_eq!(
+            config.repos.iter().map(|link| (link.name.as_str(), link.path.as_str())).collect::<Vec<_>>(),
+            [("api", "../local-api"), ("sdk", "../sdk"), ("extra", "../extra")]
+        );
+
+        fs::write(root.join(LOCAL_PATH), "version: 1\nverify: {jobs: 0, gates: []}\nmemory: {sources: false}\nrepos: [{name: duplicate, path: first}, {name: duplicate, path: second}]").unwrap();
+        let errors = inspect(root).unwrap().1;
+        assert_eq!(errors.len(), 5, "{errors:?}");
+        assert!(errors.iter().all(|error| error.starts_with("config.local.yaml:")));
+        assert!(load(root).is_err());
+    }
+
+    #[test]
+    fn platform_and_environment_gate_schema_are_strict_and_redacted() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".keel")).unwrap();
+        let file = root.join(".keel/config.yaml");
+        fs::write(&file, "verify: {gates: [{name: gate, command: echo, env: {ONE: word, EMPTY: ''}, os: [unix, windows]}]}").unwrap();
+        let config = load(root).unwrap();
+        assert_eq!(config.gates[0].env["ONE"], "word");
+        assert_eq!(config.gates[0].env["EMPTY"], "");
+        assert_eq!(config.gates[0].os.as_deref().unwrap(), ["unix", "windows"]);
+        fs::write(&file, "verify: {gates: [{name: gate, command: echo, env: {'A=B': private, GOOD: 12}, os: [plan9, false]}]}").unwrap();
+        let errors = inspect(root).unwrap().1;
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        assert!(!errors.join(" ").contains("private"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_configuration_link_is_refused_without_reading_the_link_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".keel")).unwrap();
+        fs::write(root.join(".keel/config.yaml"), "version: 1").unwrap();
+        let other = root.join("other");
+        fs::write(&other, "not YAML: : redacted").unwrap();
+        std::os::unix::fs::symlink(&other, root.join(LOCAL_PATH)).unwrap();
+        let errors = inspect(root).unwrap().1;
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("config.local.yaml:"));
+        assert!(errors[0].contains("not a link"));
+        assert!(!errors[0].contains("redacted"));
     }
 
     #[test]

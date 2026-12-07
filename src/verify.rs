@@ -243,6 +243,7 @@ fn execute(
     let mut command = shell(&gate.command);
     command
         .current_dir(cwd)
+        .envs(&gate.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -358,6 +359,15 @@ pub(crate) fn run(
     let mut selected = Vec::new();
     for gate in config.gates {
         if !requested.is_empty() && !requested.contains(&gate.name.as_str()) {
+            continue;
+        }
+        if gate.os.as_ref().is_some_and(|platforms| {
+            !platforms.iter().any(|os| {
+                os == std::env::consts::OS
+                    || (os == "unix" && matches!(std::env::consts::OS, "linux" | "macos"))
+            })
+        }) {
+            skipped.get_or_insert_with(Vec::new).push(gate.name);
             continue;
         }
         if let (Some(paths), Some(skipped)) = (&changes, &mut skipped)

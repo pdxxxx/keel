@@ -1,14 +1,42 @@
 use crate::{
-    init,
+    config, init,
     snapshot::{self, Operation, Plan, safe_path},
 };
-use anyhow::Result;
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-use std::{fs, path::Path};
+use std::{fs, io, path::Path};
 
 pub(crate) fn run(root: &Path, state: Option<&Path>, dry_run: bool) -> Result<Value> {
     let mut plan = Plan::default();
-    plan.tree(root, ".keel")?;
+    let keel = safe_path(root, ".keel")?;
+    match fs::symlink_metadata(keel.join(config::LOCAL_NAME)) {
+        Ok(_) => {
+            // Local settings are private: leave the file and its parent in place,
+            // without following links or copying anything into the snapshot.
+            for entry in fs::read_dir(&keel)? {
+                let entry = entry?;
+                let filename = entry.file_name();
+                let filename = filename.to_str().context("Cannot snapshot a non-UTF-8 filename without changing it")?;
+                if filename.eq_ignore_ascii_case(config::LOCAL_NAME) {
+                    continue;
+                }
+                ensure!(!filename.contains('\\'), "Cannot represent a backslash in snapshot filename");
+                let name = format!(".keel/{filename}");
+                safe_path(root, &name)?;
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    plan.tree(root, &name)?;
+                } else if kind.is_file() {
+                    plan.remove(&name);
+                } else {
+                    bail!("Unsupported entry in snapshot tree: {name}");
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => plan.tree(root, ".keel")?,
+        Err(error) => return Err(error.into()),
+    }
+
     let skills = safe_path(root, ".agents/skills")?;
     if skills.try_exists()? {
         for dir in fs::read_dir(skills)? {
