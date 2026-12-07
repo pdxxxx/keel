@@ -1,13 +1,13 @@
 # Changelog
 
-## Unreleased
+## 3.0.0 - 2026-12-07
 
 - Ctrl-C exits the MCP process after cleaning up active gates; cancelling a request still leaves subsequent requests usable.
 - Memory snippets merge overlapping and adjacent highlights, report Unicode scalar offsets, and match phrases case-insensitively in mixed-language snippets.
-
 - MCP tool results report repository information in the standard `_meta` object, not in custom top-level fields. JSON text payloads are unchanged.
-
-## 3.0.0 - 2026-12-07
+- Added general repository selection: optional config links, repeatable `--repo`, and path inference; one-hop expansion, canonical deduplication, skipped partial checkouts, and lock-root enforcement.
+- Linked any number of repositories to a single task contract, with cross-repository task lookup and task-driven verification. Rule matching groups absolute paths and evaluates each repository's Git changes independently.
+- Added cross-workspace transcript ownership using structured metadata and tool inputs, and `--scope linked` for memory across selected repositories.
 
 - **Breaking:** Machine output includes `root` and `rootFallback`; former top-level arrays are under `items`. Writes and verification now require a valid repository marker; ambiguous workspaces require an explicit root.
 - MCP supports multi-workspace root refresh, memory adds mixed-language ranking and filters, and gates add bounded parallelism, cancellation, and timing.
