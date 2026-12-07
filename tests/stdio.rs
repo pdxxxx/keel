@@ -34,9 +34,14 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("sample repo");
-        let home = temp.path().join("fake home");
-        let env_dir = temp.path().join("extra env notes");
+        // Use a consistent physical path spelling in synthetic transcripts and root requests.
+        #[cfg(windows)]
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        #[cfg(not(windows))]
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("sample repo");
+        let home = base.join("fake home");
+        let env_dir = base.join("extra env notes");
         for path in [&root, &home, &env_dir] {
             fs::create_dir(path).unwrap();
         }
@@ -591,7 +596,7 @@ fn stdio_tools_keep_working_across_claude_init_ablate_and_restore() {
     assert!(claude.is_file());
     let before = server.data("keel_rules_list", json!({}));
     let task = server.data("keel_task_create", json!({"title":"Claude entry test"}));
-    let state = fixture._temp.path().join("state");
+    let state = fixture.root.parent().unwrap().join("state");
     let state = state.to_str().unwrap();
     run(&["ablate", "--state-dir", state]);
     assert!(!claude.exists());

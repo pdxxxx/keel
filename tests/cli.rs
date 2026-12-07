@@ -17,9 +17,15 @@ struct Repo {
 impl Repo {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("repo 文");
-        let home = temp.path().join("home");
-        let state = temp.path().join("state");
+        // Transcript fixtures model hosts reporting canonical workspace paths.
+        // Hosted Windows uses an 8.3 spelling for TEMP; macOS may use /var.
+        #[cfg(windows)]
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        #[cfg(not(windows))]
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("repo 文");
+        let home = base.join("home");
+        let state = base.join("state");
         fs::create_dir(&home).unwrap();
         fs::create_dir(&root).unwrap();
         Self {
@@ -1102,7 +1108,7 @@ fn snapshot_refuses_unrepresentable_filenames_instead_of_backup_under_an_alias()
     #[cfg(not(target_os = "macos"))]
     names.push(std::ffi::OsString::from_vec(vec![255, b'x']));
     for name in names {
-        let path = repo.root.join(".trellis").join(name);
+        let path = repo.root.join(".trellis").join(&name);
         put(&path, "separate");
         let error = repo.fail(&["migrate", "cleanup", "--state-dir", repo.st()]);
         let expected = if name.to_str().is_some() {
