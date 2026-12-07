@@ -213,9 +213,21 @@ pub(crate) fn install_interrupt_handler() -> io::Result<InterruptGuard> {
     Ok(InterruptGuard {})
 }
 
+pub(crate) fn is_interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn check_interrupted() -> io::Result<()> {
+    if is_interrupted() {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        Ok(())
+    }
+}
+
 fn cancelled(local: &AtomicBool, external: Option<&AtomicBool>) -> bool {
     local.load(Ordering::Acquire)
-        || INTERRUPTED.load(Ordering::Relaxed)
+        || is_interrupted()
         || external.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 

@@ -10,7 +10,7 @@ The root precedence is per-call `arguments.root`, startup `--root`, absolute rul
 
 Reads can choose the first of several candidates and report the choice; writes list the candidates and require an explicit root. Split paths that resolve to different repositories into separate calls. Discovery recognizes `.keel/config.yaml` or `.git`, stops at HOME, filesystem root, and `KEEL_CEILING_DIRS`, and never authorizes a write from a bare `.keel/`. `--lock-root` still fences every resolved result.
 
-Tool JSON carries `root` and `rootFallback`; former arrays are in `items`. Tool errors without a resolved root do not claim a project was used. Cancel verification with `notifications/cancelled`; only the gate process trees started for that verification are stopped.
+The tool's JSON text payload retains `root` and `rootFallback`; former arrays are in `items`. The outer MCP tool result exposes those fields only inside its standard `_meta` object (for example, `"_meta": {"root": "/path/to/project", "rootFallback": false}`). If root resolution fails, the tool error returns `"_meta": {"root": null}`. Cancel verification with `notifications/cancelled`; only the gate process trees started for that verification are stopped.
 
 ## Exposed tools (13)
 

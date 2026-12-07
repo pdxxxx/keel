@@ -142,8 +142,10 @@ fn rooted_call(
         }
         Err(err) => text(err.to_string(), true),
     };
-    result["root"] = json!(paths::display(&selection.path));
-    result["rootFallback"] = json!(selection.fallback);
+    result["_meta"] = json!({
+        "root": paths::display(&selection.path),
+        "rootFallback": selection.fallback,
+    });
     result
 }
 
@@ -336,7 +338,7 @@ fn handle_request(
             let args = &params["arguments"];
             if args.get("root").is_some_and(|raw| !raw.is_string()) {
                 let mut result = text(format!("Invalid root directory: {}", args["root"]), true);
-                result["root"] = Value::Null;
+                result["_meta"] = json!({"root": null});
                 result
             } else {
                 let match_paths = if name == "keel_rules_match" {
@@ -348,7 +350,7 @@ fn handle_request(
                     Ok(selection) => rooted_call(&selection, name, args, cancel),
                     Err(err) => {
                         let mut result = text(err.to_string(), true);
-                        result["root"] = Value::Null;
+                        result["_meta"] = json!({"root": null});
                         result
                     }
                 }
@@ -448,7 +450,15 @@ pub fn serve_session(
     let mut roots_query = None;
     let mut roots_generation = 0_u64;
     let mut refresh_pending = false;
-    for frame in rx {
+    loop {
+        verify::check_interrupted()?;
+        let frame = rx.recv_timeout(std::time::Duration::from_millis(25));
+        verify::check_interrupted()?;
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let Some(Frame {
             value,
             cancellation,
@@ -479,6 +489,10 @@ pub fn serve_session(
             &value,
             cancellation.as_ref().map(|(_, flag)| flag.as_ref()),
         ) {
+            // A running verify has now joined its gates. Process interrupts
+            // shut down the server; normal per-request cancellation still
+            // returns the tool result and leaves the session usable.
+            verify::check_interrupted()?;
             write_frame(&mut output, &response)?;
         }
         if let Some((id, flag)) = cancellation {
@@ -490,6 +504,7 @@ pub fn serve_session(
                 locked.remove(&id);
             }
         }
+        verify::check_interrupted()?;
         if refresh_pending && roots_query.is_none() {
             refresh_pending = false;
             roots_generation += 1;

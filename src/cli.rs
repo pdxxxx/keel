@@ -466,7 +466,9 @@ pub(crate) fn run() -> Result<()> {
                 selection.mode(),
                 *jobs,
                 None,
-            )?;
+            );
+            verify::check_interrupted()?;
+            let report = report?;
             cli.print(&report)?;
             ensure!(report.passed, "Verification failed");
             Ok(())

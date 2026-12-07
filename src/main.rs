@@ -23,6 +23,13 @@ fn main() -> ExitCode {
         Err(error)
             if error
                 .downcast_ref::<io::Error>()
+                .is_some_and(|err| err.kind() == io::ErrorKind::Interrupted) =>
+        {
+            ExitCode::from(130)
+        }
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
                 .is_some_and(|err| err.kind() == io::ErrorKind::BrokenPipe) =>
         {
             ExitCode::SUCCESS

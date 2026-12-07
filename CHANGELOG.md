@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Ctrl-C exits the MCP process after cleaning up active gates; cancelling a request still leaves subsequent requests usable.
+- Memory snippets merge overlapping and adjacent highlights, report Unicode scalar offsets, and match phrases case-insensitively in mixed-language snippets.
+
+- MCP tool results report repository information in the standard `_meta` object, not in custom top-level fields. JSON text payloads are unchanged.
+
 ## 3.0.0 - 2026-12-07
 
 - **Breaking:** Machine output includes `root` and `rootFallback`; former top-level arrays are under `items`. Writes and verification now require a valid repository marker; ambiguous workspaces require an explicit root. Applying ablation requires a Git marker so removing `.keel/` does not leave a root that cannot be restored.

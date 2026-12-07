@@ -160,8 +160,14 @@ impl Server {
         assert!(result.get("isError").is_none(), "{result}");
         let value: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(value["root"], result["root"]);
-        assert_eq!(value["rootFallback"], result["rootFallback"]);
+        assert!(result.get("root").is_none() && result.get("rootFallback").is_none());
+        assert_eq!(
+            result["_meta"],
+            json!({
+                "root": value["root"],
+                "rootFallback": value["rootFallback"],
+            })
+        );
         assert!(value["root"].is_string() && value["rootFallback"].is_boolean());
         value
     }
@@ -1164,6 +1170,99 @@ fn initialized_workspace_candidates_infer_and_reject_cross_project_paths() {
     assert!(b.join(task["dir"].as_str().unwrap()).is_dir());
     assert!(!fixture.root.join(".keel/tasks").exists());
     assert!(fixture.home.join(".keel/tasks/synthetic.txt").is_file());
+    server.finish();
+}
+
+#[test]
+fn unresolved_roots_use_standard_mcp_metadata_without_legacy_fields() {
+    let fixture = Fixture::new();
+    let genuine = fixture.root.clone();
+    let missing = fixture.root.join("missing");
+    let mut server = fixture.server(&fixture.home, false);
+
+    for args in [
+        json!({"title":"bad root", "root":42}),
+        json!({"title":"bad root", "root":null}),
+        json!({"title":"missing root", "root":missing}),
+        json!({"title":"implicit unmarked root"}),
+    ] {
+        let reply = server.request(
+            "tools/call",
+            json!({
+                "name":"keel_task_create","arguments":args
+            }),
+        );
+        let result = &reply["result"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["_meta"], json!({"root": null}));
+        assert!(result.get("root").is_none() && result.get("rootFallback").is_none());
+    }
+
+    put(&genuine.join(".keel/config.yaml"), "version: 1");
+    let reply = server.request(
+        "tools/call",
+        json!({
+            "name":"keel_task_create","arguments":{"root":genuine}
+        }),
+    );
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        result["_meta"],
+        json!({"root":root_text(&genuine), "rootFallback":false})
+    );
+    assert!(result.get("root").is_none() && result.get("rootFallback").is_none());
+    assert!(!fixture.home.join(".keel").exists());
+    assert!(!genuine.join(".keel/tasks").exists());
+    server.finish();
+}
+
+#[test]
+fn mcp_verify_cancellation_does_not_poison_the_next_request() {
+    let fixture = Fixture::new();
+    put(
+        &fixture.root.join(".keel/config.yaml"),
+        r#"verify:
+  jobs: 1
+  gates:
+  - name: active
+    command: >-
+      node -e "require('node:fs').writeFileSync('gate-ready','ok');setTimeout(()=>{},9000)"
+    timeoutMs: 12000
+  - name: next
+    command: echo independent
+"#,
+    );
+    let mut server = fixture.start();
+    let request = json!({"jsonrpc":"2.0","id":"review-cancel","method":"tools/call",
+        "params":{"name":"keel_verify","arguments":{"gates":["active","next"]}}});
+    server.send(format!("{request}\n").as_bytes());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !fixture.root.join("gate-ready").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "synthetic gate did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":"review-cancel"}});
+    server.send(format!("{notification}\n").as_bytes());
+    let response = server.response();
+    assert_eq!(response["id"], "review-cancel");
+    assert_eq!(response["result"]["isError"], true);
+    let cancelled: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cancelled["passed"], false);
+    assert_eq!(cancelled["gates"].as_array().unwrap().len(), 1);
+    assert_eq!(cancelled["gates"][0]["name"], "active");
+    assert_eq!(cancelled["gates"][0]["cancelled"], true);
+    assert_eq!(cancelled["gates"][0]["exitCode"], 130);
+
+    let next = server.rooted("keel_verify", json!({"gates":["next"]}));
+    assert_eq!(next["passed"], true);
+    assert_eq!(next["gates"][0]["name"], "next");
+    assert_eq!(next["gates"][0]["exitCode"], 0);
     server.finish();
 }
 

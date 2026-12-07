@@ -1038,6 +1038,65 @@ fn phrase_boundary(text: &str, offset: usize, phrase: &str) -> bool {
                 .is_some_and(word))
 }
 
+/// Search folded text, then project only whole-scalar boundaries into the original.
+/// In particular, one character can lowercase to two scalars (for example İ).
+struct FoldedText {
+    lower: String,
+    // ASCII uses byte-for-byte offsets, so needs no projection table.
+    boundaries: Vec<(usize, usize)>,
+}
+
+impl FoldedText {
+    fn new(text: &str) -> Self {
+        let lower = text.to_lowercase();
+        let mut boundaries = Vec::new();
+        if !text.is_ascii() {
+            let mut offsets = lower
+                .char_indices()
+                .map(|(offset, _)| offset)
+                .chain(std::iter::once(lower.len()));
+            for (original, ch) in text.char_indices() {
+                // String lowering can choose a contextual spelling (Greek sigma),
+                // but it emits the same number of scalars as lowering that char.
+                let start = offsets
+                    .next()
+                    .expect("a scalar produces at least one lowercase scalar");
+                boundaries.push((start, original));
+                for _ in 1..ch.to_lowercase().count() {
+                    offsets.next();
+                }
+            }
+            boundaries.push((lower.len(), text.len()));
+        }
+        Self { lower, boundaries }
+    }
+
+    fn original_boundary(&self, folded: usize) -> Option<usize> {
+        if self.boundaries.is_empty() {
+            return Some(folded);
+        }
+        self.boundaries
+            .binary_search_by_key(&folded, |&(start, _)| start)
+            .ok()
+            .map(|index| self.boundaries[index].1)
+    }
+
+    fn phrase_ranges<'a>(&'a self, phrase: &'a str) -> impl Iterator<Item = [usize; 2]> + 'a {
+        self.lower
+            .match_indices(phrase)
+            .filter_map(move |(offset, _)| {
+                if !phrase_boundary(&self.lower, offset, phrase) {
+                    return None;
+                }
+                // Never match only part of a multi-scalar lowercase expansion.
+                Some([
+                    self.original_boundary(offset)?,
+                    self.original_boundary(offset + phrase.len())?,
+                ])
+            })
+    }
+}
+
 fn analyze(text: &str, query: &Query) -> MatchStats {
     let mut occurrences = Vec::new();
     let mut counts = vec![0; query.terms.len() + query.phrases.len()];
@@ -1056,21 +1115,12 @@ fn analyze(text: &str, query: &Query) -> MatchStats {
         }
     });
     if !query.phrases.is_empty() {
-        let lower = text.to_lowercase();
-        // Lowercasing may grow a scalar; translate a match offset by its scalar position.
+        let folded = FoldedText::new(text);
         for (index, phrase) in query.phrases.iter().enumerate() {
-            for (offset, _) in lower
-                .match_indices(phrase)
-                .filter(|(offset, _)| phrase_boundary(&lower, *offset, phrase))
-                .take(24)
-            {
+            for [offset, _] in folded.phrase_ranges(phrase).take(24) {
                 let slot = query.terms.len() + index;
                 counts[slot] += 1;
                 phrases += 1;
-                let offset = text
-                    .char_indices()
-                    .nth(lower[..offset].chars().count())
-                    .map_or(0, |(n, _)| n);
                 occurrences.push((offset, slot));
             }
         }
@@ -1218,27 +1268,39 @@ fn highlights(text: &str, query: &Query) -> Vec<[usize; 2]> {
             spans.push([index, index + token.len()]);
         }
     });
-    for phrase in &query.phrases {
-        if text.is_ascii() {
-            for (start, _) in text
-                .to_ascii_lowercase()
-                .match_indices(phrase)
-                .filter(|(start, _)| phrase_boundary(&text.to_ascii_lowercase(), *start, phrase))
-            {
-                spans.push([start, start + phrase.len()]);
-            }
-        } else {
-            for (start, _) in text
-                .match_indices(phrase)
-                .filter(|(start, _)| phrase_boundary(text, *start, phrase))
-            {
-                spans.push([start, start + phrase.len()]);
-            }
+    if !query.phrases.is_empty() {
+        let folded = FoldedText::new(text);
+        for phrase in &query.phrases {
+            spans.extend(folded.phrase_ranges(phrase));
         }
     }
     spans.sort_unstable();
-    spans.dedup();
-    spans
+    let mut merged: Vec<[usize; 2]> = Vec::new();
+    for [start, end] in spans {
+        if let Some(last) = merged.last_mut()
+            && start <= last[1]
+        {
+            last[1] = last[1].max(end);
+        } else {
+            merged.push([start, end]);
+        }
+    }
+    if !merged.is_empty() && !text.is_ascii() {
+        let boundaries: Vec<_> = text
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        for [start, end] in &mut merged {
+            *start = boundaries
+                .binary_search(start)
+                .expect("start must be a scalar boundary");
+            *end = boundaries
+                .binary_search(end)
+                .expect("end must be a scalar boundary");
+        }
+    }
+    merged
 }
 
 #[derive(Serialize)]
@@ -1858,6 +1920,55 @@ mod tests {
         let clean = clean_text(r"\-\-\-  \*\*hello\*\* &#x20; &amp; &#27835; \ world");
         assert_eq!(clean, "--- **hello** & 治 world");
         assert_eq!(highlights("verify gate", &query), [[0, 11]]);
+    }
+
+    #[test]
+    fn highlights_merge_overlaps_and_adjacent_ranges_in_cleaned_snippets() {
+        let snippet = clean_text(r"🚀 先 &#x20; 超时验证 后");
+        let spans = highlights(&snippet, &parse_query("超时验证"));
+        assert_eq!(spans, [[4, 8]]);
+        let [start, end] = spans[0];
+        assert_eq!(
+            snippet
+                .chars()
+                .skip(start)
+                .take(end - start)
+                .collect::<String>(),
+            "超时验证"
+        );
+        assert_eq!(
+            highlights("verifyGateTime", &parse_query("gate time")),
+            [[6, 14]]
+        );
+        assert_eq!(
+            highlights("alpha beta", &parse_query(r#"alpha "alpha beta""#)),
+            [[0, 10]]
+        );
+    }
+
+    #[test]
+    fn quoted_highlights_project_lowercase_expansions_to_original_scalars() {
+        let text = "İ🙂 中文 VERIFY GATE 后";
+        let query = parse_query(r#""verify gate""#);
+        let stats = analyze(text, &query);
+        assert_eq!(stats.phrases, 1);
+        assert_eq!(stats.center, text.find("VERIFY").unwrap());
+        let spans = highlights(text, &query);
+        assert_eq!(spans, [[6, 17]]);
+        let [start, end] = spans[0];
+        assert_eq!(
+            text.chars()
+                .skip(start)
+                .take(end - start)
+                .collect::<String>(),
+            "VERIFY GATE"
+        );
+
+        let text = "前🚀 İ TEST 后";
+        let query = parse_query("\"i\u{307} test\"");
+        assert_eq!(analyze(text, &query).phrases, 1);
+        assert_eq!(highlights(text, &query), [[3, 9]]);
+        assert!(highlights("İ", &parse_query(r#""i""#)).is_empty());
     }
 
     #[test]

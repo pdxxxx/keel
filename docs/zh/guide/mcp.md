@@ -10,7 +10,7 @@
 
 有多个候选时，读操作选择第一个，写操作列出候选并要求显式 `root`；绝对路径横跨仓库时请拆成多次调用。发现需要真实的 `.keel/config.yaml` 或 `.git`，不会隐式跨越 HOME、盘符根和 `KEEL_CEILING_DIRS`。单独的 `.keel/` 不授权写。所有解析结果仍受 `--lock-root` 限制。
 
-工具 JSON 返回实际 `root` 和 `rootFallback`；原数组现在在 `items` 中。无法解析根的工具错误不声称已操作任何项目。取消验证请发送 `notifications/cancelled`，只终止该请求启动的门禁进程树。
+工具的 JSON 文本正文继续返回 `root` 和 `rootFallback`；原数组仍在 `items` 中。外层 MCP 工具结果只在标准 `_meta` 对象里携带这些字段，例如 `"_meta": {"root": "/path/to/project", "rootFallback": false}`。根解析失败时，工具错误返回 `"_meta": {"root": null}`。取消验证请发送 `notifications/cancelled`，只终止该请求启动的门禁进程树。
 
 ## 暴露的 13 个工具
 

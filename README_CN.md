@@ -10,7 +10,7 @@
   <a href="https://www.npmjs.com/package/@pdxxxx/keel"><img src="https://img.shields.io/npm/v/%40pdxxxx%2Fkeel?style=flat-square&color=cb3837" alt="npm version" /></a>
   <a href="https://github.com/pdxxxx/keel/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/pdxxxx/keel/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/rust-1.85%2B-dea584?style=flat-square&logo=rust&logoColor=black" alt="Rust 1.85+" />
+  <img src="https://img.shields.io/badge/rust-1.89%2B-dea584?style=flat-square&logo=rust&logoColor=black" alt="Rust 1.89+" />
 </p>
 
 <p>
@@ -35,7 +35,7 @@ Keel 是一个单文件纯 Rust 可执行程序（约 3.6 MiB），把项目规�
 npm install -g @pdxxxx/keel@latest
 ```
 
-或使用 Rust 1.85+ 从源码直接安装：
+或使用 Rust 1.89+ 从源码直接安装：
 
 ```sh
 cargo install --git https://github.com/pdxxxx/keel --locked
