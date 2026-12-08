@@ -110,6 +110,8 @@ keel -C app mem search "schema rollout" --scope linked
 
 Unpinned `keel rules match` groups absolute paths by repository, even from a non-repository parent. `keel rules match --git --linked` uses each selected repository's own Git changes. No cross-repository Git writes or agent orchestration are performed.
 
+Linked `keel` and `custom` memory results include the owning repository's `root`. Use `keel -C <root> mem show <sessionId>` to read the result, or pass its `root` to MCP `keel_mem_show`.
+
 ## MCP Server
 
 A single `keel mcp` process can serve multiple repositories safely (including behind MCP hubs/aggregators). Every tool accepts an optional `root` argument as highest priority.

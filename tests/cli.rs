@@ -663,6 +663,67 @@ fn memory_filters_all_seven_sources_and_streams_gemini_without_partial_results()
 }
 
 #[test]
+fn renamed_files_select_rules_and_gates_for_both_directories() {
+    let repo = Repo::with_git();
+    repo.put("old/item.txt", "unchanged contents\n");
+    repo.put(".keel/config.yaml", "verify:\n  gates:\n  - {name: old, command: echo old, paths: [old/**]}\n  - {name: new, command: echo new, paths: [new/**]}\n");
+    for name in ["old", "new"] {
+        repo.put(&format!(".keel/rules/{name}.md"), format!("---\nid: {name}\nsummary: {name}\npaths: [{name}/**]\n---\n"));
+    }
+    git(&repo.root, &["add", "."]);
+    let base = revision(&repo.root, None, "baseline");
+    fs::create_dir(repo.root.join("new")).unwrap();
+    git(&repo.root, &["mv", "old/item.txt", "new/item.txt"]);
+    // Respect the user's rename configuration without losing the deleted side.
+    git(&repo.root, &["config", "diff.renames", "true"]);
+    let check = |selection: &[&str]| {
+        let mut args = vec!["rules", "match"];
+        args.extend_from_slice(selection);
+        let rules = repo.ok(&args);
+        assert_eq!(rules["targets"], json!(["new/item.txt", "old/item.txt"]));
+        assert_eq!(rules["matched"].as_array().unwrap().len(), 2);
+        let mut args = vec!["verify"];
+        args.extend_from_slice(selection);
+        let report = repo.ok(&args);
+        assert_eq!(report["passed"], true);
+        assert_eq!(report["gates"].as_array().unwrap().len(), 2);
+        assert_eq!(report["skipped"], json!([]));
+    };
+    check(&["--git"]);
+    check(&["--staged"]);
+    revision(&repo.root, Some(&base), "move file");
+    check(&["--base", &base]);
+}
+
+#[test]
+fn linked_memory_results_identify_the_root_needed_by_show() {
+    let mut repo = Repo::new();
+    let peer = repo.temp.path().join("peer");
+    let notes = repo.temp.path().join("external-notes");
+    repo.put(".keel/config.yaml", "version: 1\n");
+    put(&peer.join(".keel/config.yaml"), "version: 1\nmemory: {sources: [../external-notes]}\n");
+    put(&peer.join(".keel/rules/topic.md"), "linkedneedle rule body");
+    put(&notes.join("topic.md"), "linkedneedle custom body");
+    let base = repo.root.clone();
+    for source in ["keel", "custom"] {
+        let hits = repo.ok(&["mem", "search", "linkedneedle", "--source", source, "--repo", peer.to_str().unwrap()]);
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        let hit = &hits[0];
+        let owner = hit["root"].as_str().unwrap();
+        assert_eq!(Path::new(owner).canonicalize().unwrap(), peer.canonicalize().unwrap());
+        let sessions = repo.ok(&["mem", "sessions", "--source", source, "--repo", peer.to_str().unwrap()]);
+        assert_eq!(sessions[0]["root"], hit["root"]);
+        repo.root = PathBuf::from(owner);
+        let shown = repo.ok(&["mem", "show", hit["sessionId"].as_str().unwrap()]);
+        assert_eq!(shown["summary"]["id"], hit["sessionId"]);
+        assert!(shown["turns"][0]["text"].as_str().unwrap().contains("linkedneedle"));
+        let shown = repo.ok(&["mem", "show", sessions[0]["id"].as_str().unwrap()]);
+        assert_eq!(shown["summary"]["id"], sessions[0]["id"]);
+        repo.root.clone_from(&base);
+    }
+}
+
+#[test]
 fn memory_search_excludes_active_sessions_and_echoes_but_leaves_show_intact() {
     let repo = Repo::new();
     for (stem, text) in [

@@ -109,6 +109,8 @@ Use CLI `--since` (UTC date, RFC 3339, or a duration with one of `s/m/h/d/w`), `
 
 Linked memory searches the selected repository set and de-duplicates sessions. Project attribution can use session metadata and structured evidence such as a tool's working directory or file paths; simply mentioning a repository in chat does not make it a match. One session is not duplicated for each attributed project.
 
+Linked Keel/custom hits and session summaries include `root`, the repository whose configuration selected the document. Pass it to `mem show` with `-C` or MCP `root`, including for custom directories outside the repository. The outer response root continues to identify where the query started.
+
 `mem search` and `mem sessions` include Git sibling worktrees for transcript attribution by default. This affects `project`, `linked`, and project boosting in `all`, without scanning sibling worktrees' Keel rule/task artifacts a second time. Use `--no-worktrees` (MCP `includeWorktrees: false`) to turn off the extension. Worktrees outside an MCP `--lock-root` are always excluded.
 
 `keel_context` defaults to `git: true`, `includeBody: true`, `sessionLimit: 5`, and `hotspotLimit: 5`. Set `git: false` to omit Git changes while retaining global rules. The read-only result includes `openTasks`, `changedFiles`, `matchedRules`, `recentSessions`, and `hotspots`; linked `changedFiles` is grouped as `{root, files}`, while `matchedRules` follows `keel_rules_match`. Hotspots belong to the base repository. Without a repository marker it returns `rootFallback: true` and empty collections, without scanning transcripts. Root metadata uses the same JSON and standard `_meta` convention as the other tools.

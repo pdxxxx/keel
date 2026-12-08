@@ -99,6 +99,8 @@ Streaming, read-only scan across seven sources:
 
 Search ignores obvious search invocations and echoes of its current query in transcripts. CLI `--exclude-session <ID>` (repeatable) and MCP `excludeSession` match a full ID, an ID suffix, or part of a transcript filename stem. Unless `--include-active` / `includeActive` is set, search also excludes transcripts matched by nonempty `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. These filters are search-only; `mem show` still reads the original turns.
 
+Linked Keel/custom hits and session summaries include `root`, the repository whose configuration selected that document. Pass this root to `mem show` with `-C` or MCP `root`; this also locates custom directories outside the repository. The outer response root continues to identify the repository where the query started.
+
 ### Managed guidance
 
 `init` upserts the Keel block in `AGENTS.md` and an existing `CLAUDE.md`; `init --claude` also creates a missing `CLAUDE.md`. `update` refreshes the Claude file only if it already has the block, including in previews. Edits preserve the surrounding prose and newline style. `doctor` checks both files for malformed, unpaired, or overlapping markers when a Keel block is present, and requires the block in `AGENTS.md`.

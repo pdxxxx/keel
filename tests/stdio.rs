@@ -1520,6 +1520,12 @@ fn mcp_verify_cancellation_does_not_poison_the_next_request() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    // Fill more than the old 16-frame queue before cancellation. The input
+    // reader must still reach the notification while verification is running.
+    for index in 0..32 {
+        let ping = json!({"jsonrpc":"2.0","id":format!("queued-{index}"),"method":"ping"});
+        server.send(format!("{ping}\n").as_bytes());
+    }
     let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
         "params":{"requestId":"review-cancel"}});
     server.send(format!("{notification}\n").as_bytes());
@@ -1537,6 +1543,12 @@ fn mcp_verify_cancellation_does_not_poison_the_next_request() {
     assert_eq!(gates[0]["cancelled"], true);
     assert_eq!(gates[0]["exitCode"], 130);
     assert!(!later.join("later-started").exists());
+
+    for index in 0..32 {
+        let reply = server.response();
+        assert_eq!(reply["id"], format!("queued-{index}"));
+        assert_eq!(reply["result"], json!({}));
+    }
 
     let next = server.rooted("keel_verify", json!({"gates":["next"]}));
     assert_eq!(next["passed"], true);
@@ -1577,4 +1589,32 @@ fn roots_list_requests_refresh_without_using_stale_or_unadvertised_roots() {
         );
     }
     server.finish();
+}
+
+#[test]
+fn linked_memory_results_round_trip_through_mcp_show() {
+    let fixture = Fixture::new();
+    let peer = fixture.root.parent().unwrap().join("memory-peer");
+    let notes = fixture.root.parent().unwrap().join("peer-notes");
+    put(&fixture.root.join(".keel/config.yaml"), "version: 1\n");
+    put(&peer.join(".keel/config.yaml"), "memory: {sources: [../peer-notes]}\n");
+    put(&peer.join(".keel/rules/topic.md"), "linkedneedle rule body");
+    put(&notes.join("topic.md"), "linkedneedle custom body");
+    let mut server = fixture.start();
+    for source in ["keel", "custom"] {
+        let hits = server.data("keel_mem_search", json!({"query":"linkedneedle","source":source,"repos":[peer]}));
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        let hit = &hits[0];
+        assert_eq!(hit["root"], root_text(&peer));
+        let shown = server.rooted("keel_mem_show", json!({"sessionId":hit["sessionId"],"root":hit["root"]}));
+        assert_eq!(shown["summary"]["id"], hit["sessionId"]);
+        let sessions = server.data("keel_mem_sessions", json!({"source":source,"repos":[peer]}));
+        assert_eq!(sessions[0]["root"], hit["root"]);
+        let shown = server.rooted("keel_mem_show", json!({"sessionId":sessions[0]["id"],"root":sessions[0]["root"]}));
+        assert_eq!(shown["summary"]["id"], sessions[0]["id"]);
+    }
+    server.finish();
+    let mut locked = fixture.launch(&fixture.home, true, true);
+    assert!(locked.text("keel_mem_search", json!({"query":"linkedneedle","repos":[peer]}), true).contains("locked root"));
+    locked.finish();
 }

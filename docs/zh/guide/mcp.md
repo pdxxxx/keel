@@ -34,6 +34,8 @@
 | `keel_mem_sessions` | `{ source?, scope?, repos?, limit?, includeWorktrees?, root? }` | 按修改时间倒序列出最近会话摘要 |
 | `keel_mem_show` | `{ sessionId, limit?, root? }` | 查看某条会话的完整对话轮次 |
 
+跨仓 `keel` 和 `custom` 命中及会话携带所属仓库的 `root`。调用 `keel_mem_show` 时将它与结果中的 ID 一并传入，仓库外的自定义记忆文件也适用。
+
 检索与列会话时，`source: "keel"` 选择 `.keel/` 中的任务和规则，未知来源会返回工具错误。检索用 `excludeSession` 匹配完整会话 ID、后缀或 transcript 文件名 stem 的一部分；`includeActive: true` 忽略 MCP 进程中的 `KEEL_MEM_EXCLUDE_SESSION`、`CLAUDE_SESSION_ID` 和 `CODEX_THREAD_ID`，仍应用显式排除。
 
 `rules match --body`（MCP `includeBody: true`）返回去掉 YAML frontmatter 和首尾空白的规则正文，跨仓分组也适用。省略时保持简短摘要。`rules show <id>` 按精确 ID 返回元数据和正文，找不到或 ID 不唯一时报错。

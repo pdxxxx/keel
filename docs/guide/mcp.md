@@ -34,6 +34,8 @@ The tool's JSON text payload retains `root` and `rootFallback`; former arrays ar
 | `keel_mem_sessions` | `{ source?, scope?, repos?, limit?, includeWorktrees?, root? }` | List recent local sessions sorted by mtime |
 | `keel_mem_show` | `{ sessionId, limit?, root? }` | Read turns from a specific memory session |
 
+Linked `keel` and `custom` hits and sessions include an owning `root`. Pass it with the returned ID to `keel_mem_show`, including when the custom memory file lives outside that repository.
+
 For search and session listing, `source: "keel"` selects `.keel/` tasks and rules. An unknown source returns a tool error. In search, `excludeSession` matches a full session ID, its suffix, or part of a transcript filename stem. `includeActive: true` ignores the MCP process's `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, and `CODEX_THREAD_ID` environment variables without overriding `excludeSession`.
 
 `rules match --body` (MCP `includeBody: true`) adds the trimmed rule text after the YAML frontmatter, including in multi-repository groups. Omit it to keep the existing compact summaries. `rules show <id>` always returns metadata and body for an exact ID; missing or ambiguous IDs fail.

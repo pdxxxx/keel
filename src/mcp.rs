@@ -67,7 +67,7 @@ fn tools() -> Value {
         tool("keel_mem_sessions", "List recent local AI coding sessions and repository artifacts.", json!({
             "source": source, "limit": {"type": "number"}, "scope":scope, "repos": repos, "includeWorktrees": include_worktrees
         }), &[]),
-        tool("keel_mem_show", "Read a memory session by full ID or unique suffix.", json!({"sessionId":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":30}}), &["sessionId"]),
+        tool("keel_mem_show", "Read a memory session by full ID or unique suffix. For linked results, pass the result's root.", json!({"sessionId":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":30}}), &["sessionId"]),
         tool("keel_rules_add", "Create or replace a scoped engineering rule.", json!({"id":{"type":"string"},"summary":{"type":"string"},"severity":{"type":"string","enum":["invariant","guideline","adr"]},"paths":{"type":"array","items":{"type":"string"}},"body":{"type":"string"},"force":{"type":"boolean"}}), &["id","summary"]),
         tool("keel_task_update", "Update a task status or link/unlink repositories. The done response includes a distillHint.", json!({"id":{"type":"string"},"action":{"type":"string","enum":["done","reopen","archive","link","unlink"]},"repos":repos}), &["id","action"]),
         tool("keel_hotspots", "Rank existing project files by recent changes and bugfix commits.", json!({"commits":{"type":"integer","minimum":1,"default":100},"limit":{"type":"integer","minimum":1,"default":10}}), &[]),
@@ -607,7 +607,7 @@ struct Frame {
 
 fn feed(
     mut input: impl BufRead,
-    tx: mpsc::SyncSender<io::Result<Option<Frame>>>,
+    tx: mpsc::Sender<io::Result<Option<Frame>>>,
     flags: CancelFlags,
 ) {
     let mut line = Vec::new();
@@ -678,7 +678,9 @@ pub fn serve_session(
     input: impl BufRead + Send + 'static,
     mut output: impl Write,
 ) -> io::Result<()> {
-    let (tx, rx) = mpsc::sync_channel(16);
+    // The reader must keep reaching cancellation notifications while a tool
+    // runs; backpressure here would block cancellation behind queued requests.
+    let (tx, rx) = mpsc::channel();
     let flags: CancelFlags = Arc::new(Mutex::new(HashMap::new()));
     let reader_flags = flags.clone();
     std::thread::Builder::new()

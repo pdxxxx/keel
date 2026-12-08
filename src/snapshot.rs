@@ -562,7 +562,11 @@ fn restore_transaction(store: &Store, manifest: &Manifest, prior: &[Option<Strin
         if path.is_dir() {
             old_modes.insert(path.clone(), fs::metadata(&path)?.permissions());
         }
-        dirs.insert(path);
+        dirs.extend(
+            path.ancestors()
+                .take_while(|parent| *parent != store.root)
+                .map(Path::to_owned),
+        );
     }
     for (entry, hash) in manifest.entries.iter().zip(prior) {
         let path = safe_path(&store.root, &entry.relative_path)?;

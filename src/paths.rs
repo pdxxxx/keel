@@ -63,10 +63,7 @@ pub(crate) struct RootSelection {
 }
 
 fn boundaries() -> (Option<PathBuf>, Vec<PathBuf>) {
-    let normalize = |path: PathBuf| {
-        let absolute = resolve(&path, Path::new("")).ok()?;
-        Some(canonicalize(&absolute).unwrap_or(absolute))
-    };
+    let normalize = |path: PathBuf| canonicalize(path).ok();
     let home = if cfg!(windows) {
         std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
     } else {
@@ -142,7 +139,8 @@ pub(crate) fn select_root(
     explicit: bool,
     writing: bool,
 ) -> anyhow::Result<RootSelection> {
-    let start = resolve(start, Path::new(""))?;
+    // Resolve directory links before walking parents or comparing discovery boundaries.
+    let start = canonicalize(start)?;
     let (home, ceilings) = boundaries();
     let found = find_repo_with(&start, explicit, home.as_deref(), &ceilings);
     if let Some(path) = found {
@@ -163,8 +161,7 @@ pub(crate) fn select_root(
 
 #[cfg(test)]
 fn discover(start: &Path) -> io::Result<PathBuf> {
-    let start = resolve(start, Path::new(""))?;
-    let start = canonicalize(&start).unwrap_or(start);
+    let start = canonicalize(start)?;
     Ok(find_repo(&start).unwrap_or(&start).to_owned())
 }
 

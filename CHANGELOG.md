@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.1.1 - 2026-12-08
+
+- Resolve real CLI paths before repository discovery and revalidate cached MCP workspaces before each call, preserving HOME/ceiling and lock-root boundaries.
+- Include both paths of renamed files when selecting rules and verification gates.
+- Keep MCP verification cancellation responsive when other requests are queued.
+- Match migration hook references to their actual repository paths, including Windows case differences, while preserving unrelated external hooks.
+- Restore missing ancestors of empty snapshot directories within the existing restore transaction.
+- Include the owning `root` in linked Keel/custom memory hits and sessions so their IDs can be read with `keel -C <root> mem show <id>` or MCP `root`.
+
 ## 3.1.0 - 2026-12-07
 
 - Added read-only `keel context` / `keel_context`, opt-in rule bodies with `rules match --body`, and exact `rules show`.

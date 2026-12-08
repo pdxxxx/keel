@@ -1,5 +1,14 @@
 # 更新日志
 
+## 3.1.1 - 2026-12-08
+
+- CLI 先解析真实路径再发现仓库，MCP 每次调用重新校验缓存工作区，确保 HOME、ceiling 和 lock-root 边界有效。
+- 重命名文件同时按旧路径和新路径匹配规则与验证门禁。
+- MCP 请求排队时，验证取消通知仍能及时处理。
+- 迁移按仓库内脚本的实际路径匹配 Hook，识别 Windows 大小写差异，并保留无关的外部 Hook。
+- 恢复空目录时，在现有事务内补齐缺失的祖先目录。
+- 跨仓 Keel/custom 记忆结果返回所属仓库的 `root`，可用 `keel -C <root> mem show <id>` 或 MCP `root` 继续读取。
+
 ## 3.1.0 - 2026-12-07
 
 - 新增只读一键摘要 `keel context` / `keel_context`，和规则正文 `rules match --body`、按 ID `rules show`。

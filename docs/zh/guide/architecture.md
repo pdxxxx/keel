@@ -109,6 +109,8 @@ CLI 提供 `--since`（UTC 日期、RFC 3339 或以 `s/m/h/d/w` 为单一单位�
 
 联动检索对目标仓库集合统一查找并去重，可用会话头信息和结构化的路径、工作目录或工具活动证据确定项目归属。它不会把普通对话提到一个路径自动当成执行证据，也不把每个归属复制成一条会话。
 
+跨仓 Keel/custom 命中与会话摘要包含 `root`，指向通过配置选择该文档的仓库。读取时将它作为 `-C` 或 MCP `root` 传给 `mem show`，仓库外的自定义目录也适用。外层响应的根目录仍表示发起查询的仓库。
+
 `mem search` 和 `mem sessions` 默认将 Git 兄弟 worktree 计入 transcript 归属，适用于 `project`、`linked` 及 `all` 中的项目加权；不会重复扫描兄弟 worktree 的 Keel 规则和任务。用 `--no-worktrees`（MCP `includeWorktrees: false`）关闭；MCP 启用 `--lock-root` 时，锁定根外的 worktree 不纳入。
 
 `keel_context` 默认 `git: true`、`includeBody: true`、`sessionLimit: 5`、`hotspotLimit: 5`。用 `git: false` 关闭 Git 变更但保留全局规则。只读结果含 `openTasks`、`changedFiles`、`matchedRules`、`recentSessions`、`hotspots`；联动时 `changedFiles` 是 `{root, files}` 分组，`matchedRules` 与 `keel_rules_match` 同形。热点属于本仓。没有仓库标记时返回 `rootFallback: true` 及空集合，不扫描 transcript。根目录元数据沿用 JSON 正文和标准 `_meta`。

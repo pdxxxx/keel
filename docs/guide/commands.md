@@ -104,6 +104,8 @@ keel mem show <sessionId> [-n | --limit <count>]
 
 Valid sources: `keel` (tasks and rules), `claude`, `codex`, `opencode`, `antigravity`, `gemini`, and `custom`. Unknown names are errors.
 
+Linked `keel` and `custom` results include their owning repository's `root`. To read a hit or session, pass that value to `keel -C <root> mem show <sessionId>`. This also works for custom memory directories outside the repository and temporary `--repo` selections.
+
 Search returns one best match per session. The default `--scope all` boosts every project match, including Keel and custom documents. Search skips search-command echoes and auto-excludes transcripts identified by `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. Repeat `--exclude-session <ID>` to match a full ID, an ID suffix, or part of a transcript filename stem; `--include-active` disables only the environment-based exclusion. `show` reads the original turns.
 
 `mem search` and `mem sessions` include Git sibling worktrees for transcript attribution by default. This affects `project`, `linked`, and project boosting in `all`, without scanning sibling worktrees' Keel rule/task artifacts a second time. Use `--no-worktrees` (MCP `includeWorktrees: false`) to turn off the extension. Worktrees outside an MCP `--lock-root` are always excluded.

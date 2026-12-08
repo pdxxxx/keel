@@ -1,4 +1,4 @@
-use crate::paths::{RootSelection, find_repo, resolve, select_root, trim};
+use crate::paths::{RootSelection, find_repo, nearest_repo, select_root, trim};
 use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -209,7 +209,7 @@ impl McpRoots {
                     .or_else(|| self.workspaces.first().map(PathBuf::as_path))
                     .or_else(|| find_repo(&self.cwd))
                     .unwrap_or(&self.cwd);
-                resolve(base, requested)?
+                base.join(requested)
             };
             return self.select(&directory, raw, true, writing);
         }
@@ -236,9 +236,17 @@ impl McpRoots {
             );
         }
         if let Some(workspace) = self.workspaces.first() {
-            self.check_lock(workspace, &workspace.to_string_lossy())?;
+            let raw = workspace.to_string_lossy();
+            let real = real_directory(workspace, &raw)?;
+            self.check_lock(&real, &raw)?;
+            // A cached workspace must still be its own repository, not a parent
+            // selected after its marker was removed or its directory was replaced.
+            ensure!(
+                nearest_repo(&real) == Some(real.as_path()),
+                "No repository marker at workspace root: {raw}. Refresh workspace roots or pass \"root\" explicitly."
+            );
             return Ok(RootSelection {
-                path: workspace.clone(),
+                path: real,
                 fallback: false,
             });
         }

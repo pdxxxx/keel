@@ -111,21 +111,22 @@ pub(crate) fn changed_files(
     };
     match selection {
         Changes::Working => {
-            collect(&["diff", "--name-only", "-z"])?;
-            collect(&["diff", "--cached", "--name-only", "-z"])?;
+            collect(&["diff", "--no-renames", "--name-only", "-z"])?;
+            collect(&["diff", "--cached", "--no-renames", "--name-only", "-z"])?;
             collect(&["ls-files", "--others", "--exclude-standard", "-z"])?;
         }
-        Changes::Staged => collect(&["diff", "--cached", "--name-only", "-z"])?,
+        Changes::Staged => collect(&["diff", "--cached", "--no-renames", "--name-only", "-z"])?,
         Changes::Base(base) => {
             collect(&[
                 "diff",
+                "--no-renames",
                 "--name-only",
                 "-z",
                 "--end-of-options",
                 &format!("{base}...HEAD"),
                 "--",
             ])?;
-            collect(&["diff", "--name-only", "-z"])?;
+            collect(&["diff", "--no-renames", "--name-only", "-z"])?;
         }
         Changes::Head => collect(&[
             "diff-tree",
@@ -134,6 +135,7 @@ pub(crate) fn changed_files(
             "-m",
             "-r",
             "--no-commit-id",
+            "--no-renames",
             "--name-only",
             "-z",
             "HEAD",

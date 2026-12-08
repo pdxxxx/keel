@@ -1,14 +1,18 @@
 use crate::{
     init,
-    paths::relative,
+    paths::{canonicalize, relative},
     rules,
     snapshot::{self, Operation, Plan, safe_path},
 };
 use anyhow::{Context, Result, ensure};
-use regex::RegexSet;
+use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 use walkdir::WalkDir;
 
 const SETTINGS: [&str; 4] = [
@@ -94,46 +98,158 @@ fn globs(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn references(settings: &str, hooks: &[String]) -> Result<RegexSet> {
-    let mut patterns = vec![r"(?i-u)trellis".into()];
-    let parent = settings
-        .split_once('/')
-        .map(|(name, _)| format!("{name}/"))
-        .unwrap_or_default();
-    for hook in hooks {
-        for name in std::iter::once(hook.as_str()).chain(hook.strip_prefix(&parent)) {
-            let prefix = if name.starts_with("hooks/") {
-                r#"(?:^|[\s"'(=])(?:\./)?"#
-            } else {
-                r#"(?:^|[\s/"'(=])"#
-            };
-            patterns.push(format!(
-                r#"(?-u){prefix}{}(?:$|[\s"';&|)])"#,
-                regex::escape(name)
-            ));
-        }
-    }
-    Ok(RegexSet::new(patterns)?)
+struct References {
+    root: PathBuf,
+    parent: PathBuf,
+    hooks: BTreeSet<PathBuf>,
+    trellis: Regex,
 }
 
-fn retired(value: &Value, names: &RegexSet) -> bool {
-    fn contains(value: &Value, names: &RegexSet) -> bool {
+fn references(root: &Path, settings: &str, hooks: &[String]) -> Result<References> {
+    let root = canonicalize(root)?;
+    let parent = root.join(Path::new(settings).parent().unwrap_or(Path::new("")));
+    let hooks = hooks
+        .iter()
+        .map(|hook| canonicalize(root.join(hook)))
+        .collect::<std::io::Result<_>>()?;
+    Ok(References {
+        root,
+        parent,
+        hooks,
+        trellis: Regex::new(r"(?i-u)trellis")?,
+    })
+}
+
+fn command_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for ch in text.chars() {
+        if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() && matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if quote.is_none()
+            && (ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')'))
+        {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+        } else {
+            word.push(ch);
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+fn shell_command_flag(word: &str) -> bool {
+    word == "-c" || word.eq_ignore_ascii_case("/c") || word.eq_ignore_ascii_case("-command")
+}
+
+impl References {
+    fn path_matches(&self, text: &str) -> bool {
+        let text = text.replace('\\', "/");
+        let text = text
+            .split_once('=')
+            .filter(|(name, _)| !name.contains(['/', ':']))
+            .map_or(text.as_str(), |(_, value)| value);
+        let variable = if let Some(rest) = text.strip_prefix("${") {
+            rest.split_once('}')
+        } else if let Some(rest) = text.strip_prefix('%') {
+            rest.split_once('%')
+        } else if let Some(rest) = text
+            .strip_prefix("$env:")
+            .or_else(|| text.strip_prefix('$'))
+        {
+            let end = rest
+                .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .unwrap_or(rest.len());
+            Some(rest.split_at(end))
+        } else {
+            None
+        };
+        let expanded;
+        let path = if let Some((name, suffix)) = variable {
+            // These variables are supplied by the harness when it runs project hooks.
+            let value = if let Ok(value) = std::env::var(name) {
+                value
+            } else if matches!(
+                name,
+                "CLAUDE_PROJECT_DIR"
+                    | "CODEX_PROJECT_DIR"
+                    | "CURSOR_PROJECT_DIR"
+                    | "GEMINI_PROJECT_DIR"
+            ) {
+                self.root.to_string_lossy().into_owned()
+            } else {
+                return false;
+            };
+            expanded = format!("{}{suffix}", value.replace('\\', "/"));
+            expanded.as_str()
+        } else {
+            text
+        };
+        let matches = |base: &Path| {
+            canonicalize(base.join(path)).is_ok_and(|path| self.hooks.contains(&path))
+        };
+        let relative_hook = path.trim_start_matches("./");
+        let from_settings = if cfg!(windows) {
+            relative_hook.to_ascii_lowercase().starts_with("hooks/")
+        } else {
+            relative_hook.starts_with("hooks/")
+        };
+        matches(&self.root) || (from_settings && matches(&self.parent))
+    }
+
+    fn command_matches(&self, text: &str) -> bool {
+        if self.trellis.is_match(text) {
+            return true;
+        }
+        let words = command_words(text);
+        words.iter().enumerate().any(|(index, word)| {
+            self.path_matches(word)
+                || (index > 0
+                    && shell_command_flag(&words[index - 1])
+                    && self.command_matches(word))
+        })
+    }
+
+    fn contains(&self, value: &Value, command: bool) -> bool {
         match value {
-            Value::String(text) => names.is_match(&text.replace('\\', "/")),
-            Value::Array(items) => items.iter().any(|v| contains(v, names)),
-            Value::Object(object) => object.values().any(|v| contains(v, names)),
+            Value::String(text) if command => self.command_matches(text),
+            Value::String(text) => self.trellis.is_match(text) || self.path_matches(text),
+            Value::Array(items) => items.iter().enumerate().any(|(index, value)| {
+                let command =
+                    index > 0 && items[index - 1].as_str().is_some_and(shell_command_flag);
+                self.contains(value, command)
+            }),
+            Value::Object(object) => object.values().any(|value| self.contains(value, command)),
             _ => false,
         }
     }
+
+    fn raw_matches(&self, text: &str) -> bool {
+        // Malformed JSON must still stop cleanup when it references a retired hook.
+        self.command_matches(text)
+            || text
+                .split(['\'', '"'])
+                .any(|part| self.command_matches(part))
+    }
+}
+
+fn retired(value: &Value, names: &References) -> bool {
     if value.is_string() {
-        return contains(value, names);
+        return names.contains(value, true);
     }
     ["command", "args", "script", "path", "executable"]
         .iter()
-        .any(|key| contains(&value[key], names))
+        .any(|key| names.contains(&value[key], !matches!(*key, "path" | "executable")))
 }
 
-fn clean_settings(data: &mut Value, names: &RegexSet) -> bool {
+fn clean_settings(data: &mut Value, names: &References) -> bool {
     let Some(hooks) = data.get_mut("hooks").and_then(Value::as_object_mut) else {
         return false;
     };
@@ -226,16 +342,16 @@ pub(crate) fn scan(root: &Path) -> Result<Inventory> {
             continue;
         }
         let raw = fs::read_to_string(path)?;
-        let names = references(file, &hooks)?;
+        let names = references(root, file, &hooks)?;
         match serde_json::from_str(&raw) {
             Ok(mut data) => {
                 if clean_settings(&mut data, &names) {
                     inventory.add("trellis", "conflict", file);
-                } else if names.is_match(&raw) {
+                } else if names.raw_matches(&raw) {
                     inventory.add("trellis", "rule-source", file);
                 }
             }
-            Err(_) if names.is_match(&raw) => inventory.add("trellis", "conflict", file),
+            Err(_) if names.raw_matches(&raw) => inventory.add("trellis", "conflict", file),
             Err(_) => (),
         }
     }
@@ -354,7 +470,7 @@ pub(crate) fn cleanup(root: &Path, state: Option<&Path>, dry_run: bool) -> Resul
             let mut data: Value = serde_json::from_slice(&bytes)
                 .with_context(|| format!("Cannot safely edit {file}"))?;
             ensure!(
-                clean_settings(&mut data, &references(file, &hooks)?),
+                clean_settings(&mut data, &references(root, file, &hooks)?),
                 "Cannot safely isolate Trellis hooks in {file}"
             );
             let replacement = if data.as_object().is_some_and(|s| s.is_empty()) {

@@ -39,6 +39,7 @@ const ACTIVE_SESSION_VARS: [&str; 3] = [
 struct Document {
     source: &'static str,
     path: PathBuf,
+    root: Option<PathBuf>,
     modified_ms: i64,
     claude_dir: Option<String>,
 }
@@ -201,6 +202,7 @@ fn source_documents(source: &'static str, dir: PathBuf) -> impl Iterator<Item = 
                 source,
                 claude_dir,
                 path: entry.into_path(),
+                root: None,
                 modified_ms: DateTime::<Utc>::from(rounded).timestamp_millis(),
             })
         })
@@ -1198,6 +1200,8 @@ pub(crate) struct Session {
     title: String,
     updated_at: String,
     turn_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
 }
 
 fn selected_documents(
@@ -1205,19 +1209,27 @@ fn selected_documents(
     linked: Option<&[PathBuf]>,
     source: Option<&str>,
 ) -> Result<impl Iterator<Item = Document> + use<>> {
-    let mut locations = locations_scoped(root, source, linked.is_none())?;
-    if let Some(roots) = linked {
-        for target in roots {
-            if target != root {
-                locations.extend(locations_scoped(target, source, false)?);
-            }
+    let mut locations = Vec::new();
+    let others = linked
+        .into_iter()
+        .flatten()
+        .map(PathBuf::as_path)
+        .filter(|target| *target != root);
+    for target in std::iter::once(root).chain(others) {
+        for (name, dir) in locations_scoped(target, source, linked.is_none())? {
+            let owner = (linked.is_some() && matches!(name, "keel" | "custom"))
+                .then(|| target.to_path_buf());
+            locations.push((name, dir, owner));
         }
     }
     let mut seen = HashSet::new();
-    locations.retain(|location| seen.insert(location.clone()));
-    Ok(locations
-        .into_iter()
-        .flat_map(|(source, dir)| source_documents(source, dir)))
+    locations.retain(|(name, dir, _)| seen.insert((*name, dir.clone())));
+    Ok(locations.into_iter().flat_map(|(source, dir, owner)| {
+        source_documents(source, dir).map(move |mut doc| {
+            doc.root.clone_from(&owner);
+            doc
+        })
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -1365,6 +1377,7 @@ fn detail(
                 .unwrap_or(DateTime::UNIX_EPOCH)
                 .to_rfc3339_opts(SecondsFormat::Millis, true),
             turn_count: count,
+            root: doc.root.as_deref().map(display),
         },
     })
 }
@@ -1907,6 +1920,8 @@ pub(crate) struct Hit {
     snippet: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
 }
 
 fn skip_search_options(args: &str) -> (&str, bool) {
@@ -2331,6 +2346,7 @@ pub(crate) fn search_with_scope(
                 matches: highlights(&snippet, &parsed_query),
                 snippet,
                 timestamp: hit.timestamp,
+                root: doc.root.as_deref().map(display),
             })
         })
         .take(options.limit)
@@ -2385,6 +2401,7 @@ mod tests {
         Document {
             source: "codex",
             path: PathBuf::from("unused-synthetic.jsonl"),
+            root: None,
             modified_ms: 0,
             claude_dir: None,
         }
@@ -2738,6 +2755,7 @@ mod tests {
             let doc = Document {
                 source,
                 path: file,
+                root: None,
                 modified_ms: 0,
                 claude_dir: None,
             };
@@ -2772,6 +2790,7 @@ mod tests {
         let doc = Document {
             source: "gemini",
             path: temp.path().join("bad.json"),
+            root: None,
             modified_ms: 0,
             claude_dir: None,
         };
@@ -2824,6 +2843,7 @@ mod tests {
         let doc = Document {
             source: "codex",
             path: PathBuf::from("fixture"),
+            root: None,
             modified_ms: 0,
             claude_dir: None,
         };
@@ -3113,6 +3133,7 @@ mod tests {
             source: "codex",
             claude_dir: None,
             path: temp.path().join("session.jsonl"),
+            root: None,
             modified_ms: 0,
         };
         let mut bytes = b"[]\nnot json\n{\"role\":\"user\",\"text\":\"\xff\"}\n".to_vec();

@@ -110,6 +110,8 @@ keel -C app mem search "接口变更计划" --scope linked
 
 不固定单仓根时，`keel rules match` 会将绝对文件路径按所属仓分组，从仓外父目录也适用。`keel rules match --git --linked` 分别匹配各选定仓的 Git 变更。Keel 不跨仓执行 Git 写操作，也不编排 Agent。
 
+跨仓 `keel` 和 `custom` 记忆结果携带所属仓库的 `root`。用 `keel -C <root> mem show <sessionId>` 继续读取，或将该 `root` 传给 MCP `keel_mem_show`。
+
 ## MCP 接入
 
 单个常驻 `keel mcp` 进程即可安全服务多个仓库（完美适配 MCP 聚合服务）。全部 15 个工具均支持最高优先级可选参数 `root`。
