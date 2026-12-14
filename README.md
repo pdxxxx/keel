@@ -24,7 +24,7 @@
 
 ---
 
-Keel is a single Rust binary (~3.6 MiB) that stores project rules, optional task specs, and check commands under `.keel/`, searches local session logs across seven tools, and exposes 15 tools over stdio MCP.
+Keel is a single Rust binary that stores project rules, optional task specs, and check commands under `.keel/`, searches local session logs across seven tools, and exposes 15 tools over stdio MCP.
 
 It does not manage sub-agents, install editor hooks, or tie you to a specific coding tool.
 
@@ -43,6 +43,16 @@ cargo install --git https://github.com/pdxxxx/keel --locked
 
 Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) are also attached to [GitHub Releases](https://github.com/pdxxxx/keel/releases).
 
+### Upgrading
+
+For an existing npm installation (Node.js 20+):
+
+```sh
+npm install -g @pdxxxx/keel@4.0.0 && keel --version
+```
+
+Expect `keel 4.0.0`. `keel update` refreshes managed repository templates, not the executable. Restart persistent MCP servers; `--lock-root` now defaults to project memory. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
+
 ## Quick Start
 
 ```sh
@@ -52,6 +62,7 @@ keel init                         # use keel init --claude to create a Claude Co
 # 2. Record a path-scoped rule
 keel rules add auth-rotation \
   --summary "Rotate refresh tokens atomically" \
+  --body "Concurrent refreshes must not invalidate the new token." \
   --paths "src/auth/**"
 
 # 3. Pull rules matching your current git diff
@@ -61,8 +72,13 @@ keel rules match --git
 keel mem search "refresh token" --scope project
 
 # 5. Run checks matching your current git diff (drop --git for all gates)
+keel verify --git --plan
 keel verify --git
 ```
+
+`--plan` previews only. After running, check `executed`, `coverage` and `gaps`: `passed: true` can mean zero checks ran. `--staged` filters by staged paths but runs against the working tree. [Cross-repository contracts](./docs/guide/architecture.md#contracts) can require checks in an unchanged SDK.
+
+Before editing, use `keel context --paths src/auth/session.rs` for constraints. Prefer active rules with `keel mem search "refresh" --scope project --intent current` and open a hit with `keel mem show <id> --around <turn>`. Save evidence with `keel verify --task <id> --record` and resume with `keel context --task <id>`.
 
 ## Existing Repos & Migration
 
@@ -85,7 +101,7 @@ Global flags: `-C, --root <PATH>` and `--json`. Writes require a real `.keel/con
 | `keel doctor` | Validates `.keel/config.yaml`, managed `AGENTS.md` and `CLAUDE.md` markers, `git`, and stale rules. |
 | `keel rules` | `list`, `match [paths...] [--body] [--git \| --staged \| --base <ref>]`, `show <id>`, `add <id>`, `check [--stale \| --strict]`. |
 | `keel task` | `create`, `list`, `show`, `link`, `unlink`, `done`, `reopen`, `archive`. Task IDs use today's date, replacing any date prefix in the slug; `done` suggests a gate or rule and can name relevant Git hotspots. |
-| `keel verify` | Runs gates in `.keel/config.yaml` (`--gate`, `--git`, `--staged`, `--base <ref>`, `--jobs N\|auto`, `--fail-fast`) with timeout and output-cap protection. |
+| `keel verify` | Preview with `--plan`; save evidence with `--task <id> --record`. Runs gates in `.keel/config.yaml` (`--gate`, `--git`, `--staged`, `--base <ref>`, `--jobs N\|auto`, `--fail-fast`) with timeout and output-cap protection. |
 | `keel context` | Read open tasks, changes, full matched rules, related sessions, and Git hotspots in one call. |
 | `keel hotspots` | Ranks existing files by recent churn and bugfix commits (`--commits`, `--limit`). |
 | `keel mem` | `sources`, `sessions`, `search`, `show` (`--scope project \| linked \| all`) across `.keel/`, Claude Code, Codex, OpenCode, Antigravity, Gemini, and custom dirs. |
@@ -135,7 +151,7 @@ codex mcp add keel -- keel mcp
 }
 ```
 
-Pass `--root <path> --lock-root` if you want to pin an instance to a single repository.
+Use `--root <path> --lock-root` to fence repository access and default memory to `project`. `--memory-scope project|linked|all` limits search, session lists, opening by ID and context.
 
 `keel_mem_search` accepts `excludeSession` and `includeActive`. `keel_task_update` with `action: "done"` returns `distillHint` without writing it to `meta.json`.
 

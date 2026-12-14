@@ -47,7 +47,7 @@ For Claude Code, run `keel init --claude` to create its `CLAUDE.md` entry file. 
 ### Prompt for your coding agent (new repository)
 
 ```text
-Initialize Keel in this repository using the installed `keel` CLI (verify `keel --version` is 3.x). Complete all steps without pausing, and do not run `git commit` or `git push`:
+Initialize Keel in this repository using the installed `keel` CLI (verify `keel --version` is 4.x). Complete all steps without pausing, and do not run `git commit` or `git push`:
 
 1. Run `keel init`.
 2. Review `.keel/config.yaml`: replace or add real `verify.gates` commands based on the repo manifests and CI workflows (add `paths` on module gates in monorepos). If this is a brand-new empty repo with no build scripts yet, leave `verify.gates: []` instead of inventing fake commands. Add any existing ADR directory (e.g. `docs/adr`) to `memory.sources`.
@@ -70,29 +70,49 @@ keel mem search "shared interface" --scope linked --repo ../shared-sdk --repo /o
 
 Record recurring links in `.keel/config.yaml` using top-level `repos` ([configuration example](./architecture)). Then use `keel verify --linked` or `keel task list --linked`. Unavailable configured links are reported and skipped, so a partial checkout still works. IDE clients can also expose several workspace folders through MCP without changing the file.
 
-## Upgrading existing projects
+## Upgrade to Keel 4.0.0 {#upgrade}
 
-After upgrading the `keel` binary, refresh managed templates in an existing repository safely:
+### Once per machine
+
+Check `keel --version` and the active executable with `Get-Command keel -All` on Windows or `type -a keel` in Bash or zsh. Keep the original installer. Choose just one of the following commands in PowerShell 7, Bash or zsh.
+
+**npm (Node.js 20+):**
+
+```sh
+npm install -g @pdxxxx/keel@4.0.0 && keel --version
+```
+
+**Cargo (Rust 1.89+):**
+
+```sh
+cargo install --git https://github.com/pdxxxx/keel.git --tag v4.0.0 --locked --force && keel --version
+```
+
+In Windows PowerShell 5.1, run the two commands separately. For a standalone installation, download the matching [release asset](https://github.com/pdxxxx/keel/releases/tag/v4.0.0), check it against `SHA256SUMS.txt` and replace the existing executable.
+
+Expect `keel 4.0.0`. If the old version still runs, check PATH order, the npm launcher's `KEEL_BINARY` override and any absolute MCP command paths. Restart persistent Keel MCP servers and refresh the client's tool list.
+
+### Once per project, if needed
+
+`keel update` refreshes repository templates, not the executable. In initialized projects, preview with `keel update --dry-run` and review local customizations first.
 
 ```sh
 keel update
 keel doctor
+keel rules check --strict
+keel verify --plan
 ```
 
-`keel update` updates only the `AGENTS.md` block, `.keel/rules/index.md`, and `.agents/skills/keel-*` files — it never touches your `.keel/config.yaml`, `.keel/rules/*.md`, or `.keel/tasks/`.
+The update refreshes managed blocks, the rules index and standard skills. It preserves configuration, user rules and tasks. If your team already committed the updated templates, pull them and run the checks. Review commands before running `keel verify` and inspect `coverage` and `gaps`.
 
-Put private paths, local checkout aliases, and machine-specific parallelism in [local overrides](./architecture), not in tracked `.keel/config.yaml`.
+From 3.x: `--lock-root` defaults to project memory. MCP clients must send `gates`, `paths` and `repos` as string arrays and correlate replies by request ID. Correct unknown rule fields such as `path` instead of `paths`.
 
-### Prompt for your coding agent (upgrade to Keel 3.x)
+### Copy into your coding agent
 
 ```text
-Upgrade this repository's Keel setup to the installed Keel 3.x binary (`keel --version`). Do not run `git commit` or `git push`:
-
-1. Check project files (such as `package.json`, CI workflows, or repo-local MCP configs like `.mcp.json` / `.cursor/mcp.json`) for legacy `keel-cli`, `@pdxxxx/keel@1.x`, or standalone `keel-mcp` references; update them to `keel` / `keel mcp` without touching unrelated dependencies.
-2. Run `keel update --dry-run`, then `keel update` to refresh managed templates (`AGENTS.md` block, `.keel/rules/index.md`, `.agents/skills/keel-*`) without using `--reset-config`.
-3. Inspect `.keel/config.yaml` and `.keel/rules/*.md` for outdated commands or dead globs.
-4. Run `keel doctor`, `keel rules check --strict`, and `keel verify`.
-5. Report changed files, verification results, and any manual follow-ups.
+Upgrade the active Keel installation on this machine to 4.0.0. Check the version, all PATH matches and any MCP command paths. Keep the existing installer; do not install a second copy. Use npm install -g @pdxxxx/keel@4.0.0 for npm, or cargo install --git https://github.com/pdxxxx/keel.git --tag v4.0.0 --locked --force for Cargo. For standalone binaries verify the asset against the release manifest.
+Check keel --version in a fresh shell and serverInfo.version on a newly started MCP server. Do not interrupt active sessions; report any host restart needed.
+Only in this initialized repository, preview keel update --dry-run and protect local edits before refreshing managed files. Do not reset configuration, commit or push. Run keel doctor, keel rules check --strict and keel verify --plan. Review gate commands before running keel verify. Report the actual path, version, failures and coverage gaps.
 ```
 
 ## Day-to-day usage
@@ -100,6 +120,6 @@ Upgrade this repository's Keel setup to the installed Keel 3.x binary (`keel --v
 Start a session with `keel context` (or `keel context --linked` for directly associated repositories). It is read-only and includes open tasks, Git changes, relevant rule bodies, recent sessions, and hotspots. When you need just one rule, run `keel rules show <id>`.
 
 
-- **Small edits**: check `keel rules match --git`, make the edit, run `keel verify --git`. No task folder needed.
+- **Small edits**: check `keel context --paths <file>`, make the edit, run `keel verify --git`. No task folder needed.
 - **Multi-step work**: run `keel task create "Refactor session refresh" --slug session-refresh`, keep goals and acceptance criteria in `spec.md`, and `keel task archive <id>` when done.
-- **Capturing lessons**: promote checks to `.keel/config.yaml` when automatable; otherwise run `keel rules add <id> --summary "..." --paths "..."`.
+- **Capturing lessons**: promote checks to `.keel/config.yaml` when automatable; otherwise run `keel rules add <id> --summary "..." --paths "..." --body "..."`.

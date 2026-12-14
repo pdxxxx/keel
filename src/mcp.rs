@@ -25,8 +25,13 @@ fn tool(name: &str, description: &str, mut properties: Value, required: &[&str])
     json!({"name": name, "description": description, "inputSchema": schema})
 }
 
-fn tools() -> Value {
-    let scope = json!({"type":"string", "enum":["project","linked","all"], "default":"all"});
+fn tools(policy: &str) -> Value {
+    let scopes = match policy {
+        "project" => vec!["project"],
+        "linked" => vec!["project", "linked"],
+        _ => vec!["project", "linked", "all"],
+    };
+    let scope = json!({"type":"string", "enum":scopes, "default":policy});
     let repos = json!({"type":"array","items":{"type":"string","minLength":1},"description":"Repositories by configured alias or a path relative to the target root."});
     let include_linked = json!({"type":"boolean","description":"Include directly configured and IDE-advertised repositories."});
     let include_worktrees = json!({"type":"boolean","default":true,"description":"Include sessions from sibling Git worktrees in scope."});
@@ -52,22 +57,30 @@ fn tools() -> Value {
         tool("keel_task_show", "Read a task's metadata and living spec.md contents, optionally by repository-qualified ID.", json!({"id": {"type": "string"}, "includeLinked": include_linked, "repos": repos}), &["id"]),
         tool("keel_verify", "Run configured deterministic verification gates from .keel/config.yaml.", json!({
             "gates": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of gate names to run."},
+            "plan":{"type":"boolean","description":"Preview the selection without running gates."},
+            "record":{"type":"boolean","description":"Save a compact verification record for task."},
             "failFast": {"type": "boolean"},
             "jobs": {"oneOf":[{"type":"integer","minimum":1},{"const":"auto"}]},
             "git": {"type":"boolean", "description":"Filter by uncommitted changes unless gate names are supplied."},
-            "staged": {"type":"boolean"}, "base": {"type":"string"},
+            "staged": {"type":"boolean","description":"Select by staged paths; commands run in the working tree."}, "base": {"type":"string"},
             "linked": include_linked, "repos": repos, "task": {"type":"string"}
         }), &[]),
         tool("keel_mem_search", "Search across local AI coding transcripts and repository Keel task/rule artifacts.", json!({
             "query": {"type":"string"}, "source": source, "limit": {"type": "number"}, "scope": scope, "repos": repos, "includeWorktrees": include_worktrees,
             "since": {"type":"string"}, "role": {"type":"string","enum":["user","assistant","artifact"]}, "perSession": {"type":"integer","minimum":1,"default":1},
+            "intent":{"type":"string","enum":["history","current"],"default":"history"},
             "excludeSession": {"type": "string", "description": "Exclude a session by full ID, ID suffix, or part of its transcript filename stem."},
             "includeActive": {"type": "boolean", "default": false, "description": "Ignore environment-based session exclusions; still apply excludeSession."}
         }), &["query"]),
         tool("keel_mem_sessions", "List recent local AI coding sessions and repository artifacts.", json!({
             "source": source, "limit": {"type": "number"}, "scope":scope, "repos": repos, "includeWorktrees": include_worktrees
         }), &[]),
-        tool("keel_mem_show", "Read a memory session by full ID or unique suffix. For linked results, pass the result's root.", json!({"sessionId":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":30}}), &["sessionId"]),
+        tool("keel_mem_show", "Read a memory session by full ID or unique suffix. For linked results, pass the result's root.", json!({
+            "sessionId":{"type":"string"}, "scope":scope, "includeWorktrees":include_worktrees,
+            "limit":{"type":"integer","minimum":1,"default":30},
+            "around":{"type":"integer","minimum":1,"description":"1-based turn from a hit."},
+            "before":{"type":"integer","minimum":0}, "after":{"type":"integer","minimum":0}
+        }), &["sessionId"]),
         tool("keel_rules_add", "Create or replace a scoped engineering rule.", json!({"id":{"type":"string"},"summary":{"type":"string"},"severity":{"type":"string","enum":["invariant","guideline","adr"]},"paths":{"type":"array","items":{"type":"string"}},"body":{"type":"string"},"force":{"type":"boolean"}}), &["id","summary"]),
         tool("keel_task_update", "Update a task status or link/unlink repositories. The done response includes a distillHint.", json!({"id":{"type":"string"},"action":{"type":"string","enum":["done","reopen","archive","link","unlink"]},"repos":repos}), &["id","action"]),
         tool("keel_hotspots", "Rank existing project files by recent changes and bugfix commits.", json!({"commits":{"type":"integer","minimum":1,"default":100},"limit":{"type":"integer","minimum":1,"default":10}}), &[]),
@@ -76,6 +89,7 @@ fn tools() -> Value {
             "git":{"type":"boolean","default":true},
             "includeLinked":include_linked, "repos":repos,
             "includeBody":{"type":"boolean","default":true},
+            "paths":{"type":"array","items":{"type":"string","minLength":1}}, "task":{"type":"string"},
             "sessionLimit":{"type":"integer","minimum":0,"default":5},
             "hotspotLimit":{"type":"integer","minimum":0,"default":5}
         }), &[])
@@ -92,6 +106,53 @@ fn text(message: String, is_error: bool) -> Value {
 
 fn payload(value: impl Serialize, is_error: bool) -> Result<Value> {
     Ok(text(serde_json::to_string_pretty(&value)?, is_error))
+}
+
+// Reject malformed selectors before performing the requested operation.
+// All list-valued tool arguments in the catalog are arrays of nonblank strings.
+fn validate_arguments(name: &str, args: &Value) -> Result<()> {
+    static CATALOG: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| tools("all"));
+    let Some(tool) = CATALOG["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+    else {
+        bail!("Unknown tool: {name}");
+    };
+    let schema = &tool["inputSchema"];
+    for key in schema["required"].as_array().into_iter().flatten() {
+        required(args, key.as_str().unwrap())?;
+    }
+    let Some(fields) = args.as_object() else {
+        bail!("Expected tool arguments to be an object");
+    };
+    for (key, value) in fields {
+        let field = &schema["properties"][key];
+        let valid = match field["type"].as_str() {
+            Some("array") => value.as_array().is_some_and(|a| {
+                a.iter()
+                    .all(|v| v.as_str().is_some_and(|s| !trim(s).is_empty()))
+            }),
+            Some("boolean") => value.is_boolean(),
+            Some("number") => value.is_number(),
+            Some("integer") => value.as_u64().is_some_and(|n| {
+                n >= field["minimum"].as_u64().unwrap_or(0) && usize::try_from(n).is_ok()
+            }),
+            Some("string") => value.is_string(),
+            _ => key == "jobs" && field.get("oneOf").is_some(), // Deserialized by Jobs.
+        };
+        anyhow::ensure!(valid, "Invalid {key} for {name}");
+        // Source and action use the core's more specific diagnostics.
+        if !matches!(
+            key.as_str(),
+            "source" | "action" | "severity" | "role" | "scope"
+        ) && let Some(choices) = field["enum"].as_array()
+        {
+            anyhow::ensure!(choices.contains(value), "Invalid {key} for {name}");
+        }
+    }
+    Ok(())
 }
 
 fn strings<'args>(args: &'args Value, field: &str) -> Vec<&'args str> {
@@ -232,17 +293,44 @@ fn call(
     args: &Value,
     cancel: Option<&AtomicBool>,
 ) -> Result<Value> {
+    validate_arguments(name, args)?;
     let root = &selected.path;
     let repo_refs = repo_selectors(args)?;
+    let restricted = roots.memory_scope != "all";
+    if name.starts_with("keel_mem_") && restricted {
+        anyhow::ensure!(
+            !selected.fallback,
+            "Memory access requires a selected repository"
+        );
+        let boundary = if roots.locked_root().is_some() {
+            "locked root memory policy"
+        } else {
+            "memory policy"
+        };
+        anyhow::ensure!(
+            repo_refs.is_empty(),
+            "The {boundary} does not allow ad hoc repositories"
+        );
+        let requested = args["scope"].as_str().unwrap_or(&roots.memory_scope);
+        anyhow::ensure!(
+            requested == "project" || (requested == "linked" && roots.memory_scope == "linked"),
+            "Memory scope exceeds the {boundary}: {}",
+            roots.memory_scope
+        );
+    }
     let advertised = roots.workspace_refs(root);
     let options = |include_linked| linked::Options {
         explicit: &repo_refs,
         include_linked,
-        advertised: if include_linked { &advertised } else { &[] },
+        advertised: if include_linked && !(restricted && name.starts_with("keel_mem_")) {
+            &advertised
+        } else {
+            &[]
+        },
         locked_root: roots.locked_root(),
     };
     let scope = || match args.get("scope") {
-        None => Ok("all"),
+        None => Ok(roots.memory_scope.as_str()),
         Some(value) if value == "all" => Ok("all"),
         Some(value) if value == "project" => Ok("project"),
         Some(value) if value == "linked" => Ok("linked"),
@@ -250,6 +338,7 @@ fn call(
     };
     let memory_scope = || -> Result<mem::MemoryScope<'_>> {
         Ok(mem::MemoryScope {
+            restricted,
             include_worktrees: bool_arg(args, "includeWorktrees", true)?,
             locked_root: roots.locked_root(),
         })
@@ -292,6 +381,12 @@ fn call(
                 selected,
                 context::Options {
                     changes: bool_arg(args, "git", true)?.then_some(git::Changes::Working),
+                    task: optional_string(args, "task")?,
+                    paths: &strings(args, "paths")
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                    memory_policy: &roots.memory_scope,
                     linked: options(bool_arg(args, "includeLinked", false)?),
                     include_body: bool_arg(args, "includeBody", true)?,
                     sessions: count_arg(args, "sessionLimit", 5)?,
@@ -353,36 +448,27 @@ fn call(
                 .cloned()
                 .map(serde_json::from_value::<Jobs>)
                 .transpose()?;
-            let names = strings(args, "gates");
-            let fail_fast = args["failFast"] == true;
-            let mode = verify_mode(args)?;
-            let options = options(args["linked"] == true);
-            let task_id = optional_string(args, "task")?;
-            if options.requested() || task_id.is_some() {
-                let refs = task_id
-                    .map(|id| tasks::task_repos(root, id))
-                    .transpose()?
-                    .unwrap_or_default();
-                let targets = options.with_task(root, &refs)?;
-                let report = verify::run_many(
-                    &targets.targets,
-                    &targets.skipped_repos,
-                    &names,
-                    fail_fast,
-                    mode,
+            let (report, success) = verify::check(
+                root,
+                options(args["linked"] == true),
+                crate::plan::Request {
+                    names: &strings(args, "gates"),
+                    mode: verify_mode(args)?,
                     jobs,
-                    cancel,
-                )?;
-                payload(&report, !report.passed)
-            } else {
-                let report = verify::run(root, &names, fail_fast, mode, jobs, cancel)?;
-                payload(&report, !report.passed)
-            }
+                    fail_fast: args["failFast"] == true,
+                    preview: args["plan"] == true,
+                    record: args["record"] == true,
+                    task: optional_string(args, "task")?,
+                },
+                cancel,
+            )?;
+            payload(report, !success)
         }
         "keel_mem_search" => {
             let scope = scope()?;
             let exclude_session = args["excludeSession"].as_str();
             let filters = mem::SearchOptions {
+                current: args["intent"] == "current",
                 source: args["source"].as_str(),
                 limit: limit(args, 15),
                 project_only: scope == "project",
@@ -445,10 +531,42 @@ fn call(
                 )
             }
         }
-        "keel_mem_show" => payload(
-            mem::show(root, required(args, "sessionId")?, positive("limit", 30))?,
-            false,
-        ),
+        "keel_mem_show" => {
+            let scope = scope()?;
+            let projects = match scope {
+                "linked" => Some(
+                    options(true)
+                        .resolve(root)?
+                        .targets
+                        .into_iter()
+                        .map(|r| r.root)
+                        .collect::<Vec<_>>(),
+                ),
+                "project" => Some(Vec::new()),
+                _ => None,
+            };
+            let number = |key| args.get(key).map(|_| count_arg(args, key, 0)).transpose();
+            anyhow::ensure!(
+                args.get("limit").is_none() || args.get("around").is_none(),
+                "limit conflicts with around"
+            );
+            let window = mem::Window::new(
+                count_arg(args, "limit", 30)?,
+                number("around")?,
+                number("before")?,
+                number("after")?,
+            )?;
+            payload(
+                mem::show(
+                    root,
+                    required(args, "sessionId")?,
+                    window,
+                    projects.as_deref(),
+                    memory_scope()?,
+                )?,
+                false,
+            )
+        }
         "keel_rules_add" => {
             let id = required(args, "id")?;
             let summary = required(args, "summary")?;
@@ -522,13 +640,14 @@ fn handle_request(
                 "serverInfo": {"name": env!("CARGO_PKG_NAME"), "version": env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
-        "tools/list" => tools(),
+        "tools/list" => tools(&roots.memory_scope),
         "tools/call" => {
             let params = &request["params"];
             let Some(name) = params["name"].as_str().filter(|name| !name.is_empty()) else {
                 return Some(error(id, -32602, "Missing tool name"));
             };
-            let args = &params["arguments"];
+            let empty = json!({});
+            let args = params.get("arguments").unwrap_or(&empty);
             if args.get("root").is_some_and(|raw| !raw.is_string()) {
                 let mut result = text(format!("Invalid root directory: {}", args["root"]), true);
                 result["_meta"] = json!({"root": null});
@@ -541,6 +660,7 @@ fn handle_request(
                 };
                 let resolve_call = || -> Result<(RootSelection, Option<Value>)> {
                     if args.get("root").is_none()
+                        && !(roots.memory_scope != "all" && name.starts_with("keel_mem_"))
                         && matches!(
                             name,
                             "keel_rules_match"
@@ -570,7 +690,8 @@ fn handle_request(
                         || args["repos"]
                             .as_array()
                             .is_some_and(|repos| !repos.is_empty());
-                    let selected = if name == "keel_verify" && select_many {
+                    let selected = if name == "keel_verify" && select_many && args["record"] != true
+                    {
                         roots.for_linked_call(name, raw, &match_paths, true)?
                     } else {
                         roots.for_call(name, raw, &match_paths)?
@@ -673,6 +794,36 @@ fn write_frame(output: &mut impl Write, frame: &Value) -> io::Result<()> {
     output.flush()
 }
 
+// Only verification runs off the event loop. A single worker bounds execution;
+// ordinary reads and root notifications still use the session's live state.
+struct ActiveVerification {
+    job: Option<std::thread::JoinHandle<Option<Value>>>,
+    cancellation: Option<(String, Arc<AtomicBool>)>,
+}
+
+impl Drop for ActiveVerification {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            if let Some((_, cancel)) = &self.cancellation {
+                cancel.store(true, Ordering::Release);
+            }
+            let _ = job.join();
+        }
+    }
+}
+
+fn forget_request(flags: &CancelFlags, request: Option<(String, Arc<AtomicBool>)>) {
+    if let Some((id, flag)) = request {
+        let mut locked = flags.lock().unwrap_or_else(|e| e.into_inner());
+        if locked
+            .get(&id)
+            .is_some_and(|current| Arc::ptr_eq(current, &flag))
+        {
+            locked.remove(&id);
+        }
+    }
+}
+
 pub fn serve_session(
     mut roots: McpRoots,
     input: impl BufRead + Send + 'static,
@@ -689,23 +840,86 @@ pub fn serve_session(
     let mut roots_query = None;
     let mut roots_generation = 0_u64;
     let mut refresh_pending = false;
+    let mut active: Option<ActiveVerification> = None;
+    let mut queued = std::collections::VecDeque::new();
+    let mut eof = false;
     loop {
         verify::check_interrupted()?;
-        let frame = rx.recv_timeout(std::time::Duration::from_millis(25));
-        verify::check_interrupted()?;
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        if active
+            .as_ref()
+            .is_some_and(|work| eof || work.job.as_ref().unwrap().is_finished())
+        {
+            let mut work = active.take().unwrap();
+            let response = work
+                .job
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| io::Error::other("Verification worker failed"))?;
+            forget_request(&flags, work.cancellation.take());
+            verify::check_interrupted()?;
+            if let Some(response) = response {
+                write_frame(&mut output, &response)?;
+            }
+        }
+        let pending = if active.is_none() {
+            queued.pop_front()
+        } else {
+            None
         };
-        let Some(Frame {
+        let (frame, snapshot) = if let Some((frame, snapshot)) = pending {
+            (frame, Some(snapshot))
+        } else if eof {
+            break;
+        } else {
+            match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(Ok(Some(frame))) => (frame, None),
+                Ok(Ok(None)) => {
+                    write_frame(&mut output, &error(&Value::Null, -32700, "Parse error"))?;
+                    continue;
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    eof = true;
+                    continue;
+                }
+            }
+        };
+        verify::check_interrupted()?;
+        let tool = (frame.value["method"] == "tools/call")
+            .then(|| frame.value["params"]["name"].as_str())
+            .flatten();
+        if active.is_some()
+            && matches!(
+                tool,
+                Some("keel_verify" | "keel_rules_add" | "keel_task_create" | "keel_task_update")
+            )
+        {
+            queued.push_back((frame, roots.clone()));
+            continue;
+        }
+        if tool == Some("keel_verify") {
+            let mut snapshot = snapshot.unwrap_or_else(|| roots.clone());
+            let Frame {
+                value,
+                cancellation,
+            } = frame;
+            let cancel = cancellation.as_ref().map(|(_, flag)| flag.clone());
+            let job = std::thread::Builder::new()
+                .name("keel-verify".into())
+                .spawn(move || handle_request(&mut snapshot, &value, cancel.as_deref()))?;
+            active = Some(ActiveVerification {
+                job: Some(job),
+                cancellation,
+            });
+            continue;
+        }
+        let Frame {
             value,
             cancellation,
-        }) = frame?
-        else {
-            write_frame(&mut output, &error(&Value::Null, -32700, "Parse error"))?;
-            continue;
-        };
+        } = frame;
+        let mut snapshot = snapshot;
         let method = value["method"].as_str();
         if method == Some("initialize") {
             roots_query = None;
@@ -724,25 +938,14 @@ pub fn serve_session(
                 roots.replace_roots(&value["result"]["roots"]);
             }
         } else if let Some(response) = handle_request(
-            &mut roots,
+            snapshot.as_mut().unwrap_or(&mut roots),
             &value,
             cancellation.as_ref().map(|(_, flag)| flag.as_ref()),
         ) {
-            // A running verify has now joined its gates. Process interrupts
-            // shut down the server; normal per-request cancellation still
-            // returns the tool result and leaves the session usable.
             verify::check_interrupted()?;
             write_frame(&mut output, &response)?;
         }
-        if let Some((id, flag)) = cancellation {
-            let mut locked = flags.lock().unwrap_or_else(|e| e.into_inner());
-            if locked
-                .get(&id)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &flag))
-            {
-                locked.remove(&id);
-            }
-        }
+        forget_request(&flags, cancellation);
         verify::check_interrupted()?;
         if refresh_pending && roots_query.is_none() {
             refresh_pending = false;

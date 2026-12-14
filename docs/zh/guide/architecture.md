@@ -1,6 +1,6 @@
 # 架构与磁盘格式
 
-Keel 是一个单文件纯 Rust 可执行程序（`keel`），CLI 与 13 工具 stdio MCP 服务共用同一套源码。
+Keel 是一个单文件纯 Rust 可执行程序（`keel`），CLI 与 提供 15 个工具的 stdio MCP 服务共用同一套源码。
 
 ## 设计边界
 
@@ -61,6 +61,29 @@ repos:
 
 跨仓任务仍在所属仓保存唯一的 `spec.md`，并在 `meta.json` 可选记录 `repos`。配置别名保存为名称，临时显式路径尽可能保存为相对路径。
 
+### 跨仓契约 {#contracts}
+
+在主仓的 `.keel/config.yaml` 声明哪些变更必须检查消费方。下面的 `contract` 是 SDK 仓库自己定义的门禁名。
+
+```yaml
+version: 1
+repos:
+  - { name: sdk, path: ../sdk }
+verify:
+  gates:
+    - { name: producer, command: npm run check-schema }
+contracts:
+  - name: public-api
+    changes: ["openapi/**"]
+    verify: ["self:producer", "sdk:contract"]
+```
+
+修改 `openapi/model.json` 后先执行 `keel verify --git --plan`。即使 SDK 的工作区没有改动，计划也应列出 `sdk` 的 `contract`。去掉 `--plan` 后，主仓先执行。SDK 的测试应读取 `KEEL_CONTRACT_ROOT` 下的 `openapi/model.json`；若用生成文件，主仓门禁要先产出该文件，消费方不要改用旧的已发布版本。
+
+- 全量验证检查全部契约；增量验证按主仓路径触发。只因契约被加入的仓库仅运行指定门禁和其必需门禁。显式 `--gate` 是局部检查，不自动引入契约仓库。
+- 缺少已触发的契约仓库、门禁，或平台不满足时，验证失败。普通可选关联仍可跳过。仓库项可加 `required: true`，使其在常规验证中始终必需；门禁项的 `required: true` 让它不受路径筛选影响。
+- `self` 指主仓，其他名称是主仓配置里的直接别名。不会递归执行消费方的契约。仍遵守根目录边界、配置顺序和取消。只在受信任的仓库执行配置中的命令。
+
 ### 本机私有配置
 
 把本机覆盖写入 `.keel/config.local.yaml`，并加入 `.gitignore`。
@@ -97,7 +120,7 @@ memory:
 
 非法字段或类型错误会由 `keel doctor` 报出，并在执行门禁前 fail-closed 拦截。
 
-`env` 为单个门禁注入字符串环境变量；键不能为空，且不得含 `=` 或 NUL。`os` 可列 `windows`、`macos`、`linux` 或 `unix`（匹配 macOS 和 Linux）。平台不匹配的门禁列到 `skipped`，不算失败。
+`env` 为单个门禁注入字符串环境变量；键不能为空，且不得含 `=` 或 NUL。`os` 可列 `windows`、`macos`、`linux` 或 `unix`（匹配 macOS 和 Linux）。平台不匹配的门禁列到 `skipped`；必需门禁被跳过会失败。
 
 ### 记忆检索（`src/mem.rs`）
 

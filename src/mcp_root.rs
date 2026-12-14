@@ -45,7 +45,9 @@ fn file_uri(raw: &str) -> Option<PathBuf> {
     Some(directory)
 }
 
+#[derive(Clone)]
 pub struct McpRoots {
+    pub(crate) memory_scope: String,
     cwd: PathBuf,
     startup: Option<PathBuf>,
     locked: Option<PathBuf>,
@@ -72,6 +74,7 @@ impl McpRoots {
             None
         };
         Ok(Self {
+            memory_scope: if lock_root { "project" } else { "all" }.to_owned(),
             cwd,
             startup,
             locked,

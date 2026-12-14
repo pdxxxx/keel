@@ -1,6 +1,7 @@
 use crate::{
+    evidence::{self, Handoff},
     git, linked, paths,
-    paths::{ascii_slug, read_text, relative, trim},
+    paths::{read_text, relative, trim},
     repos,
 };
 use anyhow::{Result, bail};
@@ -33,6 +34,8 @@ pub(crate) struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]
     distill_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    acceptance: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     root: Option<String>,
@@ -43,6 +46,8 @@ pub(crate) struct Detail {
     #[serde(flatten)]
     record: Record,
     spec: String,
+    #[serde(flatten)]
+    handoff: Handoff,
 }
 
 fn record(root: &Path, dir: &Path, meta: Meta) -> Record {
@@ -51,6 +56,7 @@ fn record(root: &Path, dir: &Path, meta: Meta) -> Record {
         dir: relative(root, dir),
         spec_file: relative(root, &dir.join("spec.md")),
         distill_hint: None,
+        acceptance: None,
         repo: None,
         root: None,
     }
@@ -101,11 +107,11 @@ pub(crate) fn create_linked(
         bail!("Task title cannot be empty.");
     }
     let now = Local::now();
-    let slug = ascii_slug(
+    let slug = paths::slug(
         slug.map(trim)
             .filter(|slug| !slug.is_empty())
             .unwrap_or(title),
-        "",
+        char::is_alphanumeric,
     );
     let slug = slug.trim_matches('-');
     let mut parts = slug.splitn(4, '-');
@@ -119,11 +125,10 @@ pub(crate) fn create_linked(
     } else {
         slug
     };
-    let slug = if slug.is_empty() {
-        "task"
-    } else {
-        &slug[..slug.len().min(48)]
-    };
+    let slug: String = if slug.is_empty() { "task" } else { slug }
+        .chars()
+        .take(48)
+        .collect();
     let base = format!("{}-{slug}", now.format("%Y-%m-%d"));
     let tasks = root.join(".keel/tasks");
     crate::paths::check_write(root, &tasks)?;
@@ -132,6 +137,11 @@ pub(crate) fn create_linked(
     let mut suffix = 2;
     let dir = loop {
         let dir = tasks.join(&id);
+        if tasks.join("archive").join(&id).try_exists()? {
+            id = format!("{base}-{suffix}");
+            suffix += 1;
+            continue;
+        }
         match fs::create_dir(&dir) {
             Ok(()) => break dir,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -218,6 +228,11 @@ fn find_task(root: &Path, id: &str) -> Result<Option<(std::path::PathBuf, Meta)>
 
 fn task(root: &Path, id: &str) -> Result<(std::path::PathBuf, Meta)> {
     find_task(root, id)?.ok_or_else(|| anyhow::anyhow!("Task not found: {id}"))
+}
+
+pub(crate) fn acceptance(root: &Path, id: &str, recording: bool) -> Result<evidence::Acceptance> {
+    let (dir, _) = task(root, id)?;
+    evidence::acceptance(root, &dir, recording)
 }
 
 pub(crate) fn task_repos(root: &Path, id: &str) -> Result<Vec<String>> {
@@ -343,10 +358,15 @@ pub(crate) fn update(root: &Path, id: &str, action: &str) -> Result<Record> {
         bail!("Invalid action: expected done, reopen or archive")
     }
     let (dir, mut meta) = task(root, id)?;
+    let checklist = if action == "done" {
+        Some(evidence::acceptance(root, &dir, false)?.checklist())
+    } else {
+        None
+    };
     crate::paths::check_write(root, &dir.join("meta.json"))?;
+    let tasks = root.join(".keel/tasks");
+    let archived = tasks.join("archive");
     let dest = if action == "archive" {
-        let tasks = root.join(".keel/tasks");
-        let archived = tasks.join("archive");
         let dest = archived.join(dir.strip_prefix(&tasks)?);
         crate::paths::check_write(root, &dest)?;
         if dir.starts_with(&archived) || dest.exists() {
@@ -354,12 +374,22 @@ pub(crate) fn update(root: &Path, id: &str, action: &str) -> Result<Record> {
         }
         fs::create_dir_all(dest.parent().unwrap())?;
         Some(dest)
+    } else if action == "reopen" && dir.starts_with(&archived) {
+        let name = dir.strip_prefix(&archived)?;
+        anyhow::ensure!(name.components().count() == 1, "Invalid archive ID: {id}");
+        let dest = tasks.join(name);
+        paths::check_write(root, &dest)?;
+        anyhow::ensure!(!dest.try_exists()?, "Active task already exists: {id}");
+        Some(dest)
     } else {
         None
     };
     meta.status = if action == "reopen" { "open" } else { "done" }.to_owned();
     meta.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let bytes = format!("{}\n", serde_json::to_string_pretty(&meta)?);
+    let mut source: Value = serde_json::from_slice(&fs::read(dir.join("meta.json"))?)?;
+    source["status"] = json!(meta.status);
+    source["updatedAt"] = json!(meta.updated_at);
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&source)?);
     if let Some(dest) = dest {
         fs::rename(&dir, &dest)?;
         if let Err(error) =
@@ -374,6 +404,7 @@ pub(crate) fn update(root: &Path, id: &str, action: &str) -> Result<Record> {
         let mut record = record(root, &dir, meta);
         if action == "done" {
             record.distill_hint = Some(distill_hint(root));
+            record.acceptance = checklist;
         }
         Ok(record)
     }
@@ -451,6 +482,7 @@ fn read_detail(root: &Path, dir: &Path, meta: Meta) -> Result<Detail> {
     let spec = read_text(&dir.join("spec.md"))?;
     Ok(Detail {
         record: record(root, dir, meta),
+        handoff: evidence::handoff(root, dir, &spec)?,
         spec,
     })
 }
@@ -496,14 +528,14 @@ mod tests {
     fn creation_matches_file_contract_and_reserves_unique_ids() {
         let repo = tempfile::tempdir().unwrap();
         let record = create(repo.path(), "  发布  ", None).unwrap();
-        assert!(record.meta.id.ends_with("-task"));
+        assert!(record.meta.id.ends_with("-发布"));
         assert_eq!(record.meta.title, "发布");
         assert!(
             create(repo.path(), "发布", Some("  "))
                 .unwrap()
                 .meta
                 .id
-                .ends_with("-task-2")
+                .ends_with("-发布-2")
         );
         let long = "X".repeat(60);
         let record = create(repo.path(), "long", Some(&long)).unwrap();

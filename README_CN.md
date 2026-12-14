@@ -24,7 +24,7 @@
 
 ---
 
-Keel 是一个单文件纯 Rust 可执行程序（约 3.6 MiB），把项目规则、可选任务文档和校验命令以纯文本存在 `.keel/` 下，跨 7 类本地数据源检索历史会话，并通过 stdio MCP 暴露 15 个工具。
+Keel 是一个单文件纯 Rust 可执行程序，把项目规则、可选任务文档和校验命令以纯文本存在 `.keel/` 下，跨 7 类本地数据源检索历史会话，并通过 stdio MCP 暴露 15 个工具。
 
 它不接管子 Agent 调度，不往编辑器里装私有 Hook，也不绑定特定 AI 工具。
 
@@ -43,6 +43,16 @@ cargo install --git https://github.com/pdxxxx/keel --locked
 
 Linux（`x86_64`、`aarch64`）、macOS（`arm64`、`x86_64`）与 Windows（`x86_64`）预编译单文件也可从 [GitHub Releases](https://github.com/pdxxxx/keel/releases) 直接下载。
 
+### 从旧版升级
+
+原来通过 npm 安装的机器（Node.js 20+）：
+
+```sh
+npm install -g @pdxxxx/keel@4.0.0 && keel --version
+```
+
+输出应为 `keel 4.0.0`。`keel update` 只刷新当前仓库的托管模板，不升级程序。升级后重启常驻 MCP；`--lock-root` 下默认只读项目记忆。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
+
 ## 快速开始
 
 ```sh
@@ -52,6 +62,7 @@ keel init                         # 使用 Claude Code 时可加 --claude 创建
 # 2. 添加一条按路径生效的规则
 keel rules add auth-rotation \
   --summary "Rotate refresh tokens atomically" \
+  --body "Concurrent refreshes must not invalidate the new token." \
   --paths "src/auth/**"
 
 # 3. 查找命中当前 git diff 的规则
@@ -61,8 +72,13 @@ keel rules match --git
 keel mem search "refresh token" --scope project
 
 # 5. 只运行命中当前变更的检查门禁（去掉 --git 跑全量）
+keel verify --git --plan
 keel verify --git
 ```
+
+`--plan` 只预览。实际运行后先看 `executed`、`coverage` 和 `gaps`：`passed: true` 也可能没有执行检查。`--staged` 按暂存路径筛选，命令读取工作区。[跨仓契约](./docs/zh/guide/architecture.md#contracts) 可在上游变更时强制检查未修改的 SDK。
+
+改前用 `keel context --paths src/auth/session.rs` 查约束，用 `keel mem search "刷新" --scope project --intent current` 优先看生效规则。`keel mem show <id> --around <turn>` 打开命中附近的对话。`keel verify --task <id> --record` 保存本次验证摘要，`keel context --task <id>` 继续交接。
 
 ## 老仓库接入、升级与迁移
 
@@ -85,7 +101,7 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 | `keel doctor` | 严格检查 `.keel/config.yaml`、`AGENTS.md` 和 `CLAUDE.md` 的托管标记、`git` 及过期规则。 |
 | `keel rules` | `list`、`match [paths...] [--body] [--git \| --staged \| --base <ref>]`、`show <id>`、`add <id>`、`check [--stale \| --strict]`。 |
 | `keel task` | `create`、`list`、`show`、`link`、`unlink`、`done`、`reopen`、`archive`。任务 ID 用当天日期替换 slug 自带的日期前缀；`done` 提示补门禁或规则，有交集时列出 Git 热点。 |
-| `keel verify` | 运行 `.keel/config.yaml` 中的门禁（支持 `--gate`、`--git`、`--staged`、`--base <ref>`、`--jobs N\|auto`、`--fail-fast`），自带超时强杀与输出截断。 |
+| `keel verify` | 用 `--plan` 预览、`--task <id> --record` 留存结果。运行 `.keel/config.yaml` 中的门禁（支持 `--gate`、`--git`、`--staged`、`--base <ref>`、`--jobs N\|auto`、`--fail-fast`），自带超时强杀与输出截断。 |
 | `keel context` | 一次只读返回开放任务、当前变更、完整命中规则、相关会话与 Git 热点。 |
 | `keel hotspots` | 按近期改动与 bugfix 频率列出高风险现存文件（`--commits`、`--limit`）。 |
 | `keel mem` | `sources`、`sessions`、`search`、`show`（支持 `--scope project \| linked \| all`），跨 `.keel/`、Claude Code、Codex、OpenCode、Antigravity、Gemini 与自定义目录流式检索。 |
@@ -135,7 +151,7 @@ codex mcp add keel -- keel mcp
 }
 ```
 
-如需强制锁死在单个仓库目录，传入 `--root <path> --lock-root`。
+用 `--root <path> --lock-root` 固定仓库范围，记忆上限默认变为 `project`。`--memory-scope project|linked|all` 控制搜索、会话列表、按 ID 打开和上下文的记忆范围。
 
 `keel_mem_search` 支持 `excludeSession` 和 `includeActive`；`keel_task_update` 的 `action: "done"` 响应包含 `distillHint`，不会写进 `meta.json`。
 

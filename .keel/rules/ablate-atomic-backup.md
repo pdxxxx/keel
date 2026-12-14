@@ -2,6 +2,7 @@
 id: ablate-atomic-backup
 summary: Verify backup SHA-256 before mutating repo and refuse restore on conflicts
 severity: invariant
+verifiedBy: [rust-tests]
 paths:
   - src/snapshot.rs
   - src/ablate.rs

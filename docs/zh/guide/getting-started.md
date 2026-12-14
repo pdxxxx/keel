@@ -49,7 +49,7 @@ AGENTS.md            # 托管块（<!-- KEEL:START --> ... <!-- KEEL:END -->）
 ### 交给 AI 一键初始化（新项目）
 
 ```text
-请使用本机已安装的 `keel`（先确认 `keel --version` 为 3.x）为当前项目初始化 Keel。全程自主完成，不要执行 `git commit` 或 `git push`：
+请使用本机已安装的 `keel`（先确认 `keel --version` 为 4.x）为当前项目初始化 Keel。全程自主完成，不要执行 `git commit` 或 `git push`：
 
 1. 执行 `keel init`。
 2. 核查 `.keel/config.yaml`：对照项目构建脚本与 CI 配置补全真实有效的 `verify.gates`（Monorepo 为模块门禁加上 `paths`）。如果是刚建好的空白仓库，保持 `verify.gates: []`，不要编造假命令。如有长期文档目录（如 `docs/adr`），加入 `memory.sources`。
@@ -72,29 +72,49 @@ keel mem search "共享接口" --scope linked --repo ../shared-sdk --repo /ops/s
 
 常用关联可写到 `.keel/config.yaml` 的顶层 `repos`（见[架构与配置](./architecture)），再用 `keel verify --linked` 或 `keel task list --linked`。本机缺少的已配置关联会报告并跳过，不妨碍部分检出。IDE 也可通过 MCP 直接提供多个工作区，不必改配置。
 
-## 升级已有 Keel 项目
+## 升级到 Keel 4.0.0 {#upgrade}
 
-升级本机 `keel` 二进制后，在老项目根目录执行：
+### 每台机器：沿用原安装方式
+
+先用 `keel --version` 看版本。Windows 用 `Get-Command keel -All`，macOS / Linux 用 `type -a keel` 检查实际路径。选择下面一种命令，避免 npm 和 Cargo 同时安装导致旧版本遮挡新版。
+
+**npm（Node.js 20+）**，在 PowerShell 7、Bash 或 zsh 执行：
+
+```sh
+npm install -g @pdxxxx/keel@4.0.0 && keel --version
+```
+
+**Cargo（Rust 1.89+）**，按发布标签构建：
+
+```sh
+cargo install --git https://github.com/pdxxxx/keel.git --tag v4.0.0 --locked --force && keel --version
+```
+
+Windows PowerShell 5.1 不支持 `&&`，请分别执行安装和版本检查。手动安装的机器从 [GitHub Release](https://github.com/pdxxxx/keel/releases/tag/v4.0.0) 下载对应平台文件，按 `SHA256SUMS.txt` 校验后替换原路径的程序。
+
+确认输出 `keel 4.0.0`。如果仍显示旧版本，检查 PATH 顺序、npm 启动器的 `KEEL_BINARY` 和 MCP 配置中的绝对路径。重启常驻 Keel MCP 服务并刷新客户端工具列表。
+
+### 每个项目：按需更新模板
+
+`keel update` 不会升级程序。已初始化的项目先用 `keel update --dry-run` 查看将刷新哪些托管文件，检查本地自定义内容后再执行：
 
 ```sh
 keel update
 keel doctor
+keel rules check --strict
+keel verify --plan
 ```
 
-`keel update` 只安全刷新 `AGENTS.md` 托管块、`.keel/rules/index.md` 和 `.agents/skills/keel-*`，绝不修改你的 `.keel/config.yaml`、规则或任务。
+`update` 会刷新托管块、规则索引和标准 Skills，保留项目配置、用户规则和任务。若团队已提交这些模板更新，其他机器拉取后只需检查。确认门禁命令可信再执行 `keel verify`，同时查看 `coverage` 与 `gaps`。
 
-私有路径、本机仓库别名或并发度请用 [本机覆盖配置](./architecture)，不要提交 `.keel/config.local.yaml`。
+从 3.x 升级时注意：`--lock-root` 默认使用 `project` 记忆范围。MCP 的 `gates`、`paths`、`repos` 必须是字符串数组，客户端应按请求 ID 接收响应。修正规则中的未知字段，例如将 `path` 改成 `paths`。
 
-### 交给 AI 一键升级（已有 Keel 项目 → 3.x）
+### 可复制的 AI 升级提示词
 
 ```text
-请将当前项目的 Keel 配置与托管文件升级到本机已安装的 Keel 3.x（先确认 `keel --version`）。不要执行 `git commit` 或 `git push`：
-
-1. 检查项目内是否有旧版 `keel-cli`、`@pdxxxx/keel@1.x` 或独立 `keel-mcp` 引用（包括 `package.json`、CI 脚本与项目级 `.mcp.json` / `.cursor/mcp.json` 等）；如有，按单二进制 `keel` / `keel mcp` 修正，不动无关配置。
-2. 先执行 `keel update --dry-run`，再执行 `keel update` 刷新托管文件（严禁使用 `--reset-config` 覆盖现有 `.keel/config.yaml`）。
-3. 检查 `.keel/config.yaml` 与 `.keel/rules/*.md` 是否有过期命令或失效 `paths`。
-4. 执行 `keel doctor`、`keel rules check --strict` 和 `keel verify`。
-5. 简要汇报变更文件、验收结果以及是否还有需要人工确认的残留项。
+请将这台机器实际使用的 Keel 升级到 4.0.0。先检查当前版本、PATH 中所有 keel 和 MCP 引用的路径，沿用原来的 npm、Cargo 或官方二进制安装方式，不并装第二份。npm 用 npm install -g @pdxxxx/keel@4.0.0；Cargo 按 https://github.com/pdxxxx/keel.git 的 v4.0.0 标签加 --locked --force 安装。手工安装时校验发布清单。
+确认新终端的 keel --version 和新启动的 MCP serverInfo.version。不要中断正在工作的会话；如需重启宿主，请告诉我。
+仅在当前已初始化的仓库执行 keel update --dry-run，保护自定义内容后再更新托管模板。不要重置配置、提交或推送。运行 keel doctor、keel rules check --strict 和 keel verify --plan；确认命令可信后运行 keel verify。报告实际路径、版本、失败项和未覆盖项。
 ```
 
 ## 日常怎么用
@@ -102,6 +122,6 @@ keel doctor
 开局可用 `keel context`，需要直接关联仓时用 `keel context --linked`。它只读汇总开放任务、Git 变更、命中规则的正文、最近会话和热点。只想看一条完整规则时用 `keel rules show <id>`。
 
 
-- **小改动**：改前跑 `keel rules match --git`，改完跑 `keel verify --git`，不需要建任务目录。
+- **小改动**：改前跑 `keel context --paths <file>`，改完跑 `keel verify --git`，不需要建任务目录。
 - **跨会话复杂任务**：`keel task create "Refactor session refresh" --slug session-refresh`，在单份 `spec.md` 里维护目标和验收标准，完成后 `keel task archive <id>`。
-- **沉淀踩坑**：能跑命令的进 `.keel/config.yaml` 的 `verify.gates`，代码卡不住的用 `keel rules add <id> --summary "..." --paths "..."` 记一条短规则。
+- **沉淀踩坑**：能跑命令的进 `.keel/config.yaml` 的 `verify.gates`，代码卡不住的用 `keel rules add <id> --summary "..." --paths "..." --body "..."` 记一条短规则。

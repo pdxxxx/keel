@@ -13,14 +13,111 @@ use yaml_serde::Value;
 
 #[derive(Serialize)]
 pub(crate) struct Rule {
-    id: String,
+    pub id: String,
     file: String,
     summary: String,
     severity: &'static str,
-    paths: Vec<String>,
+    pub paths: Vec<String>,
     global: bool,
+    #[serde(flatten)]
+    pub lifecycle: Lifecycle,
+    #[serde(rename = "scopeError", skip_serializing_if = "Option::is_none")]
+    invalid_scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Lifecycle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verified_by: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed_at: Option<String>,
+}
+
+fn lifecycle(data: &Value) -> Lifecycle {
+    Lifecycle {
+        status: field(data, "status").map(str::to_owned),
+        superseded_by: field(data, "supersededBy").map(str::to_owned),
+        verified_by: data["verifiedBy"]
+            .as_sequence()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|v| trim(v).to_owned())
+            .collect(),
+        reviewed_at: field(data, "reviewedAt").map(str::to_owned),
+    }
+}
+
+pub(crate) fn knowledge(text: &str) -> JsonValue {
+    let Some((Ok(data), _)) = frontmatter(text) else {
+        return json!({"kind":"reference"});
+    };
+    if scope_error(&data).is_some()
+        || field(&data, "id").is_none()
+        || field(&data, "summary").is_none()
+        || (data.get("severity").is_some() && field(&data, "severity").and_then(severity).is_none())
+    {
+        return json!({"kind":"rule","status":"invalid"});
+    }
+    let mut result = json!(lifecycle(&data));
+    result["kind"] = json!(field(&data, "severity").unwrap_or("guideline"));
+    result["id"] = json!(field(&data, "id"));
+    result["status"] = json!(field(&data, "status").unwrap_or("active"));
+    result
+}
+
+fn scope_error(data: &Value) -> Option<String> {
+    let Some(map) = data.as_mapping() else {
+        return Some("Expected YAML frontmatter mapping".into());
+    };
+    for key in map.keys() {
+        let key = key.as_str().unwrap_or("<non-string>");
+        if !matches!(
+            key,
+            "id" | "summary"
+                | "severity"
+                | "paths"
+                | "status"
+                | "supersededBy"
+                | "verifiedBy"
+                | "reviewedAt"
+        ) {
+            return Some(format!("Unknown rule field `{key}`"));
+        }
+    }
+    for key in ["paths", "verifiedBy"] {
+        if data.get(key).is_some_and(|v| {
+            !v.as_sequence().is_some_and(|items| {
+                items
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !trim(s).is_empty()))
+            })
+        }) {
+            return Some(if key == "paths" {
+                "`paths` must be an array of glob strings.".into()
+            } else {
+                format!("`{key}` must be an array of non-empty strings.")
+            });
+        }
+    }
+    if data.get("status").is_some()
+        && !matches!(field(data, "status"), Some("active" | "superseded"))
+    {
+        return Some("Expected status active or superseded".into());
+    }
+    if data.get("supersededBy").is_some() != (field(data, "status") == Some("superseded"))
+        || (data.get("supersededBy").is_some() && field(data, "supersededBy").is_none())
+    {
+        return Some("Only superseded rules must name a replacement in supersededBy".into());
+    }
+    None
 }
 
 #[derive(Serialize)]
@@ -222,6 +319,7 @@ fn list_with_body(root: &Path, include_body: bool) -> Result<Vec<Rule>> {
             continue;
         }
         let paths = glob_paths(&data["paths"]);
+        let invalid_scope = scope_error(&data);
         rules.push(Rule {
             id: field(&data, "id").map_or_else(
                 || name.strip_suffix(".md").unwrap_or(&name).replace('/', ":"),
@@ -241,7 +339,9 @@ fn list_with_body(root: &Path, include_body: bool) -> Result<Vec<Rule>> {
             severity: field(&data, "severity")
                 .and_then(severity)
                 .unwrap_or("guideline"),
-            global: paths.is_empty(),
+            global: paths.is_empty() && invalid_scope.is_none(),
+            lifecycle: lifecycle(&data),
+            invalid_scope,
             paths,
             body: include_body.then(|| trim(body).to_owned()),
         });
@@ -271,6 +371,12 @@ pub(crate) fn add(
     let id = clean.trim_matches('-');
     if id.is_empty() {
         bail!("Rule id must contain alphanumeric characters.");
+    }
+    if id.eq_ignore_ascii_case("index") {
+        bail!("Rule id index is reserved for the managed template");
+    }
+    if paths.iter().any(|path| trim(path).is_empty()) {
+        bail!("Rule paths must be non-empty strings");
     }
     let severity = severity(level.unwrap_or("invariant"))
         .ok_or_else(|| anyhow::anyhow!("Invalid severity: expected invariant, guideline or adr"))?;
@@ -312,6 +418,8 @@ pub(crate) fn add(
         summary: summary.to_owned(),
         severity,
         global: paths.is_empty(),
+        lifecycle: Lifecycle::default(),
+        invalid_scope: None,
         paths,
         body: None,
     })
@@ -367,11 +475,26 @@ pub(crate) fn matches_paths(patterns: &[String], targets: &[String]) -> Result<b
     Ok(false)
 }
 
+pub(crate) fn matching_files(patterns: &[String], targets: &[String]) -> Result<Vec<String>> {
+    let matchers = patterns
+        .iter()
+        .map(|p| compile_glob(p))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(targets
+        .iter()
+        .filter(|path| {
+            let units = glob_units(path.trim_start_matches('/'));
+            matchers.iter().any(|m| m.is_match(&units))
+        })
+        .cloned()
+        .collect())
+}
+
 pub(crate) fn matching(root: &Path, targets: &[String], include_global: bool) -> Result<Vec<Rule>> {
     matching_with_body(root, targets, include_global, false)
 }
 
-fn matching_with_body(
+pub(crate) fn matching_with_body(
     root: &Path,
     targets: &[String],
     include_global: bool,
@@ -380,6 +503,12 @@ fn matching_with_body(
     let targets: Vec<_> = targets.iter().map(|target| posix(&posix(target))).collect();
     let mut matched = Vec::new();
     for rule in list_with_body(root, include_body)? {
+        if let Some(reason) = &rule.invalid_scope {
+            bail!("{}: {reason}", rule.file);
+        }
+        if rule.lifecycle.status.as_deref() == Some("superseded") {
+            continue;
+        }
         if rule.global {
             if include_global {
                 matched.push(rule);
@@ -413,7 +542,7 @@ fn js_string(value: &Value) -> String {
     }
 }
 
-fn working_files(root: &Path) -> Result<Vec<String>> {
+pub(crate) fn working_files(root: &Path) -> Result<Vec<String>> {
     let mut targets = Vec::new();
     for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
         let name = entry.file_name().to_str();
@@ -438,6 +567,10 @@ pub(crate) fn check(root: &Path, stale: bool) -> Result<Validation> {
     let mut warnings = Vec::new();
     let mut targets = None;
     let mut global_count = 0;
+    let mut replacements = Vec::new();
+    let mut active = std::collections::HashSet::new();
+    let mut bodies = HashMap::new();
+    let mut gates = None;
     for path in files(&dir)? {
         let text = read_text(&path)?;
         let parsed = frontmatter(&text);
@@ -446,11 +579,36 @@ pub(crate) fn check(root: &Path, stale: bool) -> Result<Validation> {
         }
         checked += 1;
         let file = relative(root, &path);
-        if stale {
-            let data = parsed
-                .as_ref()
-                .and_then(|(data, _)| data.as_ref().ok())
-                .unwrap_or(&Value::Null);
+        if stale
+            && let Some((Ok(data), body)) = &parsed
+            && field(data, "status") != Some("superseded")
+        {
+            let body = trim(body);
+            let mut warn = |message| {
+                warnings.push(Issue {
+                    file: file.clone(),
+                    message,
+                })
+            };
+            if body.is_empty()
+                || body.ends_with(
+                    "Explain the non-obvious invariant, tradeoff, or failure mode this prevents.",
+                )
+            {
+                warn("Add the reason for this rule; its body is blank or still a template.".into());
+            } else if let Some(other) = bodies.insert(body.to_owned(), file.clone()) {
+                warn(format!(
+                    "Same rule body as {other}; review for duplication."
+                ));
+            }
+            if let Some(date) = field(data, "reviewedAt")
+                && let Ok(day) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                && (chrono::Utc::now().date_naive() - day).num_days() > 365
+            {
+                warn(format!(
+                    "Last reviewed {date}; confirm this rule is still current."
+                ));
+            }
             if relative(&dir, &path) != "index.md" || data["id"].as_str().is_some() {
                 let lines = text.lines().count();
                 if lines > 80 {
@@ -519,12 +677,38 @@ pub(crate) fn check(root: &Path, stale: bool) -> Result<Validation> {
                 js_string(value)
             ));
         }
-        if data.get("paths").is_some_and(|value| {
-            !value
-                .as_sequence()
-                .is_some_and(|items| items.iter().all(Value::is_string))
-        }) {
-            issue("`paths` must be an array of glob strings.".into());
+        if let Some(reason) = scope_error(&data) {
+            issue(reason);
+        }
+        let meta = lifecycle(&data);
+        if data.get("reviewedAt").is_some()
+            && !meta
+                .reviewed_at
+                .as_deref()
+                .is_some_and(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
+        {
+            issue("Expected reviewedAt in YYYY-MM-DD format".into());
+        }
+        if let Some(replacement) = meta.superseded_by {
+            replacements.push((file.clone(), replacement));
+        } else if let Some(id) = field(&data, "id") {
+            active.insert(id.to_owned());
+            for name in meta.verified_by {
+                if gates.is_none() {
+                    gates = Some(crate::config::load(root)?.gates);
+                }
+                if !gates.as_ref().unwrap().iter().any(|gate| gate.name == name) {
+                    issue(format!("Unknown verifiedBy gate: {name}"));
+                }
+            }
+        }
+    }
+    for (file, id) in replacements {
+        if !active.contains(&id) {
+            issues.push(Issue {
+                file,
+                message: format!("supersededBy must reference an active rule: {id}"),
+            });
         }
     }
     if global_count > 5 {
@@ -603,14 +787,14 @@ mod tests {
         fs::write(root.join("src/文.rs"), "").unwrap();
         fs::write(
             root.join(".keel/rules/a.md"),
-            "---\nid: a\nsummary: scoped\npaths: [src/?.rs, '**/generated']\n---\n",
+            "---\nid: a\nsummary: scoped\npaths: [src/?.rs, '**/generated']\n---\nScoped reason",
         )
         .unwrap();
         for index in 0..6 {
             let body = if index == 0 {
                 "line\r\n".repeat(77)
             } else {
-                String::new()
+                format!("Global reason {index}")
             };
             fs::write(
                 root.join(format!(".keel/rules/g{index}.md")),

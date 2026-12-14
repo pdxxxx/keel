@@ -61,6 +61,29 @@ repos:
 
 Tasks with linked repositories keep one authoritative `spec.md` in the owning repository, and optional `repos` references in `meta.json`. A configured alias is stored by name; temporary explicit paths are made relative where possible.
 
+### Cross-repository contracts {#contracts}
+
+Declare a consumer check in the producer's `.keel/config.yaml`. The SDK defines its own gate named `contract`.
+
+```yaml
+version: 1
+repos:
+  - { name: sdk, path: ../sdk }
+verify:
+  gates:
+    - { name: producer, command: npm run check-schema }
+contracts:
+  - name: public-api
+    changes: ["openapi/**"]
+    verify: ["self:producer", "sdk:contract"]
+```
+
+After editing `openapi/model.json`, preview with `keel verify --git --plan`. It selects the SDK contract even in an unchanged SDK. Remove `--plan` to run the producer first. Consumer checks should read `openapi/model.json` under `KEEL_CONTRACT_ROOT`. For generated files, have the producer gate generate them first instead of testing a previously published version.
+
+- Full runs activate all contracts; incremental runs use producer changes. A repo added solely by a contract runs only the named and required gates. An explicit `--gate` subset does not auto-expand contracts.
+- A missing triggered target, missing gate or unsupported required platform fails verification. Other links remain optional. Set `required: true` on a repo for inclusion in every ordinary run, or on a gate to bypass path filtering.
+- `self` is the primary repo; other names are direct configured aliases. Consumer contracts never recurse. Root boundaries, gate order and cancellation still apply. Run configured commands only in trusted checkouts.
+
 ### Private local config
 
 Create `.keel/config.local.yaml` for machine-specific overrides and add it to `.gitignore`.
@@ -97,7 +120,7 @@ memory:
 
 Invalid or unknown config keys are surfaced by `keel doctor` and fail closed before running gates.
 
-`env` injects a per-gate map of string values into the process environment; names cannot be empty or contain `=` or NUL. `os` may list `windows`, `macos`, `linux`, or `unix` (`macos` and `linux`). A gate that does not match the platform is listed in `skipped` and does not count as a failure.
+`env` injects a per-gate map of string values into the process environment; names cannot be empty or contain `=` or NUL. `os` may list `windows`, `macos`, `linux`, or `unix` (`macos` and `linux`). Platform exclusions appear in `skipped`; missing a required gate fails verification.
 
 ### Memory search (`src/mem.rs`)
 

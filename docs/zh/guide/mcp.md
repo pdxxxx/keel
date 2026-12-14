@@ -12,6 +12,10 @@
 
 发现仅认 `.keel/config.yaml` 或 `.git`，止于 HOME、文件系统根和 `KEEL_CEILING_DIRS`。没有配置的 `.keel/` 不能授权写。`--lock-root` 同时约束本仓与所有指定仓库。本机没有检出的配置关联或任务关联可以跳过；显式传入的目标不可用则报错。
 
+`--memory-scope project|linked|all` 限制每个已选根目录可读的记忆。`--lock-root` 默认 `project`，其他启动方式默认 `all`。若还需固定仓库，应同时使用 `--root <dir> --lock-root`。`project` 只使用项目归属，`linked` 允许配置中直接关联的仓库，`all` 允许全局检索。受限模式不接受临时记忆仓库，不读取环境变量记忆目录和仓外自定义目录。搜索、列表、按 ID 打开与上下文均遵守上限。归属按整份会话判断；多项目会话的内容不会逐轮脱敏。
+
+`keel_verify` 支持 `plan: true` 预览，或 `task` 配合 `record: true` 留存结果。验证期间仍响应读取和 ping；另一次验证及写操作排队，客户端按 JSON-RPC ID 关联结果。`gates`、`paths` 和 `repos` 要传字符串数组，元素不能为空白；类型错误不会当成全选。
+
 工具的 JSON 文本正文继续返回 `root` 和 `rootFallback`；原数组仍在 `items` 中。外层 MCP 工具结果只在标准 `_meta` 对象里携带这些字段，例如 `"_meta": {"root": "/path/to/project", "rootFallback": false}`。根解析失败时，工具错误返回 `"_meta": {"root": null}`。取消验证请发送 `notifications/cancelled`，只终止该请求启动的门禁进程树。
 
 ## 暴露的 15 个工具
@@ -27,12 +31,12 @@
 | `keel_task_create` | `{ title, slug?, repos?, root? }` | 创建任务目录、`meta.json` 与 `spec.md` |
 | `keel_task_show` | `{ id, includeLinked?, repos?, root? }` | 读取任务元数据与完整 `spec.md` |
 | `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive"\|"link"\|"unlink", repos?, root? }` | 更新任务状态或归档；`done` 返回 `distillHint` |
-| `keel_verify` | `{ gates?, git?, staged?, base?, failFast?, jobs?, linked?, repos?, task?, root? }` | 运行门禁（自带超时强杀与末尾日志截断） |
-| `keel_context` | `{ git?, includeLinked?, repos?, includeBody?, sessionLimit?, hotspotLimit?, root? }` | 只读聚合开局摘要 |
+| `keel_verify` | `{ gates?, git?, staged?, base?, plan?, record?, failFast?, jobs?, linked?, repos?, task?, root? }` | 运行门禁（自带超时强杀与末尾日志截断） |
+| `keel_context` | `{ git?, paths?, task?, includeLinked?, repos?, includeBody?, sessionLimit?, hotspotLimit?, root? }` | 只读聚合开局摘要 |
 | `keel_hotspots` | `{ commits?, limit?, root? }` | 按近期 bugfix 频次对现存文件排序 |
-| `keel_mem_search` | `{ query, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, includeWorktrees?, root? }` | 检索 7 类本地记忆源，每个会话返回最佳命中 |
+| `keel_mem_search` | `{ query, intent?, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, includeWorktrees?, root? }` | 检索 7 类本地记忆源，每个会话返回最佳命中 |
 | `keel_mem_sessions` | `{ source?, scope?, repos?, limit?, includeWorktrees?, root? }` | 按修改时间倒序列出最近会话摘要 |
-| `keel_mem_show` | `{ sessionId, limit?, root? }` | 查看某条会话的完整对话轮次 |
+| `keel_mem_show` | `{ sessionId, limit?, around?, before?, after?, scope?, includeWorktrees?, root? }` | 读取会话开头或命中附近的轮次 |
 
 跨仓 `keel` 和 `custom` 命中及会话携带所属仓库的 `root`。调用 `keel_mem_show` 时将它与结果中的 ID 一并传入，仓库外的自定义记忆文件也适用。
 

@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Rust 1.85+ with `clippy`
+- Rust 1.89+ with `clippy`
 - Node.js >= 20 (only for running the thin npm wrapper tests in `npm/test.mjs` or previewing `docs/`)
 
 ## Local checks

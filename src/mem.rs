@@ -8,7 +8,7 @@ use serde::{
     Deserialize, Serialize,
     de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
-use serde_json::{Value, value::RawValue};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -208,12 +208,6 @@ fn source_documents(source: &'static str, dir: PathBuf) -> impl Iterator<Item = 
         })
 }
 
-fn documents(root: &Path, source: Option<&str>) -> Result<impl Iterator<Item = Document> + use<>> {
-    Ok(locations(root, source)?
-        .into_iter()
-        .flat_map(|(name, dir)| source_documents(name, dir)))
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Source {
@@ -245,7 +239,7 @@ pub(crate) fn sources(root: &Path, source: Option<&str>) -> Result<Vec<Source>> 
                         &AttributionRoots::default(),
                         &mut aliases::Cache::new(),
                         false,
-                        0,
+                        0..0,
                         false,
                     )
                     .is_some()
@@ -1208,6 +1202,7 @@ fn selected_documents(
     root: &Path,
     linked: Option<&[PathBuf]>,
     source: Option<&str>,
+    restricted: bool,
 ) -> Result<impl Iterator<Item = Document> + use<>> {
     let mut locations = Vec::new();
     let others = linked
@@ -1216,7 +1211,13 @@ fn selected_documents(
         .map(PathBuf::as_path)
         .filter(|target| *target != root);
     for target in std::iter::once(root).chain(others) {
-        for (name, dir) in locations_scoped(target, source, linked.is_none())? {
+        for (name, dir) in locations_scoped(target, source, linked.is_none() && !restricted)? {
+            if restricted
+                && matches!(name, "keel" | "custom")
+                && !crate::paths::canonicalize(&dir).is_ok_and(|real| real.starts_with(target))
+            {
+                continue;
+            }
             let owner = (linked.is_some() && matches!(name, "keel" | "custom"))
                 .then(|| target.to_path_buf());
             locations.push((name, dir, owner));
@@ -1234,6 +1235,7 @@ fn selected_documents(
 
 #[derive(Clone, Copy)]
 pub(crate) struct MemoryScope<'a> {
+    pub restricted: bool,
     pub include_worktrees: bool,
     pub locked_root: Option<&'a Path>,
 }
@@ -1241,6 +1243,7 @@ pub(crate) struct MemoryScope<'a> {
 impl Default for MemoryScope<'_> {
     fn default() -> Self {
         Self {
+            restricted: false,
             include_worktrees: true,
             locked_root: None,
         }
@@ -1333,6 +1336,8 @@ struct Turn {
 pub(crate) struct Detail {
     summary: Session,
     turns: Vec<Turn>,
+    #[serde(rename = "startTurn", skip_serializing_if = "Option::is_none")]
+    start_turn: Option<usize>,
 }
 
 fn detail(
@@ -1341,29 +1346,41 @@ fn detail(
     roots: &AttributionRoots,
     cache: &mut aliases::Cache,
     project_only: bool,
-    turn_limit: usize,
+    window: std::ops::Range<usize>,
     linked: bool,
 ) -> Option<Detail> {
     let mut turns = Vec::new();
     let mut count = 0;
     let mut first_user = false;
     let mut name = String::new();
-    let project = read_document(doc, roots, cache, turn_limit > 0, |role, text, stamp| {
-        if turns.len() < turn_limit {
-            turns.push(Turn {
-                role,
-                text: text.to_owned(),
-                timestamp: stamp.map(str::to_owned),
-            });
-        }
-        if count == 0 || (role == "user" && !first_user) {
-            name = title(text, &doc.path);
-            first_user = role == "user";
-        }
-        count += 1;
-    })?;
+    let project = read_document(
+        doc,
+        roots,
+        cache,
+        !window.is_empty(),
+        |role, text, stamp| {
+            if window.contains(&count) {
+                turns.push(Turn {
+                    role,
+                    text: text.to_owned(),
+                    timestamp: stamp.map(str::to_owned),
+                });
+            }
+            if count == 0 || (role == "user" && !first_user) {
+                let candidate = title(text, &doc.path);
+                if !candidate.starts_with("AGENTS.md instructions for ")
+                    && !candidate.starts_with("<environment_context>")
+                {
+                    name = candidate;
+                    first_user = role == "user";
+                }
+            }
+            count += 1;
+        },
+    )?;
     (count != 0 && (!project_only || project)).then(|| Detail {
         turns,
+        start_turn: None,
         summary: Session {
             id: doc.id(),
             source: doc.source,
@@ -1372,7 +1389,11 @@ fn detail(
             } else {
                 doc.file(root)
             },
-            title: name,
+            title: if name.is_empty() {
+                title("", &doc.path)
+            } else {
+                name
+            },
             updated_at: DateTime::from_timestamp_millis(doc.modified_ms)
                 .unwrap_or(DateTime::UNIX_EPOCH)
                 .to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -1424,7 +1445,7 @@ pub(crate) fn sessions_with_scope(
     let mut cache = aliases::Cache::new();
     let mut best: Vec<(i64, Session)> = Vec::new();
     let mut seen = HashSet::new();
-    for doc in selected_documents(root, linked, source)? {
+    for doc in selected_documents(root, linked, source, scope.restricted)? {
         if !seen.insert((doc.source, doc.path.clone())) {
             continue;
         }
@@ -1435,9 +1456,15 @@ pub(crate) fn sessions_with_scope(
         {
             continue;
         }
-        if let Some(Detail { summary, .. }) =
-            detail(root, &doc, &roots, &mut cache, project, 0, linked.is_some())
-        {
+        if let Some(Detail { summary, .. }) = detail(
+            root,
+            &doc,
+            &roots,
+            &mut cache,
+            project,
+            0..0,
+            linked.is_some(),
+        ) {
             let index = best.partition_point(|(modified, current)| {
                 *modified > doc.modified_ms
                     || (*modified == doc.modified_ms && current.file <= summary.file)
@@ -1453,18 +1480,68 @@ pub(crate) fn sessions_with_scope(
     Ok(best.into_iter().map(|(_, summary)| summary).collect())
 }
 
-pub(crate) fn show(root: &Path, id: &str, limit: usize) -> Result<Detail> {
+pub(crate) struct Window {
+    turns: std::ops::Range<usize>,
+    around: Option<usize>,
+}
+
+impl Window {
+    pub fn new(
+        limit: usize,
+        around: Option<usize>,
+        before: Option<usize>,
+        after: Option<usize>,
+    ) -> Result<Self> {
+        let turns = if let Some(center) = around {
+            anyhow::ensure!(center > 0, "around is a 1-based turn number");
+            (center - 1).saturating_sub(before.unwrap_or(3))
+                ..center.saturating_add(after.unwrap_or(3))
+        } else {
+            anyhow::ensure!(
+                before.is_none() && after.is_none(),
+                "before and after require around"
+            );
+            0..limit
+        };
+        Ok(Self { turns, around })
+    }
+}
+
+pub(crate) fn show(
+    root: &Path,
+    id: &str,
+    window: Window,
+    projects: Option<&[PathBuf]>,
+    scope: MemoryScope<'_>,
+) -> Result<Detail> {
+    let linked = projects.filter(|p| !p.is_empty());
+    let roots = if projects.is_some() {
+        attribution_roots(root, linked, None, scope)
+    } else {
+        AttributionRoots::default()
+    };
+    let mut cache = aliases::Cache::new();
     let mut found = None;
     let mut ambiguous = false;
-    let roots = AttributionRoots::default();
-    let mut cache = aliases::Cache::new();
-    for doc in documents(root, None)? {
+    let mut seen = HashSet::new();
+    for doc in selected_documents(root, linked, None, scope.restricted)? {
         let key = doc.id();
         if key.ends_with(id)
-            && let Some(result) = detail(root, &doc, &roots, &mut cache, false, limit, false)
+            && seen.insert((doc.source, doc.path.clone()))
+            && let Some(result) = detail(
+                root,
+                &doc,
+                &roots,
+                &mut cache,
+                projects.is_some(),
+                window.turns.clone(),
+                linked.is_some(),
+            )
         {
             if key == id {
-                return Ok(result);
+                found = Some(result);
+                ambiguous = false;
+                break;
             }
             ambiguous |= found.is_some();
             found = Some(result);
@@ -1473,7 +1550,15 @@ pub(crate) fn show(root: &Path, id: &str, limit: usize) -> Result<Detail> {
     if ambiguous {
         bail!("Ambiguous memory session ID: {id}")
     }
-    found.ok_or_else(|| anyhow::anyhow!("Memory session not found: {id}"))
+    let mut result = found.ok_or_else(|| anyhow::anyhow!("Memory session not found: {id}"))?;
+    if let Some(turn) = window.around {
+        anyhow::ensure!(
+            turn <= result.summary.turn_count,
+            "Turn {turn} is outside this session"
+        );
+        result.start_turn = Some(window.turns.start + 1);
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1911,6 +1996,9 @@ fn highlights(text: &str, query: &Query) -> Vec<[usize; 2]> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Hit {
+    turn: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    knowledge: Option<Value>,
     session_id: String,
     source: &'static str,
     file: String,
@@ -2000,6 +2088,7 @@ fn search_echo(lower: &str, terms: &[&str]) -> bool {
 }
 
 pub(crate) struct SearchOptions<'a> {
+    pub current: bool,
     pub source: Option<&'a str>,
     pub limit: usize,
     pub project_only: bool,
@@ -2047,6 +2136,7 @@ fn since_ms(value: &str, now: i64) -> Result<i64> {
 }
 
 struct Candidate {
+    knowledge: Option<Value>,
     role: &'static str,
     relevance: MatchStats,
     snippet: Excerpt,
@@ -2111,10 +2201,11 @@ fn scan_one(
         if context
             .since
             .is_some_and(|threshold| effective_ms() < threshold)
-            || (text
-                .as_bytes()
-                .windows(4)
-                .any(|bytes| bytes.eq_ignore_ascii_case(b"keel"))
+            || (role != "artifact"
+                && text
+                    .as_bytes()
+                    .windows(4)
+                    .any(|bytes| bytes.eq_ignore_ascii_case(b"keel"))
                 && search_echo(&text.to_lowercase(), context.echo_terms))
         {
             return;
@@ -2129,7 +2220,15 @@ fn scan_one(
             return;
         }
         let snippet = snippet(text, relevance.center);
+        let knowledge = if doc.source != "keel" {
+            None
+        } else if doc.path.ancestors().any(|p| p.ends_with(".keel/rules")) {
+            Some(crate::rules::knowledge(text))
+        } else {
+            Some(json!({"kind":"task","authority":"historical"}))
+        };
         corpus.hits.push(Candidate {
+            knowledge,
             role,
             relevance,
             snippet,
@@ -2225,7 +2324,7 @@ pub(crate) fn search_with_scope(
     transcripts.extend(active.iter().map(|id| trim(id)).filter(|id| !id.is_empty()));
     let roots = attribution_roots(root, linked, options.source, scope);
     let mut seen_documents = HashSet::new();
-    let documents: Vec<_> = selected_documents(root, linked, options.source)?
+    let documents: Vec<_> = selected_documents(root, linked, options.source, scope.restricted)?
         .filter(|doc| seen_documents.insert((doc.source, doc.path.clone())))
         .filter(|doc| {
             let artifact = doc.path.extension().is_some_and(|ext| ext == "md");
@@ -2320,6 +2419,14 @@ pub(crate) fn search_with_scope(
             .then_with(|| a.document.cmp(&b.document))
             .then_with(|| a.turn.cmp(&b.turn))
     });
+    if options.current {
+        // Keep relevance order within each class, without rewriting BM25 scores.
+        result.sort_by_key(|(_, hit)| match &hit.knowledge {
+            Some(k) if k["status"] == "active" => 0,
+            Some(k) if k["status"] == "superseded" => 2,
+            _ => 1,
+        });
+    }
     let mut picked = std::collections::HashMap::new();
     let mut duplicate = HashSet::new();
     Ok(result
@@ -2334,6 +2441,8 @@ pub(crate) fn search_with_scope(
             *count += 1;
             let snippet = hit.snippet.render();
             Some(Hit {
+                turn: hit.turn,
+                knowledge: hit.knowledge,
                 session_id: id,
                 source: doc.source,
                 file: if linked.is_some() {
@@ -2537,6 +2646,7 @@ mod tests {
         );
         assert_eq!(
             paths(MemoryScope {
+                restricted: false,
                 include_worktrees: false,
                 locked_root: None
             }),
@@ -2544,12 +2654,13 @@ mod tests {
         );
         assert_eq!(
             paths(MemoryScope {
+                restricted: true,
                 include_worktrees: true,
                 locked_root: Some(&sibling)
             }),
             HashSet::from([sibling_path])
         );
-        let docs = selected_documents(&sibling, None, Some("keel"))
+        let docs = selected_documents(&sibling, None, Some("keel"), false)
             .unwrap()
             .collect::<Vec<_>>();
         assert!(docs.is_empty());
@@ -2560,7 +2671,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            selected_documents(&sibling, None, Some("keel"))
+            selected_documents(&sibling, None, Some("keel"), false)
                 .unwrap()
                 .count(),
             0
@@ -2671,6 +2782,7 @@ mod tests {
     fn source_validation_names_the_project_source_even_for_empty_searches() {
         let root = Path::new(".");
         let options = SearchOptions {
+            current: false,
             source: Some("task"),
             limit: 0,
             project_only: false,
@@ -2807,13 +2919,14 @@ mod tests {
                 &roots,
                 &mut aliases::Cache::new(),
                 false,
-                1,
+                0..1,
                 false
             )
             .is_none()
         );
         for project_only in [false, true] {
             let options = SearchOptions {
+                current: false,
                 source: Some("gemini"),
                 limit: 10,
                 project_only,
@@ -2891,6 +3004,7 @@ mod tests {
             fs::write(notes.join("same.md"), "linked marker documentation").unwrap();
         }
         let options = || SearchOptions {
+            current: false,
             source: Some("keel"),
             limit: 20,
             project_only: true,
@@ -2971,6 +3085,7 @@ mod tests {
             root,
             "alpha beta",
             SearchOptions {
+                current: false,
                 source: Some("custom"),
                 limit: 2,
                 project_only: false,
@@ -3100,6 +3215,7 @@ mod tests {
                 root,
                 "needle",
                 SearchOptions {
+                    current: false,
                     source: Some("custom"),
                     limit: 10,
                     project_only: false,

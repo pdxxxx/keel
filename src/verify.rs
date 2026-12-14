@@ -1,9 +1,11 @@
 use crate::config;
-use crate::paths::{js_whitespace, trim};
-use crate::{git, rules};
-use anyhow::{Result, bail};
+use crate::paths::js_whitespace;
+use crate::plan::{Obligations, Request};
+use crate::{linked, plan, tasks};
+use anyhow::Result;
 use command_group::CommandGroup;
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::path::Path;
@@ -33,6 +35,8 @@ pub(crate) struct GateResult {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Report {
     pub passed: bool,
+    #[serde(flatten)]
+    explanation: plan::Explanation,
     gates: Vec<GateResult>,
     jobs: usize,
     wall_ms: u128,
@@ -327,59 +331,30 @@ fn execute(
     Ok((code, output, timed_out, was_cancelled))
 }
 
-pub(crate) fn run(
+fn run(
     root: &Path,
-    names: &[&str],
-    fail_fast: bool,
-    selection: Option<git::Changes<'_>>,
-    jobs: Option<config::Jobs>,
+    request: &Request<'_>,
+    obligations: &Obligations,
     cancellation: Option<&AtomicBool>,
 ) -> Result<Report> {
-    let config = config::load(root)?;
-    let requested: Vec<_> = names
-        .iter()
-        .copied()
-        .filter(|name| !trim(name).is_empty())
-        .collect();
-    let missing: Vec<_> = requested
-        .iter()
-        .copied()
-        .filter(|name| !config.gates.iter().any(|gate| gate.name == *name))
-        .collect();
-    if !missing.is_empty() {
-        bail!("Unknown verification gate(s): {}", missing.join(", "));
+    let plan::Prepared {
+        gates: selected,
+        jobs,
+        skipped,
+        mut explanation,
+    } = plan::prepare(root, request, obligations)?;
+    let fail_fast = request.fail_fast;
+    if request.preview {
+        explanation.finish(selected.len(), false);
+        return Ok(Report {
+            passed: explanation.ready() && !cancellation.is_some_and(|c| c.load(Ordering::Acquire)),
+            explanation,
+            jobs,
+            skipped,
+            gates: Vec::new(),
+            wall_ms: 0,
+        });
     }
-
-    let changes = selection
-        .filter(|_| requested.is_empty())
-        .map(|mode| git::changed_files(root, mode))
-        .transpose()?
-        .map(|files| files.into_iter().collect::<Vec<_>>());
-    let mut skipped = changes.as_ref().map(|_| Vec::new());
-    let mut selected = Vec::new();
-    for gate in config.gates {
-        if !requested.is_empty() && !requested.contains(&gate.name.as_str()) {
-            continue;
-        }
-        if gate.os.as_ref().is_some_and(|platforms| {
-            !platforms.iter().any(|os| {
-                os == std::env::consts::OS
-                    || (os == "unix" && matches!(std::env::consts::OS, "linux" | "macos"))
-            })
-        }) {
-            skipped.get_or_insert_with(Vec::new).push(gate.name);
-            continue;
-        }
-        if let (Some(paths), Some(skipped)) = (&changes, &mut skipped)
-            && !gate.paths.is_empty()
-            && !rules::matches_paths(&gate.paths, paths)?
-        {
-            skipped.push(gate.name);
-            continue;
-        }
-        selected.push(gate);
-    }
-    let jobs = jobs.unwrap_or(config.jobs).resolve(selected.len());
     let start = Instant::now();
     let stop = AtomicBool::new(false);
     let (send, recv) = mpsc::channel();
@@ -463,8 +438,30 @@ pub(crate) fn run(
         return Err(error);
     }
     results.sort_unstable_by_key(|(index, _)| *index);
+    if !pending.is_empty() {
+        let reason = if cancellation.is_some_and(|c| c.load(Ordering::Acquire)) || is_interrupted()
+        {
+            "cancelled"
+        } else {
+            "fail_fast"
+        };
+        for i in pending {
+            explanation
+                .skipped_details
+                .push(json!({"gate":selected[i].name,"reason":reason}));
+        }
+    }
+    explanation.executed = results.len();
+    let incomplete = results.len() != selected.len()
+        || results
+            .iter()
+            .any(|(_, g)| g.cancelled == Some(true) || g.timed_out == Some(true));
+    explanation.finish(results.len(), incomplete);
     Ok(Report {
-        passed: !cancelled(&stop, cancellation) && results.iter().all(|(_, gate)| gate.passed),
+        passed: explanation.ready()
+            && !cancelled(&stop, cancellation)
+            && results.iter().all(|(_, gate)| gate.passed),
+        explanation,
         jobs,
         wall_ms: start.elapsed().as_millis(),
         gates: results.into_iter().map(|(_, report)| report).collect(),
@@ -474,8 +471,11 @@ pub(crate) fn run(
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct MultiReport {
-    pub passed: bool,
+struct MultiReport {
+    passed: bool,
+    executed: usize,
+    coverage: &'static str,
+    gaps: Vec<Value>,
     wall_ms: u128,
     repos: Vec<RepoReport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -492,39 +492,38 @@ struct RepoReport {
     error: Option<String>,
 }
 
-pub(crate) fn run_many(
+fn run_many(
     repos: &[crate::repos::RepoTarget],
     skipped_repos: &[String],
-    names: &[&str],
-    fail_fast: bool,
-    selection: Option<git::Changes<'_>>,
-    jobs: Option<config::Jobs>,
+    request: &Request<'_>,
+    obligations: &Obligations,
     cancellation: Option<&AtomicBool>,
 ) -> Result<MultiReport> {
+    let mut gaps: Vec<_> = skipped_repos.iter().map(|name| json!({
+        "repository":name, "reason":"not_checked_out","required":obligations.missing.contains(name)
+    })).collect();
     let start = Instant::now();
     let policy_stop = AtomicBool::new(false);
     let mut reports = Vec::with_capacity(repos.len());
     let mut skipped_repos = skipped_repos.to_vec();
     for repo in repos {
         if cancelled(&policy_stop, cancellation) {
+            gaps.push(json!({"repository":repo.name,"reason":if policy_stop.load(Ordering::Acquire) { "fail_fast" } else { "cancelled" }}));
             skipped_repos.push(repo.name.clone());
             continue;
         }
-        // Evaluate the same selection mode against each repository's own
-        // worktree. This remains sequential between repositories so a cancelled
-        // request never starts gates in the next repository.
-        let mode = selection.as_ref().map(|selection| match selection {
-            git::Changes::Working => git::Changes::Working,
-            git::Changes::Staged => git::Changes::Staged,
-            git::Changes::Base(base) => git::Changes::Base(base),
-            git::Changes::Head => git::Changes::Head,
-        });
         let began = Instant::now();
-        let (report, error) = match run(&repo.root, names, fail_fast, mode, jobs, cancellation) {
+        let (report, error) = match run(&repo.root, request, obligations, cancellation) {
             Ok(report) => (report, None),
             Err(error) => (
                 Report {
                     passed: false,
+                    explanation: plan::Explanation {
+                        execution_source: "worktree",
+                        coverage: "none",
+                        gaps: vec![json!({"reason":"planning_error","required":true})],
+                        ..Default::default()
+                    },
                     gates: Vec::new(),
                     jobs: 0,
                     wall_ms: began.elapsed().as_millis(),
@@ -533,7 +532,12 @@ pub(crate) fn run_many(
                 Some(format!("{error:#}")),
             ),
         };
-        if fail_fast && !report.passed {
+        for gap in &report.explanation.gaps {
+            let mut gap = gap.clone();
+            gap["repository"] = json!(repo.name);
+            gaps.push(gap);
+        }
+        if request.fail_fast && !request.preview && !report.passed {
             policy_stop.store(true, Ordering::Release);
         }
         reports.push(RepoReport {
@@ -543,8 +547,27 @@ pub(crate) fn run_many(
             error,
         });
     }
+    let executed = reports.iter().map(|r| r.report.explanation.executed).sum();
+    let coverage = if reports
+        .iter()
+        .all(|r| r.report.explanation.coverage == "none")
+    {
+        "none"
+    } else if !skipped_repos.is_empty()
+        || reports
+            .iter()
+            .any(|r| r.report.explanation.coverage != "complete")
+    {
+        "partial"
+    } else {
+        "complete"
+    };
     Ok(MultiReport {
-        passed: !cancelled(&policy_stop, cancellation)
+        executed,
+        coverage,
+        gaps,
+        passed: obligations.missing.is_empty()
+            && !cancelled(&policy_stop, cancellation)
             && reports.iter().all(|repo| repo.report.passed),
         wall_ms: start.elapsed().as_millis(),
         repos: reports,
@@ -552,9 +575,64 @@ pub(crate) fn run_many(
     })
 }
 
+pub(crate) fn check(
+    root: &Path,
+    links: linked::Options<'_>,
+    request: Request<'_>,
+    cancellation: Option<&AtomicBool>,
+) -> Result<(Value, bool)> {
+    let (selection, obligations) = plan::resolve(root, links, &request)?;
+    let multi = links.requested()
+        || request.task.is_some()
+        || selection.targets.len() > 1
+        || !selection.skipped_repos.is_empty();
+    let task = request
+        .task
+        .map(|id| tasks::acceptance(root, id, request.record))
+        .transpose()?;
+    let (mut value, success) = if multi {
+        let report = run_many(
+            &selection.targets,
+            &selection.skipped_repos,
+            &request,
+            &obligations,
+            cancellation,
+        )?;
+        (json!(report), report.passed)
+    } else {
+        let report = run(&obligations.primary, &request, &obligations, cancellation)?;
+        (json!(report), report.passed)
+    };
+    if !obligations.triggers.is_empty() {
+        value["contracts"] = json!(obligations.triggers);
+    }
+    if request.preview {
+        // A plan is never evidence that a command succeeded.
+        fn preview(value: &mut Value) {
+            let map = value.as_object_mut().unwrap();
+            let ready = map.remove("passed").unwrap();
+            map.insert("ready".into(), ready);
+            let planned = map.remove("coverage").unwrap();
+            map.insert("plannedCoverage".into(), planned);
+            map.insert("plan".into(), json!(true));
+        }
+        preview(&mut value);
+        if let Some(rows) = value.get_mut("repos").and_then(Value::as_array_mut) {
+            for row in rows {
+                preview(row);
+            }
+        }
+    }
+    if let Some(task) = task {
+        task.attach(root, &mut value, request.record)?;
+    }
+    Ok((value, success))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git;
 
     #[test]
     fn capture_decodes_chunk_boundaries_and_keeps_only_the_unicode_tail() {
@@ -600,7 +678,13 @@ mod tests {
         ));
         // Each gate needs the other to start before it can finish. A serial
         // scheduler deadlocks until the safety timeout, regardless of CPU load.
-        let parallel = run(parallel_repo.path(), &[], false, None, None, None).unwrap();
+        let parallel = run(
+            parallel_repo.path(),
+            &Request::default(),
+            &Obligations::default(),
+            None,
+        )
+        .unwrap();
         assert!(parallel.passed);
         assert_eq!(parallel.jobs, 2);
         assert_eq!(
@@ -622,10 +706,11 @@ mod tests {
         ));
         let serial = run(
             serial_repo.path(),
-            &[],
-            false,
-            None,
-            Some("1".parse().unwrap()),
+            &Request {
+                jobs: Some("1".parse().unwrap()),
+                ..Default::default()
+            },
+            &Obligations::default(),
             None,
         )
         .unwrap();
@@ -646,7 +731,13 @@ mod tests {
         let repo = test_repo(&format!(
             "verify:\n  jobs: 4\n  gates:\n  - {{name: a, command: '{delay}', group: x}}\n  - {{name: b, command: '{delay}', group: x}}\n  - {{name: sole, command: '{delay}', serial: true}}\n  - {{name: c, command: '{delay}', group: z}}\n"
         ));
-        let report = run(repo.path(), &[], false, None, None, None).unwrap();
+        let report = run(
+            repo.path(),
+            &Request::default(),
+            &Obligations::default(),
+            None,
+        )
+        .unwrap();
         assert!(report.passed);
         for pair in report.gates.windows(2) {
             assert!(pair[0].started_at_ms + pair[0].duration_ms <= pair[1].started_at_ms);
@@ -665,7 +756,16 @@ mod tests {
         let repo = test_repo(&format!(
             "verify:\n  jobs: 2\n  gates:\n  - {{name: fail, command: '{failure}'}}\n  - {{name: slow, command: '{slow}'}}\n  - {{name: pending, command: 'echo should-not-run'}}\n"
         ));
-        let report = run(repo.path(), &[], true, None, None, None).unwrap();
+        let report = run(
+            repo.path(),
+            &Request {
+                fail_fast: true,
+                ..Default::default()
+            },
+            &Obligations::default(),
+            None,
+        )
+        .unwrap();
         assert!(!report.passed);
         assert_eq!(report.gates.len(), 2);
         assert_eq!(report.gates[0].exit_code, 7);
@@ -690,13 +790,30 @@ mod tests {
         ));
         let b = test_repo("verify:\n  gates: [{name: marker, command: 'echo ok>ran.marker'}]\n");
         let repos = [target("a", &a), target("b", &b)];
-        let result = run_many(&repos, &["offline".into()], &[], true, None, None, None).unwrap();
+        let result = run_many(
+            &repos,
+            &["offline".into()],
+            &Request {
+                fail_fast: true,
+                ..Default::default()
+            },
+            &Obligations::default(),
+            None,
+        )
+        .unwrap();
         assert!(!result.passed);
         assert_eq!(result.repos[0].name, "a");
         assert_eq!(result.repos[0].report.gates[0].exit_code, 9);
         assert_eq!(result.skipped_repos, ["offline", "b"]);
         assert!(!b.path().join("ran.marker").exists());
-        let result = run_many(&repos, &[], &[], false, None, None, None).unwrap();
+        let result = run_many(
+            &repos,
+            &[],
+            &Request::default(),
+            &Obligations::default(),
+            None,
+        )
+        .unwrap();
         assert!(!result.passed);
         assert_eq!(result.repos[1].name, "b");
         assert!(result.repos[1].report.passed);
@@ -723,7 +840,14 @@ mod tests {
                 }
                 cancellation.store(true, Ordering::Release);
             });
-            run_many(&repos, &[], &[], false, None, None, Some(&cancellation)).unwrap()
+            run_many(
+                &repos,
+                &[],
+                &Request::default(),
+                &Obligations::default(),
+                Some(&cancellation),
+            )
+            .unwrap()
         });
         assert!(a.path().join("started.marker").exists());
         assert!(!result.passed);
@@ -759,10 +883,11 @@ mod tests {
         let result = run_many(
             &repos,
             &[],
-            &[],
-            false,
-            Some(git::Changes::Staged),
-            None,
+            &Request {
+                mode: Some(git::Changes::Staged),
+                ..Default::default()
+            },
+            &Obligations::default(),
             None,
         )
         .unwrap();
@@ -785,7 +910,13 @@ mod tests {
                 thread::sleep(Duration::from_millis(450));
                 cancellation.store(true, Ordering::Release);
             });
-            run(repo.path(), &[], false, None, None, Some(&cancellation)).unwrap()
+            run(
+                repo.path(),
+                &Request::default(),
+                &Obligations::default(),
+                Some(&cancellation),
+            )
+            .unwrap()
         });
         assert!(!report.passed);
         assert_eq!(report.gates.len(), 1);

@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.0.0 - 2026-12-14
+
+**Upgrading from 3.x:** `--lock-root` now defaults to project memory. MCP calls reject malformed selectors, and clients must match responses by JSON-RPC ID during verification. Unknown rule fields now fail matching. Check existing repositories with `keel doctor` and `keel rules check --strict`.
+
+- Preview gate selection and report what ran, what was skipped, and what remains uncovered. Support required checks and direct producer-to-consumer contracts.
+- Record optional task evidence, preserve Unicode and archived IDs, restore reopened tasks to the active list, and keep extension metadata.
+- Match active rules only, validate lifecycle fields, protect the managed index, and prioritize constraints and repeated fixes for planned paths.
+- Return search turn numbers and nearby context, improve session titles, and enforce configurable MCP memory ceilings.
+- Reject malformed MCP selections without widening scope. Keep reads responsive during a running verification.
+
 ## 3.1.1 - 2026-12-08
 
 - Resolve real CLI paths before repository discovery and revalidate cached MCP workspaces before each call, preserving HOME/ceiling and lock-root boundaries.

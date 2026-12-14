@@ -57,6 +57,7 @@ impl Jobs {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Gate {
     pub name: String,
+    pub required: bool,
     pub command: String,
     pub cwd: Option<String>,
     pub paths: Vec<String>,
@@ -74,12 +75,21 @@ pub(crate) struct RepoLink {
     pub path: String,
 }
 
+#[derive(Debug)]
+pub(crate) struct Contract {
+    pub name: String,
+    pub changes: Vec<String>,
+    pub verify: Vec<(String, String)>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Config {
     pub gates: Vec<Gate>,
     pub sources: Vec<String>,
     pub jobs: Jobs,
     pub repos: Vec<RepoLink>,
+    pub required_repos: Vec<String>,
+    pub contracts: Vec<Contract>,
 }
 
 pub(crate) fn glob_paths(value: &Value) -> Vec<String> {
@@ -100,6 +110,18 @@ struct Schema {
 }
 
 impl Schema {
+    fn boolean(&mut self, data: &Value, key: &str, path: &str) -> bool {
+        match data.get(key) {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                self.errors
+                    .push(format!("{path}.{key}: expected a boolean"));
+                false
+            }
+        }
+    }
+
     fn object(&mut self, data: &Value, path: &str, fields: &[&str]) -> bool {
         let Some(map) = data.as_mapping() else {
             self.errors.push(format!("{path}: expected a mapping"));
@@ -277,7 +299,11 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
     let mut schema = Schema::default();
     let mut config = Config::default();
     let mut names = HashSet::new();
-    schema.object(&data, "config", &["version", "verify", "memory", "repos"]);
+    schema.object(
+        &data,
+        "config",
+        &["version", "verify", "memory", "repos", "contracts"],
+    );
     if data
         .get("version")
         .is_some_and(|value| value.as_u64() != Some(1))
@@ -317,6 +343,7 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
                     "timeoutMs",
                     "maxOutputChars",
                     "serial",
+                    "required",
                     "group",
                     "env",
                     "os",
@@ -330,19 +357,10 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
                     .errors
                     .push(format!("{path}.name: duplicate gate `{name}`"));
             }
-            let serial = match item.get("serial") {
-                None => false,
-                Some(Value::Bool(value)) => *value,
-                Some(_) => {
-                    schema
-                        .errors
-                        .push(format!("{path}.serial: expected a boolean"));
-                    false
-                }
-            };
             config.gates.push(Gate {
                 name,
-                serial,
+                serial: schema.boolean(item, "serial", &path),
+                required: schema.boolean(item, "required", &path),
                 group: item.get("group").map(|_| schema.text(item, "group", &path)),
                 env: gate_env(item, &path, &mut schema),
                 os: gate_os(item, &path, &mut schema),
@@ -366,7 +384,7 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
     let mut repo_names = HashSet::new();
     for (index, item) in schema.array(&data, "repos", "config").iter().enumerate() {
         let field = format!("config.repos[{index}]");
-        if !schema.object(item, &field, &["name", "path"]) {
+        if !schema.object(item, &field, &["name", "path", "required"]) {
             continue;
         }
         let name = schema.text(item, "name", &field);
@@ -376,7 +394,59 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
                 .errors
                 .push(format!("{field}.name: duplicate repository alias `{name}`"));
         }
+        if schema.boolean(item, "required", &field) {
+            config.required_repos.push(name.clone());
+        }
         config.repos.push(RepoLink { name, path });
+    }
+    let mut contracts = HashSet::new();
+    if repo_names.contains("self")
+        && (data.get("contracts").is_some()
+            || config.required_repos.iter().any(|name| name == "self"))
+    {
+        schema
+            .errors
+            .push("config.repos: self is reserved for the primary repository in contracts".into());
+    }
+    for (index, item) in schema
+        .array(&data, "contracts", "config")
+        .iter()
+        .enumerate()
+    {
+        let field = format!("contracts[{index}]");
+        if !schema.object(item, &field, &["name", "changes", "verify"]) {
+            continue;
+        }
+        let name = schema.text(item, "name", &field);
+        if !contracts.insert(name.clone()) {
+            schema
+                .errors
+                .push(format!("{field}.name: duplicate contract `{name}`"));
+        }
+        let changes = schema.strings(item, "changes", &field);
+        let mut verify = Vec::new();
+        for target in schema.strings(item, "verify", &field) {
+            let (repo, gate) = target.split_once(':').unwrap_or(("self", &target));
+            if gate.is_empty()
+                || (repo == "self" && !names.contains(gate))
+                || (repo != "self" && !repo_names.contains(repo))
+            {
+                schema.errors.push(format!(
+                    "{field}.verify: unknown repository or gate `{target}`"
+                ));
+            }
+            verify.push((repo.to_owned(), gate.to_owned()));
+        }
+        if changes.is_empty() || verify.is_empty() {
+            schema
+                .errors
+                .push(format!("{field}: changes and verify must be nonempty"));
+        }
+        config.contracts.push(Contract {
+            name,
+            changes,
+            verify,
+        });
     }
     apply_local(root, &mut config, &mut schema.errors);
     Ok((config, schema.errors))

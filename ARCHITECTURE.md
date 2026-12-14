@@ -20,6 +20,8 @@ Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity
   - `init.rs` & `doctor.rs` — non-destructive `init`, template-only `update`, strict config & marker `doctor`
   - `repos.rs` & `linked.rs` — canonical, bounded one-hop repository selection shared by CLI and MCP
   - `context.rs` — read-only aggregation of tasks, changes, body-aware rules, project memory, and current-root hotspots
+  - `plan.rs` — gate selection, required obligations and one-hop contract triggers shared by preview and execution
+  - `evidence.rs` — acceptance checklist, handoff notes and opt-in task verification records
   - `rules.rs`, `tasks.rs`, `verify.rs`, `mem.rs`, `migrate.rs`, `ablate.rs`, `snapshot.rs`, `config.rs`, `git.rs`, `paths.rs`
 - `tests/` — real child-process CLI (`tests/cli.rs`) and stdio MCP (`tests/stdio.rs`) integration suites.
 - `npm/` — zero-dependency npm wrapper (`npm/install.js`, `npm/bin/keel.js`, `npm/test.mjs`).
@@ -44,6 +46,7 @@ Explain why this invariant exists.
 - `severity`: `invariant`, `guideline`, or `adr` (defaults to `guideline`).
 - `rules show` returns the exact rule with its trimmed Markdown body; ordinary matching omits `body` unless requested.
 - `paths`: POSIX globs (`*`, `**`, `**/`, `?`). Empty or omitted means global.
+- Matching rejects malformed scope fields. `status: superseded` requires `supersededBy` pointing to an active rule and removes the old rule from matching. `verifiedBy` references local gate names. `reviewedAt` is an optional ISO date. The managed `index` name is reserved.
 - Frontmatter starts with `---` on line 1 and closes only on a standalone `---` line (LF, CRLF, or EOF).
 - `keel rules check --stale` warns on dead path globs, rules over 80 lines, and more than 5 global rules (`--strict` fails on warnings).
 
@@ -51,9 +54,10 @@ Explain why this invariant exists.
 
 - `meta.json`: `id`, `title`, `status` (`open` | `done`), `createdAt`, `updatedAt`, optional `repos` selectors (configured aliases or portable paths, never private session IDs).
 - `spec.md`: single living document for goals, non-goals, acceptance criteria, and decisions.
+- `keel-verification.json`: optional last run from `verify --task <id> --record`. It records named gate outcomes and manual checklist state separately from task status, without commands or logs. See [task evidence](./docs/guide/commands.md#keel-task).
 - `research/`: optional persisted notes.
 - Archived tasks live under `.keel/tasks/archive/<id>/`. Task IDs with `..` or absolute paths are rejected.
-- Creation replaces a leading date in the normalized slug with today's date and gives the slug body up to 48 characters. Atomic directory creation still resolves collisions with `-2`, `-3`, and so on.
+- Slugs keep Unicode letters and digits and replace a leading date with today’s date. Up to 48 characters are retained. Active and archived IDs are reserved. Reopening an archived task moves it back to the active list without replacing a conflicting task.
 - Only a `done` response includes `distillHint`. It recommends an executable verification gate or a path-scoped rule and may list up to three of the top Git hotspots, preferring matches in uncommitted changes and falling back to the latest commit. Git inspection is best effort; the hint is not part of `meta.json`.
 
 ### Verification gates (`.keel/config.yaml`)
@@ -82,8 +86,11 @@ repos:
 - `env` injects a string-to-string map into the child process. `os` restricts a gate to Windows, macOS, Linux, and/or Unix (Linux and macOS); an excluded gate is skipped, not failed.
 - `.keel/config.local.yaml` may override repo paths by name, override jobs, and append deduplicated memory directories. It is not a root marker, should be Git-ignored, and is never archived by ablation.
 - Invalid or unknown keys in `.keel/config.yaml` are caught by `keel doctor` and fail closed before gates run.
+- `--plan` returns readiness rather than pass/fail and never launches a gate. An execution reports gate success and required obligations separately from path coverage. `--staged` selects paths and always runs on the working tree. Missing required checks fail. [One-hop contracts](./docs/guide/architecture.md#contracts) force consumer checks on producer changes and supply the actual producer checkout as `KEEL_CONTRACT_ROOT`.
 
 ### Memory (`src/mem.rs`)
+
+Search hits carry a one-based turn number. Use `mem show <id> --around <turn>` to read a window. The default history search preserves relevance; current intent prioritizes active rules. MCP memory ceilings apply to search, session summaries, context and detail: `--memory-scope project|linked|all` defaults to project with a locked root and all otherwise. A restricted server excludes environment and external custom sources. Project attribution is per transcript, not per turn.
 
 Streaming, read-only scan across seven sources:
 
@@ -115,6 +122,8 @@ Linked Keel/custom hits and session summaries include `root`, the repository who
 4. Verifies every path against post-operation hashes before restoring (refusing conflicts unless `--force` is passed).
 
 ### Multi-repo MCP root resolution (`src/mcp_root.rs`)
+
+The input reader handles cancellation independently. One verification worker uses an immutable snapshot of the session roots and revalidates repository markers. The event loop serves reads and pings during verification, serializes writes and further runs, and writes whole JSON-RPC responses. Clients correlate responses by ID.
 
 1. Per-call `arguments.root` takes precedence over startup `--root`.
 2. Without either, `keel_rules_match` infers the repository from absolute `paths`. Multiple repositories produce ordered `projects` groups. Relative paths are interpreted against the selected repository; a pinned root rejects absolute paths outside it.

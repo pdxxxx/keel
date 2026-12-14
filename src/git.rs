@@ -157,7 +157,9 @@ pub(crate) struct Hotspot {
     pub(crate) file: String,
     score: usize,
     touches: usize,
-    fix_touches: usize,
+    pub(crate) fix_touches: usize,
+    #[serde(skip)]
+    bulk_touches: usize,
     recent_fixes: Vec<Fix>,
 }
 
@@ -185,14 +187,17 @@ pub(crate) fn hotspots(root: &Path, commits: usize, limit: usize) -> Vec<Hotspot
     let mut files = HashMap::new();
     while let Some(hash) = fields.find(|field| !field.is_empty()) {
         let Some(subject) = fields.next() else { break };
-        let fix = subject
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-            .any(|word| {
-                matches!(
-                    word.to_ascii_lowercase().as_str(),
-                    "fix" | "bug" | "revert" | "hotfix" | "patch"
-                )
-            });
+        let fix = ["修复", "修正", "回滚", "纠错"]
+            .iter()
+            .any(|word| subject.contains(word))
+            || subject
+                .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .any(|word| {
+                    matches!(
+                        word.to_ascii_lowercase().as_str(),
+                        "fix" | "bug" | "revert" | "hotfix" | "patch"
+                    )
+                });
         let mut touched = BTreeSet::new();
         let mut first = true;
         while let Some(field) = fields.next_if(|field| !field.is_empty()) {
@@ -206,15 +211,18 @@ pub(crate) fn hotspots(root: &Path, commits: usize, limit: usize) -> Vec<Hotspot
                 touched.insert(local);
             }
         }
+        let bulk = touched.len() >= 30;
         for file in touched {
             let item = files.entry(file.clone()).or_insert_with(|| Hotspot {
                 file,
                 score: 0,
                 touches: 0,
                 fix_touches: 0,
+                bulk_touches: 0,
                 recent_fixes: vec![],
             });
             item.touches += 1;
+            item.bulk_touches += usize::from(bulk);
             if fix {
                 item.fix_touches += 1;
                 if item.recent_fixes.len() < 3 {
@@ -236,6 +244,31 @@ pub(crate) fn hotspots(root: &Path, commits: usize, limit: usize) -> Vec<Hotspot
             .score
             .cmp(&left.score)
             .then_with(|| left.file.encode_utf16().cmp(right.file.encode_utf16()))
+    });
+    hits.truncate(limit);
+    hits
+}
+
+/// Context prioritizes the current change. The standalone activity ranking
+/// retains its documented score and tie-break order.
+pub(crate) fn related_hotspots(
+    root: &Path,
+    planned: &[String],
+    targets: &[String],
+    limit: usize,
+) -> Vec<Hotspot> {
+    use std::cmp::Reverse;
+    let mut hits = hotspots(root, 100, usize::MAX);
+    let planned = planned.iter().collect::<std::collections::HashSet<_>>();
+    let targets = targets.iter().collect::<std::collections::HashSet<_>>();
+    hits.sort_by_key(|hit| {
+        (
+            !planned.contains(&hit.file),
+            !targets.contains(&hit.file),
+            hit.file.ends_with(".md"),
+            Reverse(hit.fix_touches),
+            Reverse(hit.touches - hit.bulk_touches),
+        )
     });
     hits.truncate(limit);
     hits

@@ -37,7 +37,7 @@ keel doctor
 
 - 未用 `-C` 时，`keel rules match` 会分别为各绝对路径发现仓库，跨仓返回 `projects[{root,rootFallback,targets,matched}]`。当前目录只是无仓库标记的父目录也可以。单仓仍返回 `targets` 和 `matched`。显式用 `-C` 时，根外路径报错。带 Git 筛选时，`--linked` 和重复的 `--repo` 会按各仓 Git 差异分别匹配。
 - 用 `keel task create --repo` 把关联仓写入任务元数据，单一 `spec.md` 会加上 **Linked Repositories** 小节。`task list --linked` 或 `--repo` 会标出任务所属仓库及根路径。可用 `task show sdk:<id>` 跨仓读取，或在选定仓库中查唯一 ID；重名时必须加仓库前缀。
-- `keel verify --task <id>` 从本仓读取任务并带上任务记录的仓库。可以组合 `--linked`、重复的 `--repo` 和一个 Git 筛选条件。各仓使用自己的配置和 Git 工作树；多仓报告含 `repos`，必要时含 `skippedRepos`。fail-fast 或取消后不再启动后续仓库。普通单仓输出不变。
+- `keel verify --task <id>` 从本仓读取任务并带上任务记录的仓库。可以组合 `--linked`、重复的 `--repo` 和一个 Git 筛选条件。各仓使用自己的配置和 Git 工作树；多仓报告含 `repos`，必要时含 `skippedRepos`。fail-fast 或取消后不再启动后续仓库。单仓结果保留原字段并增加覆盖说明。
 - `mem search` 和 `mem sessions` 支持 `--scope linked` 及重复的 `--repo`。联动包括本仓；打开会话的目录不在选定仓库时，会话也可凭结构化操作证据归属到选中的仓库。普通全局检索默认值不变。
 
 ## `keel rules`
@@ -53,6 +53,10 @@ keel rules check [--stale] [--strict]
 `check --stale` 告警死路径 glob、超过 80 行的过长规则与超过 5 条的全局规则（`--strict` 遇告警即返回非零退出码）。
 
 `rules match --body`（MCP `includeBody: true`）返回去掉 YAML frontmatter 和首尾空白的规则正文，跨仓分组也适用。省略时保持简短摘要。`rules show <id>` 按精确 ID 返回元数据和正文，找不到或 ID 不唯一时报错。
+
+`match` 和 `context` 只返回生效规则，省略 `status` 表示生效。旧决策可设置 `status: superseded` 和 `supersededBy: new-rule-id`，指向仍生效的规则。`verifiedBy: [test]` 声明对应的本仓门禁，不能代替本次验证。可选的 `reviewedAt: YYYY-MM-DD` 超过 365 天后提醒复核。
+
+把 `paths` 写成 `path` 等未知字段会导致校验和匹配报错。`--stale` 还检查空白、占位和重复正文。新建规则时可用 `--body "原因…"` 写明依据。`index` 是保留名称；已有带 frontmatter 的同名规则不会被模板更新覆盖。
 
 ## `keel task`
 
@@ -71,10 +75,25 @@ keel task unlink <id> --repo <name|path> [--repo <name|path>]...
 
 `link` 和 `unlink` 都需要至少一个 `--repo`。关联时验证仓库、遵守 MCP 的锁定根，并按规范仓库路径去重。解除关联可按已保存的别名或匹配路径执行，即使本机已没有该检出。二者只更新 `meta.json`，不改用户编辑的 `spec.md`。
 
+任务 ID 保留中文等 Unicode 字母和数字，并避开已归档的 ID。`keel task reopen archive/<id>` 将任务移回活动目录。状态更新保留额外元数据。在 `spec.md` 中可这样记录交接：
+
+```md
+## 验收标准
+- [ ] 接口检查 [gate:producer]
+- [ ] SDK 兼容 [gate:sdk:contract]
+- [x] 在工单 42 确认示例
+- [ ] 实测已安装的客户端
+
+## 交接
+等待 Windows 测试机。
+```
+
+也支持 `## Acceptance Criteria` 和 `## Handoff`。`verify --task <id>` 逐项显示本次结果。标记了门禁时以实际执行结果为准，没有仓库前缀表示本仓；未勾选的人工项是 `pending`。加 `--record` 将最近一次结果和时间写入任务目录的 `keel-verification.json`，不保存命令输出或环境变量。`task show` 和 `context --task` 分开展示当前清单与 `lastVerification`。历史结果不能替代本次验证。`task done` 用于改变状态并提示待核对事项，不代表验收通过。
+
 ## `keel verify`
 
 ```sh
-keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>] [--linked] [--repo <name|path>]... [--task <id>]
+keel verify [--plan | --record] [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>] [--linked] [--repo <name|path>]... [--task <id>]
 ```
 
 以有界并发运行已选门禁。命令行 `-j, --jobs <N|auto>` 优先于 `.keel/config.yaml` 中的 `verify.jobs`。默认 `auto` 取可用 CPU 数和选中门禁数的较小值；`--jobs 1` 恢复串行。
@@ -84,6 +103,15 @@ keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fa
 结果仍按配置顺序排列，并报告 `jobs`、`wallMs` 和每项的 `startedAtMs`。原有 `paths` 增量筛选（`--git` / `--staged` / `--base`）、门禁 `timeoutMs`（默认 120s，结束该进程组并返回 `exitCode: 124`）以及 `maxOutputChars`（默认 16,000，保留日志末尾）仍适用。
 
 `env` 为单个门禁注入字符串环境变量；键不能为空，且不得含 `=` 或 NUL。`os` 可列 `windows`、`macos`、`linux` 或 `unix`（匹配 macOS 和 Linux）。平台不匹配的门禁列到 `skipped`，不算失败。
+
+### 判断实际验证范围
+
+`keel verify --git --plan` 仅预览选中的门禁、命中文件、跳过原因和缺口，不启动门禁。预览返回 `ready`、`plannedCoverage`，不返回 `passed`。去掉 `--plan` 才执行。
+
+- `passed` 反映执行结果和必需检查；另看 `executed`、`coverage`（`none`、`partial`、`complete`）和 `gaps`。没有适用门禁也可能退出成功。跳过可选仓库或不适用的平台会影响覆盖情况。
+- `uncovered` 列出没有命中已选本仓专项门禁的路径。全局门禁仍执行；这不是代码测试覆盖率。
+- `--staged` 按暂存路径筛选，命令实际读取**工作区**，报告含 `staged_filter_only`。`--base X` 取 `X...HEAD` 加未暂存的已跟踪差异。显式 `--gate` 优先于 Git 筛选，不自动扩展到其他仓库。
+- 门禁的 `required: true` 优先于路径筛选，遗漏该门禁或平台不匹配会失败。常规验证会自动加入必需仓库，且它必须至少执行一项检查。详见[跨仓契约](./architecture#contracts)。
 
 ## `keel hotspots`
 
@@ -98,8 +126,8 @@ keel hotspots [--commits <n>] [--limit <n>]
 ```sh
 keel mem sources [--source <name>]
 keel mem sessions [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>] [--no-worktrees]
-keel mem search <query> [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>] [--exclude-session <ID>]... [--include-active] [--since <date|duration>] [--role <user|assistant|artifact>] [--per-session <N>] [--no-worktrees]
-keel mem show <sessionId> [-n | --limit <count>]
+keel mem search <query> [--intent current|history] [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>] [--exclude-session <ID>]... [--include-active] [--since <date|duration>] [--role <user|assistant|artifact>] [--per-session <N>] [--no-worktrees]
+keel mem show <sessionId> [--limit <count> | --around <turn> [--before <N>] [--after <N>]]
 ```
 
 合法来源为 `keel`（任务和规则）、`claude`、`codex`、`opencode`、`antigravity`、`gemini` 和 `custom`。其他非空值会报错。
@@ -110,13 +138,17 @@ keel mem show <sessionId> [-n | --limit <count>]
 
 `mem search` 和 `mem sessions` 默认将 Git 兄弟 worktree 计入 transcript 归属，适用于 `project`、`linked` 及 `all` 中的项目加权；不会重复扫描兄弟 worktree 的 Keel 规则和任务。用 `--no-worktrees`（MCP `includeWorktrees: false`）关闭；MCP 启用 `--lock-root` 时，锁定根外的 worktree 不纳入。
 
+需要现行约束时，`keel mem search "MCP root" --source keel --intent current` 优先显示生效规则，已被替代的排在最后；默认 `history` 保留相关性排序。用 `knowledge` 区分规则与任务历史。命中结果的 `turn` 从 1 开始，`keel mem show <sessionId> --around 45` 读取第 45 轮和前后各最多 3 轮。`--before`、`--after` 可设为 0，`startTurn` 是返回的首轮编号。不指定 `--around` 时默认读取前 30 轮。
+
 ## `keel context`
 
 ```sh
-keel context [--git | --staged | --base <ref>] [--linked] [--repo <name|path>]... [--no-body] [--sessions <N>] [--hotspots <N>]
+keel context [--paths <files...>] [--task <id>] [--git | --staged | --base <ref>] [--linked] [--repo <name|path>]... [--no-body] [--sessions <N>] [--hotspots <N>]
 ```
 
 只读开局摘要包括 `openTasks`、`changedFiles`、`matchedRules`、`recentSessions`、`hotspots`，以及 `root` / `rootFallback` 和关联仓的跳过信息或警告。默认取工作树变更并带规则正文；`--no-body` 只返回摘要。最近会话和热点默认各 5 条，热点只属于本仓。联动时 `changedFiles` 以 `{root, files}` 分组，`matchedRules` 与 `rules match` 同形。有仓库标记但不在 Git 工作树内，Git 结果为空。无仓库标记时按只读回退返回 `rootFallback: true` 和空集合，不扫描 transcript。
+
+`keel context --paths src/model.rs --task <id>` 把计划修改的文件纳入规则匹配和门禁建议，单独保留真实 Git 变更。热点优先显示计划文件；重复修复时会列出相关规则与门禁。规则重叠只提示人工复核，不推断语义冲突。开放任务的元数据超过 14 天未更新时会提示确认状态。
 
 ## `keel migrate`
 
@@ -142,7 +174,7 @@ keel restore [--dry-run] [--force] [--state-dir <dir>]
 ## `keel mcp`
 
 ```sh
-keel mcp [--root <path>] [--lock-root]
+keel mcp [--root <path>] [--lock-root] [--memory-scope project|linked|all]
 ```
 
 启动内置 stdio JSON-RPC 2.0 MCP 服务，暴露全部 15 个工具。

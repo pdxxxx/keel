@@ -37,7 +37,7 @@ The current repository stays the base. Use repeated `--repo <name|path>` to add 
 
 - Without `-C`, absolute paths in `keel rules match` are discovered independently and grouped into `projects[{root,rootFallback,targets,matched}]`. This works from a parent directory without its own repository. A single target keeps the existing `targets` and `matched` fields. With `-C`, paths outside that root are rejected. With a Git filter, `--linked` and repeated `--repo` collect each repository's Git changes separately.
 - `keel task create --repo` adds repository references to the task metadata and a **Linked Repositories** section to its single canonical spec. `task list --linked` (or `--repo`) reports the owner repository and root. To read a task in another repository, use `task show sdk:<id>`, or select repositories and search for a unique ID; ambiguous IDs must be qualified.
-- `keel verify --task <id>` reads the task in the base repository and adds the repositories from its metadata. Combine it with `--linked`, repeated `--repo`, and one Git filter. Every repository uses its own config and Git worktree. A multi-repo report includes `repos` and may include `skippedRepos`. Fail-fast and cancellation prevent later repositories from starting. The ordinary single-repo report is unchanged.
+- `keel verify --task <id>` reads the task in the base repository and adds the repositories from its metadata. Combine it with `--linked`, repeated `--repo`, and one Git filter. Every repository uses its own config and Git worktree. A multi-repo report includes `repos` and may include `skippedRepos`. Fail-fast and cancellation prevent later repositories from starting. Single-repo reports retain the original fields and add coverage information.
 - `mem search` and `mem sessions` support `--scope linked` and repeated `--repo`. Linked selection includes the base; a session that opened elsewhere can still match through structured evidence of work in a selected repository. This does not change the default all-scope search.
 
 ## `keel rules`
@@ -53,6 +53,10 @@ keel rules check [--stale] [--strict]
 `check --stale` flags path globs matching zero files in the repo, rules over 80 lines, and more than 5 global rules (`--strict` exits non-zero on warnings).
 
 `rules match --body` (MCP `includeBody: true`) adds the trimmed rule text after the YAML frontmatter, including in multi-repository groups. Omit it to keep the existing compact summaries. `rules show <id>` always returns metadata and body for an exact ID; missing or ambiguous IDs fail.
+
+Only active rules participate in `match` and `context`. Omitted `status` means active. To retire a decision without losing its history, add `status: superseded` and `supersededBy: new-rule-id`. The replacement must be active. Optional `verifiedBy: [test]` names existing local gates; it documents a relationship, not proof. Use `reviewedAt: YYYY-MM-DD` to prompt review after 365 days.
+
+Unknown fields such as `path` instead of `paths` fail validation and matching. `--stale` also flags blank or template bodies and identical bodies. Supply `--body "Reason..."` when adding a rule. `index` is reserved, and updates preserve a pre-existing frontmatter rule in the template slot.
 
 ## `keel task`
 
@@ -71,10 +75,25 @@ keel task unlink <id> --repo <name|path> [--repo <name|path>]...
 
 `link` and `unlink` require at least one `--repo` selector. Link validates the target repository, respects the MCP root lock, and de-duplicates aliases and paths by canonical repository. Unlink accepts a saved alias or matching path even if the checkout is gone. Both update `meta.json` only, not the editable `spec.md`.
 
+Task IDs preserve Unicode letters and numbers and reserve archived names. To move a task back into the active list, use `keel task reopen archive/<id>`. Status changes preserve extra metadata. For a resumable handoff, write:
+
+```md
+## Acceptance Criteria
+- [ ] Schema check [gate:producer]
+- [ ] SDK round trip [gate:sdk:contract]
+- [x] Confirmed the sample with support in ticket 42
+- [ ] Verify an installed client
+
+## Handoff
+Waiting for a Windows test machine.
+```
+
+`verify --task <id>` reports each marked gate's actual result; an unchecked manual item remains pending. A gate marker takes precedence over a checkbox. Unqualified gates refer to the primary repo. `--record` additionally writes the latest timestamped result to `keel-verification.json` in that task without command output or environment values. `task show` and `context --task` distinguish the current checklist from `lastVerification`. A saved run never passes a new run. `task done` changes status and reports outstanding review needs; it does not certify acceptance.
+
 ## `keel verify`
 
 ```sh
-keel verify [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>] [--linked] [--repo <name|path>]... [--task <id>]
+keel verify [--plan | --record] [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>] [--linked] [--repo <name|path>]... [--task <id>]
 ```
 
 Runs configured gates with bounded parallelism. Choose `-j, --jobs <N|auto>` on the CLI, or `verify.jobs` in `.keel/config.yaml`. The CLI overrides configuration. The default `auto` uses at most the number of available CPUs and selected gates; `--jobs 1` runs serially.
@@ -84,6 +103,15 @@ Set a gate's `serial: true` to run it alone as a barrier in configuration order.
 Reports keep gates in configuration order and include `jobs`, `wallMs`, and each gate's `startedAtMs`. Path filtering (`--git` / `--staged` / `--base`), per-gate `timeoutMs` (default 120s, terminates the process group, exit code 124), and `maxOutputChars` (default 16,000, keeps the tail) still apply.
 
 `env` injects a per-gate map of string values into the process environment; names cannot be empty or contain `=` or NUL. `os` may list `windows`, `macos`, `linux`, or `unix` (`macos` and `linux`). A gate that does not match the platform is listed in `skipped` and does not count as a failure.
+
+### Understand what ran
+
+Run `keel verify --git --plan` to preview `selected`, `matchedFiles`, `skippedDetails` and `uncovered` without executing any gate. A plan returns `ready` and `plannedCoverage`, never `passed`. Remove `--plan` for the actual run.
+
+- `passed` reports check outcomes and required obligations. Check `executed`, `coverage` (`none`, `partial`, `complete`) and `gaps` separately. A run with no applicable gates can still exit successfully. Missing optional checkouts and platform skips reduce coverage.
+- `uncovered` lists selected paths with no selected path-specific local gate. A global gate still runs; this is not a code-coverage measurement.
+- `--staged` selects by staged names but executes against the **working tree**. Its report includes `staged_filter_only`. `--base X` uses `X...HEAD` plus unstaged tracked changes. Explicit `--gate` names override Git filters and do not auto-expand into other repositories.
+- `required: true` on a gate overrides path filtering. Excluding it or skipping its platform fails the check. A required repository participates automatically in ordinary verification and must supply a runnable gate. See [cross-repository contracts](./architecture#contracts).
 
 ## `keel hotspots`
 
@@ -98,8 +126,8 @@ Ranks existing files by recent commit churn and bugfix/revert frequency (`score 
 ```sh
 keel mem sources [--source <name>]
 keel mem sessions [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>] [--no-worktrees]
-keel mem search <query> [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>] [--exclude-session <ID>]... [--include-active] [--since <date|duration>] [--role <user|assistant|artifact>] [--per-session <N>] [--no-worktrees]
-keel mem show <sessionId> [-n | --limit <count>]
+keel mem search <query> [--intent current|history] [--source <name>] [--scope project|linked|all] [--repo <name|path>]... [-n | --limit <count>] [--exclude-session <ID>]... [--include-active] [--since <date|duration>] [--role <user|assistant|artifact>] [--per-session <N>] [--no-worktrees]
+keel mem show <sessionId> [--limit <count> | --around <turn> [--before <N>] [--after <N>]]
 ```
 
 Valid sources: `keel` (tasks and rules), `claude`, `codex`, `opencode`, `antigravity`, `gemini`, and `custom`. Unknown names are errors.
@@ -110,13 +138,17 @@ Search returns one best match per session. The default `--scope all` boosts ever
 
 `mem search` and `mem sessions` include Git sibling worktrees for transcript attribution by default. This affects `project`, `linked`, and project boosting in `all`, without scanning sibling worktrees' Keel rule/task artifacts a second time. Use `--no-worktrees` (MCP `includeWorktrees: false`) to turn off the extension. Worktrees outside an MCP `--lock-root` are always excluded.
 
+For current policy, `keel mem search "MCP root" --source keel --intent current` puts active rules first and superseded ones last. The default `history` keeps relevance order. Use `knowledge` to distinguish policy from task history. Each hit returns a one-based `turn`: `keel mem show <sessionId> --around 45` reads that turn with up to three on either side. Override with `--before` and `--after` (zero is allowed); `startTurn` identifies the first returned turn. Without `--around`, the first 30 turns are returned by default.
+
 ## `keel context`
 
 ```sh
-keel context [--git | --staged | --base <ref>] [--linked] [--repo <name|path>]... [--no-body] [--sessions <N>] [--hotspots <N>]
+keel context [--paths <files...>] [--task <id>] [--git | --staged | --base <ref>] [--linked] [--repo <name|path>]... [--no-body] [--sessions <N>] [--hotspots <N>]
 ```
 
 Read-only startup summary: `openTasks`, `changedFiles`, `matchedRules`, `recentSessions`, and `hotspots`, plus `root` / `rootFallback` and any linked-repository skips or warnings. It defaults to working-tree changes and rule bodies; `--no-body` returns summaries. Recent sessions and hotspots each default to 5. Hotspots always describe the base repository. In linked mode `changedFiles` groups as `{root, files}`; `matchedRules` uses the same shape as `rules match`. A marked non-Git repository has empty Git-derived results. An unmarked directory returns a read fallback (`rootFallback: true`) with empty collections and no transcript scan.
+
+`keel context --paths src/model.rs --task <id>` includes planned paths in rule matches and recommendations without calling them Git changes. Planned files rank first in hotspots; repeated fixes produce review candidates with related rules and gates. Overlap signals are prompts for review, not semantic findings. Open tasks with unchanged metadata for 14 days get a review hint.
 
 ## `keel migrate`
 
@@ -142,7 +174,7 @@ Temporarily removes Keel surfaces into a SHA-256 verified external snapshot for 
 ## `keel mcp`
 
 ```sh
-keel mcp [--root <path>] [--lock-root]
+keel mcp [--root <path>] [--lock-root] [--memory-scope project|linked|all]
 ```
 
 Starts the stdio JSON-RPC 2.0 MCP server exposing all 15 tools.

@@ -33,6 +33,34 @@ pub(crate) fn check_from(root: &Path, start: &Path) -> Health {
     match config::inspect(root) {
         Ok((config, errors)) => {
             if errors.is_empty() {
+                if !config.contracts.is_empty()
+                    || config.gates.iter().any(|gate| !gate.paths.is_empty())
+                {
+                    match rules::working_files(root) {
+                        Ok(files) => {
+                            let patterns = config
+                                .gates
+                                .iter()
+                                .map(|g| ("Gate", &g.name, &g.paths))
+                                .chain(
+                                    config
+                                        .contracts
+                                        .iter()
+                                        .map(|c| ("Contract", &c.name, &c.changes)),
+                                );
+                            for (kind, name, patterns) in patterns {
+                                for pattern in patterns {
+                                    match rules::matches_paths(std::slice::from_ref(pattern), &files) {
+                                    Ok(false) => report.warnings.push(format!("{kind} {name}: `{pattern}` matches no repository files.")),
+                                    Err(error) => report.errors.push(error.to_string()),
+                                    _ => {}
+                                }
+                                }
+                            }
+                        }
+                        Err(error) => report.errors.push(error.to_string()),
+                    }
+                }
                 report
                     .warnings
                     .extend(crate::repos::missing_link_warnings(root, &config.repos));

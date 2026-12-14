@@ -70,8 +70,22 @@ impl Fixture {
         lock: bool,
         env: &[(&str, &str)],
     ) -> Server {
+        self.launch_with_policy(cwd, explicit_root, lock, env, None)
+    }
+
+    fn launch_with_policy(
+        &self,
+        cwd: &Path,
+        explicit_root: bool,
+        lock: bool,
+        env: &[(&str, &str)],
+        policy: Option<&str>,
+    ) -> Server {
         let mut cmd = Command::new(BIN);
         cmd.arg("mcp");
+        if let Some(policy) = policy {
+            cmd.args(["--memory-scope", policy]);
+        }
         if lock {
             cmd.arg("--lock-root");
         }
@@ -283,12 +297,14 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
         &["repos", "root", "slug", "title"],
         &["id", "includeLinked", "repos", "root"],
         &[
-            "base", "failFast", "gates", "git", "jobs", "linked", "repos", "root", "staged", "task",
+            "base", "failFast", "gates", "git", "jobs", "linked", "plan", "record", "repos",
+            "root", "staged", "task",
         ],
         &[
             "excludeSession",
             "includeActive",
             "includeWorktrees",
+            "intent",
             "limit",
             "perSession",
             "query",
@@ -307,7 +323,16 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
             "scope",
             "source",
         ],
-        &["limit", "root", "sessionId"],
+        &[
+            "after",
+            "around",
+            "before",
+            "includeWorktrees",
+            "limit",
+            "root",
+            "scope",
+            "sessionId",
+        ],
         &[
             "body", "force", "id", "paths", "root", "severity", "summary",
         ],
@@ -319,9 +344,11 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
             "hotspotLimit",
             "includeBody",
             "includeLinked",
+            "paths",
             "repos",
             "root",
             "sessionLimit",
+            "task",
         ],
     ];
     for (tool, keys) in tools.iter().zip(expected_keys) {
@@ -466,7 +493,7 @@ fn scoped_rules_include_staged_unstaged_untracked_and_global() {
     );
     let matched = server.data(
         "keel_rules_match",
-        json!({"git":true,"paths":[".\\src\\test1.rs",null],"includeGlobal":false}),
+        json!({"git":true,"paths":[".\\src\\test1.rs"],"includeGlobal":false}),
     );
     assert_eq!(
         matched["matched"]
@@ -508,6 +535,159 @@ fn scoped_rules_include_staged_unstaged_untracked_and_global() {
         "`paths` must be an array of glob strings."
     );
     server.finish();
+}
+
+#[test]
+fn linked_memory_ceiling_and_contracts_obey_operator_boundaries() {
+    let fixture = Fixture::new();
+    let peer = fixture.root.parent().unwrap().join("sdk");
+    put(
+        &peer.join(".keel/config.yaml"),
+        "verify: {gates: [{name: schema, command: 'echo ok > ran'}]}",
+    );
+    put(
+        &fixture.root.join(".keel/config.yaml"),
+        "repos: [{name: sdk, path: ../sdk}]\ncontracts: [{name: api, changes: [src/**], verify: [sdk:schema]}]",
+    );
+    put(
+        &fixture.home.join(".codex/sessions/peer.jsonl"),
+        json!({"cwd":peer,"role":"user","text":"peerneedle"}).to_string(),
+    );
+    put(
+        &fixture.home.join(".codex/sessions/other.jsonl"),
+        json!({"cwd":fixture.env_dir,"role":"user","text":"peerneedle"}).to_string(),
+    );
+    let mut linked = fixture.launch_with_policy(&fixture.home, true, false, &[], Some("linked"));
+    let hits = linked.data("keel_mem_search", json!({"query":"peerneedle"}));
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    let id = &hits[0]["sessionId"];
+    assert_eq!(
+        linked.data("keel_mem_show", json!({"sessionId":id}))["turns"][0]["text"],
+        "peerneedle"
+    );
+    assert!(
+        linked
+            .text(
+                "keel_mem_show",
+                json!({"scope":"project","sessionId":id}),
+                true
+            )
+            .contains("not found")
+    );
+    assert!(
+        linked
+            .text("keel_mem_sessions", json!({"scope":"all"}), true)
+            .contains("policy")
+    );
+    linked.finish();
+    let mut locked = fixture.launch(&fixture.home, true, true);
+    assert!(
+        locked
+            .text("keel_verify", json!({}), true)
+            .contains("locked root")
+    );
+    assert!(!peer.join("ran").exists());
+    locked.finish();
+}
+
+#[test]
+fn memory_policy_filters_all_entry_points_and_hits_open_at_the_right_turn() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    put(
+        &root.join(".keel/config.yaml"),
+        "version: 1\nverify: {gates: [{name: only, command: echo ok}]}",
+    );
+    let sessions = fixture.home.join(".codex/sessions");
+    let mut lines = vec![json!({"type":"session_meta","payload":{"cwd":root}}).to_string()];
+    lines.push(json!({"role":"user","text":"# AGENTS.md instructions for project"}).to_string());
+    lines.push(json!({"role":"user","text":"Review SDK handoff"}).to_string());
+    for i in 3..45 {
+        lines.push(json!({"role":"assistant","text":format!("draft {i}")}).to_string());
+    }
+    lines.push(json!({"role":"assistant","text":"zebracobalt"}).to_string());
+    put(&sessions.join("a.jsonl"), lines.join("\n"));
+    put(
+        &sessions.join("b.jsonl"),
+        json!({"cwd":fixture.env_dir,"role":"user","text":"tigerpeach"}).to_string(),
+    );
+    put(&fixture.env_dir.join("outside.md"), "tigerpeach");
+    let mut global = fixture.start();
+    let b = global.data(
+        "keel_mem_search",
+        json!({"query":"tigerpeach","source":"codex"}),
+    );
+    let id = b[0]["sessionId"].as_str().unwrap();
+    global.finish();
+    let mut locked = fixture.launch(&fixture.home, true, true);
+    assert_eq!(
+        locked.data("keel_mem_search", json!({"query":"tigerpeach"})),
+        json!([])
+    );
+    assert!(
+        locked
+            .text(
+                "keel_mem_search",
+                json!({"query":"tigerpeach","scope":"all"}),
+                true
+            )
+            .contains("policy")
+    );
+    assert!(
+        locked
+            .text("keel_mem_show", json!({"sessionId":id}), true)
+            .contains("not found")
+    );
+    let list = locked.data("keel_mem_sessions", json!({"source":"codex"}));
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["title"], "Review SDK handoff");
+    let a = locked.data(
+        "keel_mem_search",
+        json!({"query":"zebracobalt","intent":"current"}),
+    );
+    assert_eq!(a[0]["turn"], 45);
+    let shown = locked.data(
+        "keel_mem_show",
+        json!({"sessionId":a[0]["sessionId"],"around":45,"before":2,"after":0}),
+    );
+    assert_eq!(shown["startTurn"], 43);
+    assert_eq!(shown["turns"][2]["text"], "zebracobalt");
+    assert!(
+        locked
+            .text(
+                "keel_mem_show",
+                json!({"sessionId":a[0]["sessionId"],"around":46}),
+                true
+            )
+            .contains("outside")
+    );
+    for paths in [json!("src/**"), json!(["src/**", null]), json!([" "])] {
+        assert!(
+            locked
+                .text(
+                    "keel_rules_add",
+                    json!({"id":"bad","summary":"scope","paths":paths}),
+                    true
+                )
+                .contains("paths")
+        );
+    }
+    assert!(!root.join(".keel/rules/bad.md").exists());
+    let plan = locked.data("keel_verify", json!({"plan":true}));
+    assert_eq!(plan["executed"], 0);
+    assert_eq!(plan["selected"][0]["name"], "only");
+    let task = locked.data("keel_task_create", json!({"title":"handoff"}));
+    let run = locked.data("keel_verify", json!({"task":task["id"],"record":true}));
+    assert_eq!(run["acceptance"]["complete"], false);
+    let context = locked.rooted(
+        "keel_context",
+        json!({"task":task["id"],"paths":["src/model.rs"]}),
+    );
+    assert_eq!(
+        context["task"]["lastVerification"]["gates"]["self:only"],
+        "passed"
+    );
+    locked.finish();
 }
 
 #[test]
@@ -570,10 +750,12 @@ fn tasks_round_trip_archive_filter_and_root_discovery() {
                 .is_none()
         );
     }
-    assert_eq!(
-        server.data("keel_task_list", json!({"status":"ignored"})),
-        json!([next])
+    assert!(
+        server
+            .text("keel_task_list", json!({"status":"ignored"}), true)
+            .contains("status")
     );
+    assert_eq!(server.data("keel_task_list", json!({})), json!([next]));
     assert_eq!(
         server.data("keel_task_list", json!({"status":"done"})),
         json!([])
@@ -656,7 +838,14 @@ fn verify_captures_both_streams_honors_cwd_subset_order_and_fail_fast() {
             "verify:\n  gates:\n    - name: first\n      command: {read}\n      cwd: 'work dir'\n    - name: broken\n      command: '{fail}'\n    - name: last\n      command: echo LAST\n    - name: bad-cwd\n      cwd: nonexistent\n      command: echo should-not-run\n"
         ),
     );
-    let subset = server.data("keel_verify", json!({"gates":["last",2,"first"]}));
+    for gates in [json!(["last", 2, "first"]), json!("first"), json!([" "])] {
+        assert!(
+            server
+                .text("keel_verify", json!({"gates":gates}), true)
+                .contains("gates")
+        );
+    }
+    let subset = server.data("keel_verify", json!({"gates":["last","first"]}));
     assert_eq!(subset["gates"][0]["output"], "from-cwd");
     assert_eq!(subset["gates"][1]["output"], "LAST");
     let report: Value =
@@ -936,7 +1125,7 @@ fn incremental_verify_and_stale_rules_are_opt_in_over_stdio() {
     );
     put(
         &root.join(".keel/rules/scoped.md"),
-        "---\nid: scope\nsummary: Scoped\npaths: [api/**]\n---\n",
+        "---\nid: scope\nsummary: Scoped\npaths: [api/**]\n---\nScoped reason",
     );
     let mut server = fixture.start();
     let normal = server.data("keel_rules_check", json!({}));
@@ -1526,6 +1715,15 @@ fn mcp_verify_cancellation_does_not_poison_the_next_request() {
         let ping = json!({"jsonrpc":"2.0","id":format!("queued-{index}"),"method":"ping"});
         server.send(format!("{ping}\n").as_bytes());
     }
+    // Reads must complete before the long verification is cancelled.
+    for index in 0..32 {
+        let reply = server.response();
+        assert_eq!(reply["id"], format!("queued-{index}"));
+        assert_eq!(reply["result"], json!({}));
+    }
+    let read = server.rooted("keel_rules_list", json!({"root":later}));
+    assert_eq!(read["items"], json!([]));
+
     let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
         "params":{"requestId":"review-cancel"}});
     server.send(format!("{notification}\n").as_bytes());
@@ -1543,12 +1741,6 @@ fn mcp_verify_cancellation_does_not_poison_the_next_request() {
     assert_eq!(gates[0]["cancelled"], true);
     assert_eq!(gates[0]["exitCode"], 130);
     assert!(!later.join("later-started").exists());
-
-    for index in 0..32 {
-        let reply = server.response();
-        assert_eq!(reply["id"], format!("queued-{index}"));
-        assert_eq!(reply["result"], json!({}));
-    }
 
     let next = server.rooted("keel_verify", json!({"gates":["next"]}));
     assert_eq!(next["passed"], true);

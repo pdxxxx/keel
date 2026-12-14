@@ -254,10 +254,16 @@ pub(crate) fn trim(text: &str) -> &str {
 }
 
 pub(crate) fn ascii_slug(text: &str, preserved: &str) -> String {
+    slug(text, |ch| {
+        ch.is_ascii_alphanumeric() || preserved.contains(ch)
+    })
+}
+
+pub(crate) fn slug(text: &str, keep: impl Fn(char) -> bool) -> String {
     let mut result = String::new();
     let mut replacing = false;
     for character in text.to_lowercase().chars() {
-        if character.is_ascii_alphanumeric() || preserved.contains(character) {
+        if keep(character) {
             result.push(character);
             replacing = false;
         } else if !replacing {

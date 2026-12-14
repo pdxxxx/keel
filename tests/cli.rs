@@ -41,7 +41,10 @@ impl Repo {
         repo
     }
     fn command(&self) -> Command {
-        let mut command = Command::new(BIN);
+        self.command_for(Path::new(BIN))
+    }
+    fn command_for(&self, binary: &Path) -> Command {
+        let mut command = Command::new(binary);
         command
             .current_dir(&self.home)
             .arg("-C")
@@ -106,6 +109,179 @@ fn put(path: &Path, bytes: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, bytes).unwrap();
 }
+
+#[test]
+fn archived_ids_and_unknown_metadata_survive_lifecycle_changes() {
+    let repo = Repo::with_git();
+    let task = repo.ok(&["task", "create", "更新接口"]);
+    let id = task["id"].as_str().unwrap();
+    assert!(id.ends_with("-更新接口"));
+    let path = format!(".keel/tasks/{id}/meta.json");
+    let mut meta: Value = serde_json::from_slice(&repo.read(&path)).unwrap();
+    meta["owner"] = json!({"team":"sdk"});
+    repo.put(&path, meta.to_string());
+    repo.ok(&["task", "done", id]);
+    repo.ok(&["task", "archive", id]);
+    let second = repo.ok(&["task", "create", "更新接口"]);
+    assert_eq!(second["id"], format!("{id}-2"));
+    repo.ok(&["task", "archive", second["id"].as_str().unwrap()]);
+    repo.ok(&["task", "reopen", &format!("archive/{id}")]);
+    let summary = repo.ok(&["context", "--sessions", "0", "--hotspots", "0"]);
+    assert_eq!(summary["openTasks"][0]["id"], id);
+    let saved: Value = serde_json::from_slice(&repo.read(&path)).unwrap();
+    assert_eq!(saved["owner"], meta["owner"]);
+    assert_eq!(saved["status"], "open");
+}
+
+#[test]
+fn verification_explains_selection_and_cannot_confuse_staged_and_worktree() {
+    let repo = Repo::with_git();
+    repo.ok(&["init", "--no-skills", "--no-detect"]);
+    let empty = repo.ok(&["verify"]);
+    assert_eq!(empty["passed"], true);
+    assert_eq!(empty["coverage"], "none");
+    repo.put(".keel/config.yaml", "version: 1\nverify:\n  gates:\n  - {name: src, paths: [src/**], command: 'node check.cjs'}\n  - {name: docs, paths: [docs/**], command: echo docs}\n");
+    repo.put(
+        "check.cjs",
+        "const fs = require('fs'); fs.writeFileSync('marker', fs.readFileSync('src/value'));",
+    );
+    repo.put("src/value", "staged");
+    repo.put("other", "other");
+    git(&repo.root, &["add", "--", "src/value", "other"]);
+    repo.put("src/value", "working");
+    let plan = repo.ok(&["verify", "--staged", "--plan"]);
+    assert_eq!(plan["ready"], true);
+    assert!(plan.get("passed").is_none());
+    assert_eq!(plan["selected"][0]["matchedFiles"], json!(["src/value"]));
+    assert_eq!(plan["uncovered"], json!(["other"]));
+    assert_eq!(plan["skippedDetails"][0]["reason"], "no_matching_changes");
+    assert!(!repo.root.join("marker").exists());
+    let run = repo.ok(&["verify", "--staged"]);
+    assert_eq!(run["selected"], plan["selected"]);
+    assert_eq!(run["selection"], "staged");
+    assert_eq!(run["executionSource"], "worktree");
+    assert_eq!(run["coverage"], "partial");
+    assert_eq!(run["gaps"][0]["reason"], "staged_filter_only");
+    assert_eq!(repo.read("marker"), b"working");
+    repo.put(
+        ".keel/config.yaml",
+        "verify: {gates: [{name: required, command: echo blocked, os: [], required: true}]}",
+    );
+    let failed: Value = serde_json::from_slice(&repo.fail(&["verify"]).stdout).unwrap();
+    assert_eq!(failed["passed"], false);
+    assert_eq!(failed["gaps"][0]["reason"], "platform_mismatch");
+}
+
+#[test]
+fn upstream_contract_checks_consumer_against_primary_and_records_acceptance() {
+    let repo = Repo::with_git();
+    let sdk = repo.root.parent().unwrap().join("sdk");
+    fs::create_dir(&sdk).unwrap();
+    git(&sdk, &["init", "-q"]);
+    let config = "version: 1\nrepos: [{name: sdk, path: ../sdk}]\ncontracts:\n  - name: public-api\n    changes: [openapi/**]\n    verify: [self:producer, sdk:contract]\nverify:\n  gates:\n    - {name: producer, command: echo producer, paths: [server/**]}\n";
+    repo.put(".keel/config.yaml", config);
+    repo.put("openapi/model", "current");
+    put(
+        &sdk.join(".keel/config.yaml"),
+        "verify:\n  gates:\n    - {name: contract, paths: [src/**], command: node check.cjs}\n    - {name: unrelated, paths: [other/**], command: echo unrelated}\n",
+    );
+    put(
+        &sdk.join("check.cjs"),
+        "const fs=require('fs'); const data=fs.readFileSync(process.env.KEEL_CONTRACT_ROOT+'/openapi/model','utf8'); if(data!=='current') process.exit(2);fs.writeFileSync('seen',data);",
+    );
+    let preview = repo.ok(&["verify", "--git", "--plan"]);
+    assert_eq!(
+        preview["contracts"][0]["matchedFiles"],
+        json!(["openapi/model"])
+    );
+    assert_eq!(preview["repos"][1]["selected"][0]["reason"], "contract");
+    assert!(!sdk.join("seen").exists());
+    let task = repo.ok(&["task", "create", "共享接口", "--repo", "sdk"]);
+    let id = task["id"].as_str().unwrap();
+    let spec = "# API\n## Acceptance Criteria\n- [ ] Schema [gate:producer]\n- [ ] SDK [gate:sdk:contract]\n- [x] Reviewed by maintainer\n- [ ] Check production\n## Handoff\nAwait the release window.\n";
+    repo.put(task["specFile"].as_str().unwrap(), spec);
+    let run = repo.ok(&["verify", "--task", id, "--git", "--record"]);
+    assert_eq!(run["executed"], 2);
+    assert_eq!(run["acceptance"]["complete"], false);
+    let items = &run["acceptance"]["items"];
+    assert_eq!(items[0]["state"], "passed");
+    assert_eq!(items[1]["state"], "passed");
+    assert_eq!(items[2]["state"], "manual");
+    assert_eq!(items[3]["state"], "pending");
+    assert_eq!(fs::read(sdk.join("seen")).unwrap(), b"current");
+    let detail = repo.ok(&["task", "show", id]);
+    assert_eq!(detail["spec"], spec);
+    assert_eq!(
+        detail["lastVerification"]["gates"]["sdk:contract"],
+        "passed"
+    );
+    assert!(!detail["lastVerification"].to_string().contains("check.cjs"));
+    let handoff = repo.ok(&["context", "--task", id, "--sessions", "0"]);
+    assert_eq!(handoff["task"]["handoff"], "Await the release window.");
+    assert_eq!(
+        handoff["task"]["lastVerification"],
+        detail["lastVerification"]
+    );
+    repo.put("openapi/model", "incompatible");
+    let failed: Value = serde_json::from_slice(&repo.fail(&["verify", "--git"]).stdout).unwrap();
+    assert_eq!(failed["repos"][1]["gates"][0]["exitCode"], 2);
+    let done = repo.ok(&["task", "done", id]);
+    assert_eq!(done["acceptance"]["unchecked"], 1);
+    repo.ok(&["task", "reopen", id]);
+    repo.put(".keel/config.yaml", config.replace("../sdk", "../offline"));
+    let missing: Value =
+        serde_json::from_slice(&repo.fail(&["verify", "--task", id, "--git"]).stdout).unwrap();
+    assert_eq!(missing["skippedRepos"], json!(["sdk"]));
+    assert_eq!(missing["gaps"][0]["required"], true);
+    repo.put(".keel/config.yaml","repos: [{name: sdk, path: ../offline}]\nverify: {gates: [{name: simple,command: echo ok}]}");
+    let partial = repo.ok(&["verify", "--task", id]);
+    assert_eq!(partial["coverage"], "partial");
+    assert_eq!(partial["passed"], true);
+    repo.put(
+        ".keel/config.yaml",
+        "repos: [{name: sdk, path: ../offline, required: true}]",
+    );
+    repo.fail(&["verify"]);
+}
+
+#[test]
+fn current_constraints_win_over_history_and_preserve_managed_index_conflicts() {
+    let repo = Repo::with_git();
+    repo.ok(&["init", "--no-skills", "--no-detect"]);
+    repo.put(
+        ".keel/config.yaml",
+        "verify: {gates: [{name: rust, command: echo ok, paths: [src/**]}]}",
+    );
+    let active = "---\nid: new\nsummary: schema\nseverity: invariant\nstatus: active\nverifiedBy: [rust]\npaths: [src/**]\n---\nCheck schema changes.\n";
+    let old = "---\nid: old\nsummary: schema\nstatus: superseded\nsupersededBy: new\n---\nschema schema schema";
+    repo.put(".keel/rules/old.md", old);
+    repo.put(".keel/rules/new.md", active);
+    repo.put("src/model", "model");
+    repo.ok(&["rules", "check", "--strict"]);
+    let ctx = repo.ok(&["context", "--paths", "src/next.rs", "--sessions", "0"]);
+    assert!(
+        !ctx["changedFiles"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("src/next.rs"))
+    );
+    assert_eq!(ctx["matchedRules"]["matched"].as_array().unwrap().len(), 1);
+    assert_eq!(ctx["recommendedChecks"][0]["gates"], json!(["rust"]));
+    let hits = repo.ok(&[
+        "mem", "search", "schema", "--intent", "current", "--source", "keel",
+    ]);
+    assert_eq!(hits[0]["knowledge"]["id"], "new");
+    assert_eq!(hits[1]["knowledge"]["supersededBy"], "new");
+    repo.put(".keel/rules/new.md", active.replace("paths:", "path:"));
+    repo.fail(&["rules", "check", "--strict"]);
+    repo.fail(&["rules", "match", "docs/readme.md"]);
+    repo.put(".keel/rules/new.md", active.replace("[rust]", "[gone]"));
+    repo.fail(&["rules", "check"]);
+    repo.fail(&["rules", "add", "index", "--force", "-s", "reserved"]);
+    repo.put(".keel/rules/index.md", active);
+    repo.ok(&["update", "--no-skills"]);
+    assert_eq!(repo.read(".keel/rules/index.md"), active.as_bytes());
+}
 fn git(root: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(root)
@@ -118,6 +294,118 @@ fn git(root: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+// Compare observable tool signals, not unmeasured model behavior. Each arm gets
+// its own Git root, state directory and HOME, with identical seeded inputs.
+#[test]
+fn ablation_evidence_replay() {
+    fn replay(binary: &Path, mode: &str) -> Value {
+        let repo = Repo::with_git();
+        repo.ok(&["init", "--no-detect"]);
+        repo.put(".keel/rules/current.md",
+            "---\nid: current\nsummary: Preserve the wire format\npaths: [src/**]\n---\nRead both versions.\n");
+        repo.put("src/model.rs", "// change");
+        let mut turns = vec![
+            json!({"cwd":repo.root,"role":"user","text":"# AGENTS.md instructions for project"})
+                .to_string(),
+        ];
+        turns.push(json!({"role":"user","text":"Keep clients compatible"}).to_string());
+        for _ in 3..45 {
+            turns.push(json!({"role":"assistant","text":"draft"}).to_string());
+        }
+        turns.push(json!({"role":"assistant","text":"Use the amberquartz mapping"}).to_string());
+        put(
+            &repo.home.join(".codex/sessions/replay.jsonl"),
+            turns.join("\n"),
+        );
+        if mode == "ablated" {
+            repo.ok(&["ablate", "--state-dir", repo.st()]);
+            assert!(!repo.root.join(".keel/rules/current.md").exists());
+        }
+        let invoke = |args: &[&str]| {
+            let out = repo.command_for(binary).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{mode} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let rules = invoke(&["rules", "match", "--git"]);
+        let verify = invoke(&["verify"]);
+        let sessions = invoke(&["mem", "sessions", "--scope", "project", "--source", "codex"]);
+        let search = invoke(&[
+            "mem",
+            "search",
+            "amberquartz",
+            "--source",
+            "codex",
+            "--scope",
+            "project",
+        ]);
+        let hit = &search["items"][0];
+        let id = hit["sessionId"].as_str().unwrap();
+        let shown = if let Some(turn) = hit["turn"].as_u64() {
+            invoke(&["mem", "show", id, "--around", &turn.to_string()])
+        } else {
+            invoke(&["mem", "show", id])
+        };
+        if mode == "ablated" {
+            repo.ok(&["restore", "--state-dir", repo.st()]);
+            assert_eq!(
+                repo.ok(&["rules", "match", "--git"])["matched"][0]["id"],
+                "current"
+            );
+        }
+        json!({
+            "mode": mode,
+            "scopedRule": rules["matched"][0]["id"] == "current",
+            "noChecksExplicit": verify["coverage"] == "none" && verify["executed"] == 0,
+            "usefulTitle": sessions["items"][0]["title"] == "Keep clients compatible",
+            "hitInFirstRead": shown["turns"].to_string().contains("amberquartz"),
+        })
+    }
+    let ablated = replay(Path::new(BIN), "ablated");
+    assert_eq!(ablated["scopedRule"], false);
+    println!("{ablated}");
+    if let Some(baseline) = std::env::var_os("KEEL_BASELINE") {
+        let binary = Path::new(&baseline);
+        assert!(binary.is_absolute());
+        println!("{}", replay(binary, "baseline"));
+    }
+    let current = replay(Path::new(BIN), "candidate");
+    println!("{current}");
+    for field in [
+        "scopedRule",
+        "noChecksExplicit",
+        "usefulTitle",
+        "hitInFirstRead",
+    ] {
+        assert_eq!(current[field], true, "{field}");
+    }
+}
+
+#[test]
+fn repeated_chinese_fixes_surface_only_as_review_candidates() {
+    let repo = Repo::with_git();
+    repo.put(
+        ".keel/config.yaml",
+        "verify: {gates: [{name: api, command: echo ok}]}",
+    );
+    repo.put(".keel/rules/api.md", "---\nid: api\nsummary: Wire contract\npaths: [src/**]\nverifiedBy: [api]\n---\nPreserve old clients.");
+    repo.put("src/a", "first");
+    git(&repo.root, &["add", "."]);
+    let parent = revision(&repo.root, None, "修复接口");
+    repo.put("src/a", "second");
+    git(&repo.root, &["add", "."]);
+    revision(&repo.root, Some(&parent), "修正序列化");
+    let context = repo.ok(&["context", "--paths", "src/a", "--sessions", "0"]);
+    assert_eq!(context["changedFiles"], json!([]));
+    let signal = &context["reviewCandidates"][0];
+    assert_eq!(signal["fixTouches"], 2);
+    assert_eq!(signal["verifiedBy"], json!(["api"]));
+    assert_eq!(context["hotspots"][0]["file"], "src/a");
 }
 fn revision(root: &Path, parent: Option<&str>, title: &str) -> String {
     let tree = git(root, &["write-tree"]);
@@ -400,7 +688,7 @@ fn doctor_collects_all_config_and_rule_problems_and_verify_fails_closed() {
     repo.put(".keel/config.yaml","verify:\n  gates:\n    - {name: x, command: 'echo bad > ran'}\n    - {name: x, cmd: ignored, command: ' ', timeoutMs: 30s, maxOutputChars: -1, paths: [false]}\nmemory: {sources: 42}\nunknown: true");
     repo.put(
         ".keel/rules/stale.md",
-        "---\nid: stale\nsummary: lonely\npaths: [missing/**]\n---\n",
+        "---\nid: stale\nsummary: lonely\npaths: [missing/**]\n---\nScoped reason",
     );
     repo.put(".keel/rules/bad.md", "# missing");
     let report: Value = serde_json::from_slice(&repo.fail(&["doctor"]).stdout).unwrap();

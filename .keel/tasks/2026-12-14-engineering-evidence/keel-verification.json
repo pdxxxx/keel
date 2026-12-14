@@ -1,0 +1,115 @@
+{
+  "acceptance": {
+    "complete": true,
+    "items": [
+      {
+        "criterion": {
+          "checked": false,
+          "gate": "rust-tests",
+          "text": "Fix metadata loss, ID reuse, reopen visibility, rule scope and template collisions."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": false,
+          "gate": "rust-tests",
+          "text": "Reject malformed MCP selections and enforce a service memory ceiling on search, list and show."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": false,
+          "gate": "rust-tests",
+          "text": "Share a side-effect-free plan with real runs. Report selection, checkout, uncovered paths, skip causes and required gaps independently of success."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": false,
+          "gate": "rust-tests",
+          "text": "Trigger named checks in unchanged consumers from the primary checkout, respecting lock boundaries and one-hop selection."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": false,
+          "gate": "rust-tests",
+          "text": "Support explicit task evidence, manual acceptance, progress and handoff without rewriting a user's spec."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": false,
+          "gate": "rust-tests",
+          "text": "Distinguish active constraints from historical records; diagnose retired decisions, bad links, stale gates and low-signal rules."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": false,
+          "gate": "rust-tests",
+          "text": "Open search results at their matching turn; prioritize relevant context, recurring fixes and planned paths before any edit."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": false,
+          "gate": "rust-tests",
+          "text": "Keep MCP reads responsive during verification while serializing conflicting operations and preserving cancellation."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": false,
+          "gate": "clippy",
+          "text": "Check all Rust targets for warnings."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": false,
+          "gate": "npm-wrapper",
+          "text": "Pass the launcher tests."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": false,
+          "gate": "doctor",
+          "text": "Check project configuration and templates."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "text": "Build Windows release and bilingual documentation, exercise [isolated ablation comparisons](research/evaluation.md) and inspect the rendered command, contract and MCP sections."
+        },
+        "state": "manual"
+      }
+    ]
+  },
+  "coverage": "complete",
+  "executionSource": "worktree",
+  "format": "keel.verification/v1",
+  "gates": {
+    "self:clippy": "passed",
+    "self:doctor": "passed",
+    "self:npm-wrapper": "passed",
+    "self:rust-tests": "passed"
+  },
+  "passed": true,
+  "recordedAt": "2026-12-14T03:51:35.599Z",
+  "selection": "all",
+  "skippedRepos": null
+}

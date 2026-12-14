@@ -24,3 +24,8 @@ paths:
 
 Explain the invariant and *why* it exists.
 ```
+
+Use `paths` (plural). Omit it only for a global rule. The ID `index` is reserved.
+Optional fields: `verifiedBy: [test]` for existing local gates, `reviewedAt: YYYY-MM-DD`
+for a dated review, and `status: superseded` with `supersededBy: <active-id>` to keep
+an old decision available for history but out of current matches.

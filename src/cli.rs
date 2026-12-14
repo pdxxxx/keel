@@ -70,6 +70,15 @@ enum Action {
     Task(Task),
     #[command(about = "Run deterministic verification gates")]
     Verify {
+        #[arg(long, help = "Explain which gates would run without executing them")]
+        plan: bool,
+        #[arg(
+            long,
+            requires = "task",
+            conflicts_with = "plan",
+            help = "Save a compact task verification record"
+        )]
+        record: bool,
         #[arg(short='g',long="gate",num_args=1..)]
         gates: Vec<String>,
         #[command(flatten)]
@@ -85,6 +94,10 @@ enum Action {
     },
     #[command(about = "Read useful starting context without writing files")]
     Context {
+        #[arg(long, num_args = 1.., help = "Include planned paths without counting them as Git changes")]
+        paths: Vec<String>,
+        #[arg(long, value_name = "ID")]
+        task: Option<String>,
         #[command(flatten)]
         selection: Selection,
         #[command(flatten)]
@@ -123,6 +136,8 @@ enum Action {
     Mcp {
         #[arg(long, help = "Reject tool roots outside the startup directory")]
         lock_root: bool,
+        #[arg(long, value_parser=["project","linked","all"], help="Maximum transcript scope (default: project with --lock-root, all otherwise)")]
+        memory_scope: Option<String>,
     },
 }
 
@@ -152,7 +167,7 @@ impl LinkedArgs {
 struct Selection {
     #[arg(long)]
     git: bool,
-    #[arg(long)]
+    #[arg(long, help = "Select by staged paths; gates read the working tree")]
     staged: bool,
     #[arg(long, value_name = "REF")]
     base: Option<String>,
@@ -290,6 +305,8 @@ enum Memory {
     },
     Search {
         query: String,
+        #[arg(long, value_parser=["history","current"], default_value="history", help="Prefer active rules or preserve search relevance")]
+        intent: String,
         #[command(flatten)]
         filter: Filter,
         #[arg(short = 'n', long, default_value_t = 15)]
@@ -314,6 +331,12 @@ enum Memory {
     },
     Show {
         session_id: String,
+        #[arg(long, value_parser=positive, conflicts_with="limit", help="Center on a 1-based search hit turn")]
+        around: Option<usize>,
+        #[arg(long, requires = "around")]
+        before: Option<usize>,
+        #[arg(long, requires = "around")]
+        after: Option<usize>,
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
@@ -367,7 +390,9 @@ impl Cli {
                 linked, task: None, ..
             }
             | Action::Rules(Rules::Match { linked, .. })
-            | Action::Context { linked, .. }
+            | Action::Context {
+                linked, task: None, ..
+            }
             | Action::Task(Task::List { linked, .. } | Task::Show { linked, .. }) => {
                 Some(&mut linked.repos)
             }
@@ -421,8 +446,15 @@ pub(crate) fn run() -> Result<()> {
         ),
     };
     let cwd = env::current_dir()?;
-    if let Action::Mcp { lock_root } = &cli.command {
-        let roots = mcp::McpRoots::new(&cwd, cli.root.as_deref(), *lock_root)?;
+    if let Action::Mcp {
+        lock_root,
+        memory_scope,
+    } = &cli.command
+    {
+        let mut roots = mcp::McpRoots::new(&cwd, cli.root.as_deref(), *lock_root)?;
+        if let Some(policy) = memory_scope {
+            roots.memory_scope.clone_from(policy);
+        }
         let _interrupt = verify::install_interrupt_handler()?;
         mcp::serve_session(
             roots,
@@ -611,46 +643,33 @@ pub(crate) fn run() -> Result<()> {
             jobs,
             linked,
             task,
+            plan,
+            record,
         } => {
             let _interrupt = verify::install_interrupt_handler()?;
-            let options = linked.options();
-            if options.requested() || task.is_some() {
-                let task_repos = task
-                    .as_deref()
-                    .map(|id| tasks::task_repos(root, id))
-                    .transpose()?
-                    .unwrap_or_default();
-                let targets = options.with_task(root, &task_repos)?;
-                let report = verify::run_many(
-                    &targets.targets,
-                    &targets.skipped_repos,
-                    &refs(gates),
-                    *fail_fast,
-                    selection.mode(),
-                    *jobs,
-                    None,
-                );
-                verify::check_interrupted()?;
-                let report = report?;
-                cli.print(&report)?;
-                ensure!(report.passed, "Verification failed");
-            } else {
-                let report = verify::run(
-                    root,
-                    &refs(gates),
-                    *fail_fast,
-                    selection.mode(),
-                    *jobs,
-                    None,
-                );
-                verify::check_interrupted()?;
-                let report = report?;
-                cli.print(&report)?;
-                ensure!(report.passed, "Verification failed");
-            }
+            let result = verify::check(
+                root,
+                linked.options(),
+                crate::plan::Request {
+                    names: &refs(gates),
+                    mode: selection.mode(),
+                    jobs: *jobs,
+                    fail_fast: *fail_fast,
+                    preview: *plan,
+                    task: task.as_deref(),
+                    record: *record,
+                },
+                None,
+            );
+            verify::check_interrupted()?;
+            let (report, success) = result?;
+            cli.print(&report)?;
+            ensure!(success, "Verification failed");
             Ok(())
         }
         Action::Context {
+            paths,
+            task,
             selection,
             linked,
             no_body,
@@ -661,6 +680,9 @@ pub(crate) fn run() -> Result<()> {
             context::Options {
                 changes: Some(selection.mode().unwrap_or(git::Changes::Working)),
                 linked: linked.options(),
+                paths,
+                task: task.as_deref(),
+                memory_policy: "all",
                 include_body: !no_body,
                 sessions: *sessions,
                 hotspots: *hotspots,
@@ -700,6 +722,7 @@ pub(crate) fn run() -> Result<()> {
             }
             Memory::Search {
                 query,
+                intent,
                 filter,
                 limit,
                 exclude_session,
@@ -710,6 +733,7 @@ pub(crate) fn run() -> Result<()> {
             } => {
                 let excludes = refs(exclude_session);
                 let filters = mem::SearchOptions {
+                    current: intent == "current",
                     source: filter.source.as_deref(),
                     limit: *limit,
                     project_only: filter.scope == "project",
@@ -745,7 +769,19 @@ pub(crate) fn run() -> Result<()> {
                     )?)
                 }
             }
-            Memory::Show { session_id, limit } => cli.print(&mem::show(root, session_id, *limit)?),
+            Memory::Show {
+                session_id,
+                limit,
+                around,
+                before,
+                after,
+            } => cli.print(&mem::show(
+                root,
+                session_id,
+                mem::Window::new(*limit, *around, *before, *after)?,
+                None,
+                mem::MemoryScope::default(),
+            )?),
         },
         Action::Migrate(action) => match action {
             Migration::Scan => cli.print(&migrate::scan(root)?),

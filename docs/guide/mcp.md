@@ -12,6 +12,10 @@ Without a pinned root, absolute rules paths are grouped by their owning reposito
 
 Discovery recognizes `.keel/config.yaml` or `.git`, stops at HOME, filesystem root, and `KEEL_CEILING_DIRS`, and never authorizes a write from a bare `.keel/`. `--lock-root` fences the base and every selected repository. Configured or task-linked targets unavailable on this machine may be skipped; explicitly supplied unavailable targets are errors.
 
+`--memory-scope project|linked|all` caps memory access per resolved root. It defaults to `project` with `--lock-root`, otherwise `all`. Also use `--root <dir> --lock-root` to fence repository selection. `project` requires project attribution; `linked` includes configured direct links; `all` allows global search. Restricted modes disallow ad hoc memory repos, environment directories and external custom sources. The ceiling applies to search, sessions, show by ID and context. Attribution applies to whole transcripts, not individual turns of a multi-project conversation.
+
+Use `plan: true` on `keel_verify` for a preview or `record: true` with `task` to save the result of a real run. Reads and pings can finish during verification; mutations and further verifications queue. Match replies by JSON-RPC ID. Supply `gates`, `paths` and `repos` as arrays of nonblank strings; bad inputs are errors rather than broader selections.
+
 The tool's JSON text payload retains `root` and `rootFallback`; former arrays are in `items`. The outer MCP tool result exposes those fields only inside its standard `_meta` object (for example, `"_meta": {"root": "/path/to/project", "rootFallback": false}`). If root resolution fails, the tool error returns `"_meta": {"root": null}`. Cancel verification with `notifications/cancelled`; only the gate process trees started for that verification are stopped.
 
 ## Exposed tools (15)
@@ -27,12 +31,12 @@ The tool's JSON text payload retains `root` and `rootFallback`; former arrays ar
 | `keel_task_create` | `{ title, slug?, repos?, root? }` | Create task directory with `meta.json` and `spec.md` |
 | `keel_task_show` | `{ id, includeLinked?, repos?, root? }` | Read task metadata and full `spec.md` |
 | `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive"\|"link"\|"unlink", repos?, root? }` | Update or archive a task; `done` returns `distillHint` |
-| `keel_verify` | `{ gates?, git?, staged?, base?, failFast?, jobs?, linked?, repos?, task?, root? }` | Run configured gates with timeout and output-cap protection |
-| `keel_context` | `{ git?, includeLinked?, repos?, includeBody?, sessionLimit?, hotspotLimit?, root? }` | Read an agent's startup summary |
+| `keel_verify` | `{ gates?, git?, staged?, base?, plan?, record?, failFast?, jobs?, linked?, repos?, task?, root? }` | Run configured gates with timeout and output-cap protection |
+| `keel_context` | `{ git?, paths?, task?, includeLinked?, repos?, includeBody?, sessionLimit?, hotspotLimit?, root? }` | Read an agent's startup summary |
 | `keel_hotspots` | `{ commits?, limit?, root? }` | Rank existing files by recent bugfix churn |
-| `keel_mem_search` | `{ query, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, includeWorktrees?, root? }` | Find the best match per session across 7 local sources |
+| `keel_mem_search` | `{ query, intent?, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, includeWorktrees?, root? }` | Find the best match per session across 7 local sources |
 | `keel_mem_sessions` | `{ source?, scope?, repos?, limit?, includeWorktrees?, root? }` | List recent local sessions sorted by mtime |
-| `keel_mem_show` | `{ sessionId, limit?, root? }` | Read turns from a specific memory session |
+| `keel_mem_show` | `{ sessionId, limit?, around?, before?, after?, scope?, includeWorktrees?, root? }` | Read turns from a specific memory session |
 
 Linked `keel` and `custom` hits and sessions include an owning `root`. Pass it with the returned ID to `keel_mem_show`, including when the custom memory file lives outside that repository.
 

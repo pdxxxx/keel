@@ -7,7 +7,7 @@ description: Verify changes against deterministic project gates, matched Keel in
 
 Run this before declaring work complete:
 
-1. Anchor validation in the target repo with CLI `-C <target-repo>` or MCP `root`. Run `keel verify` for one repo; for a shared contract use `keel verify --task <id>`, or select repositories with `--linked` and repeatable `--repo <name|path>`.
-2. Run `keel rules match --git --body` and confirm the diff respects every matched invariant. Use gate `env` and `os` for portable validation; put machine-specific jobs in ignored `.keel/config.local.yaml`.
-3. If working on an active task under `.keel/tasks/`, verify every acceptance criterion in `spec.md`.
+1. Choose CLI `-C <target-repo>` or MCP `root`. Use `keel verify` for a single checkout; use `keel verify --task <id>`, `--linked` or repeated `--repo` for shared work. Preview with `--plan` when selection is unclear. A plan is not a run. `--staged` selects paths but executes against the working tree.
+2. Review `executed`, `coverage`, `gaps`, `uncovered` and each repository's skips before claiming success. For a contract, confirm the consumer read the current producer input from `KEEL_CONTRACT_ROOT`.
+3. Check the diff against `keel rules match --git --body` and every acceptance item in `spec.md`. When keeping evidence, use `keel verify --task <id> --record` for the actual run. Keep manual observations in the spec. Report remaining gaps even when `passed` is true.
 4. For high-risk or cross-module changes, prefer a fresh-context review of the diff to catch blind spots.

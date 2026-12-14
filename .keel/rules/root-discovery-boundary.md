@@ -2,6 +2,7 @@
 id: "root-discovery-boundary"
 summary: "Require a real repository marker and fence implicit root discovery"
 severity: invariant
+verifiedBy: [rust-tests]
 paths:
   - "src/paths.rs"
   - "src/mcp_root.rs"
