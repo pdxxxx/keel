@@ -24,6 +24,6 @@ cargo run --quiet -- verify
 ## Guidelines
 
 - Keep runtime dependencies minimal and cross-platform (Windows, macOS, Linux).
-- Do not add sub-agent orchestration rules or vendor hook logic.
+- Leave sub-agent scheduling to the host. Keep reminders opt-in, read-only and fail-open. Never intercept tools or install hooks during initialization.
 - Keep `stdout` strictly clean for `--json` and `keel mcp` stdio frames (diagnostics go to `stderr`).
 - Check `.keel/rules/` with `cargo run --quiet -- rules match --git` before opening a PR.

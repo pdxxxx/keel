@@ -82,8 +82,26 @@ pub(crate) struct Contract {
     pub verify: Vec<(String, String)>,
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct Hooks {
+    pub reminder: bool,
+    pub repo_signals: bool,
+    pub git_timeout_ms: u64,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self {
+            reminder: true,
+            repo_signals: true,
+            git_timeout_ms: 200,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Config {
+    pub hooks: Hooks,
     pub gates: Vec<Gate>,
     pub sources: Vec<String>,
     pub jobs: Jobs,
@@ -110,6 +128,26 @@ struct Schema {
 }
 
 impl Schema {
+    fn hooks(&mut self, data: &Value, hooks: &mut Hooks) {
+        let Some(values) = data.get("hooks") else {
+            return;
+        };
+        if !self.object(
+            values,
+            "hooks",
+            &["reminder", "repoSignals", "gitTimeoutMs"],
+        ) {
+            return;
+        }
+        if values.get("reminder").is_some() {
+            hooks.reminder = self.boolean(values, "reminder", "hooks");
+        }
+        if values.get("repoSignals").is_some() {
+            hooks.repo_signals = self.boolean(values, "repoSignals", "hooks");
+        }
+        hooks.git_timeout_ms = self.limit(values, "gitTimeoutMs", "hooks", hooks.git_timeout_ms);
+    }
+
     fn boolean(&mut self, data: &Value, key: &str, path: &str) -> bool {
         match data.get(key) {
             None => false,
@@ -219,7 +257,8 @@ fn apply_local(root: &Path, config: &mut Config, errors: &mut Vec<String>) {
         }
     };
     let mut schema = Schema::default();
-    if schema.object(&data, "config", &["repos", "verify", "memory"]) {
+    if schema.object(&data, "config", &["repos", "verify", "memory", "hooks"]) {
+        schema.hooks(&data, &mut config.hooks);
         let mut names = HashSet::new();
         for (index, item) in schema.array(&data, "repos", "config").iter().enumerate() {
             let field = format!("config.repos[{index}]");
@@ -302,8 +341,9 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
     schema.object(
         &data,
         "config",
-        &["version", "verify", "memory", "repos", "contracts"],
+        &["version", "verify", "memory", "repos", "contracts", "hooks"],
     );
+    schema.hooks(&data, &mut config.hooks);
     if data
         .get("version")
         .is_some_and(|value| value.as_u64() != Some(1))
@@ -469,6 +509,46 @@ pub(crate) fn load(root: &Path) -> Result<Config> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn hook_fields_are_strict_and_local_overrides_are_independent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join(".keel/config.yaml");
+        fs::create_dir(root.join(".keel")).unwrap();
+        fs::write(&file, "version: 1").unwrap();
+        let hooks = load(root).unwrap().hooks;
+        assert!(hooks.reminder && hooks.repo_signals);
+        assert_eq!(hooks.git_timeout_ms, 200);
+        fs::write(&file, "hooks: {reminder: false, gitTimeoutMs: 30}").unwrap();
+        fs::write(root.join(LOCAL_PATH), "hooks: {repoSignals: false}").unwrap();
+        let hooks = load(root).unwrap().hooks;
+        assert!(!hooks.reminder && !hooks.repo_signals);
+        assert_eq!(hooks.git_timeout_ms, 30);
+        fs::write(
+            root.join(LOCAL_PATH),
+            "hooks: {reminder: true, gitTimeoutMs: 0}",
+        )
+        .unwrap();
+        let hooks = load(root).unwrap().hooks;
+        assert!(hooks.reminder && hooks.repo_signals);
+        assert_eq!(hooks.git_timeout_ms, 0);
+        fs::write(&file, "hooks: {reminder: 1, typo: true}").unwrap();
+        fs::write(
+            root.join(LOCAL_PATH),
+            "hooks: {repoSignals: 'false', gitTimeoutMs: -1, bad: 0}",
+        )
+        .unwrap();
+        let errors = inspect(root).unwrap().1;
+        assert_eq!(errors.len(), 5, "{errors:?}");
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.starts_with("config.local.yaml:"))
+                .count(),
+            3
+        );
+    }
 
     #[test]
     fn gate_limits_distinguish_zero_from_missing_and_invalid_values() {

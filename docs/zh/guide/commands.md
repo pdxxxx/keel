@@ -11,7 +11,7 @@
 keel init [-f | --force] [--reset-config] [--no-skills] [--no-detect] [--claude]
 ```
 
-创建 `.keel/`、自动探测常见校验脚本（`package.json`、`Cargo.toml`、`go.mod`、`pyproject.toml`）、严格成对校验并更新 `AGENTS.md` 托管块，以及安装 5 个标准 skills（`keel-plan`、`keel-verify`、`keel-distill`、`keel-mem`、`keel-migrate`）。即使传 `--force`，除非显式 `--reset-config`，不会覆盖已有 `.keel/config.yaml`。
+创建 `.keel/`、自动探测常见校验脚本（`package.json`、`Cargo.toml`、`go.mod`、`pyproject.toml`）、严格成对校验并更新 `AGENTS.md` 托管块，以及安装 6 个技能（`keel-align`、`keel-plan`、`keel-verify`、`keel-distill`、`keel-mem`、`keel-migrate`）。即使传 `--force`，除非显式 `--reset-config`，不会覆盖已有 `.keel/config.yaml`。
 
 已有 `CLAUDE.md` 会写入同样的托管块，保留正文及 LF 或 CRLF 换行。若文件不存在，可用 `--claude` 创建。
 
@@ -31,6 +31,8 @@ keel doctor
 
 校验 `.keel/` 结构与 `.keel/config.yaml`，检查 `AGENTS.md` 和 `CLAUDE.md` 中的托管标记及 `git` 可用性，并运行 `rules check --stale`。标记缺半边、格式错误或与 Trellis 块重叠时返回非零退出码。
 
+仓库级 Hook 可选。`doctor` 会列出已安装的 Keel 提醒。遇到符号链接或与 Keel 无关的无效 JSON（如带注释的个人配置）时只告警。若损坏的 JSON 含 `keel hook emit` 或 `keel-reminder`，或 Keel 注册项格式有误，检查仍会失败。安装、卸载和 `ablate` 仍拒绝修改符号链接或无效 JSON。
+
 ### 跨仓工作流
 
 本仓始终是起点。可重复用 `--repo <名称|路径>` 临时加入仓库，或用 `--linked` 加入配置中直接关联的仓库。两者可组合，并按规范路径去重。非绝对的仓库路径相对于本仓根。
@@ -39,6 +41,43 @@ keel doctor
 - 用 `keel task create --repo` 把关联仓写入任务元数据，单一 `spec.md` 会加上 **Linked Repositories** 小节。`task list --linked` 或 `--repo` 会标出任务所属仓库及根路径。可用 `task show sdk:<id>` 跨仓读取，或在选定仓库中查唯一 ID；重名时必须加仓库前缀。
 - `keel verify --task <id>` 从本仓读取任务并带上任务记录的仓库。可以组合 `--linked`、重复的 `--repo` 和一个 Git 筛选条件。各仓使用自己的配置和 Git 工作树；多仓报告含 `repos`，必要时含 `skippedRepos`。fail-fast 或取消后不再启动后续仓库。单仓结果保留原字段并增加覆盖说明。
 - `mem search` 和 `mem sessions` 支持 `--scope linked` 及重复的 `--repo`。联动包括本仓；打开会话的目录不在选定仓库时，会话也可凭结构化操作证据归属到选中的仓库。普通全局检索默认值不变。
+
+## `keel hook`
+
+`init` 与 `update` 都不会安装 Hook。可先运行 `keel hook install --target codex --dry-run --json` 预览，去掉 `--dry-run` 才会写入。宿主需要能通过 PATH 找到 `keel`。
+
+```sh
+keel hook install --target <host|all> [--global] [--dry-run]
+keel hook status [--target <host|all>] [--global]
+keel hook uninstall --target <host|all> [--global] [--dry-run]
+keel hook emit --host <host>
+```
+
+| 宿主 | 配置文件 | 事件 | 上下文字段 |
+| --- | --- | --- | --- |
+| `claude` | `.claude/settings.json` | `UserPromptSubmit` | `hookSpecificOutput.additionalContext` |
+| `codex` | `.codex/hooks.json` | `UserPromptSubmit` | `hookSpecificOutput.additionalContext` |
+| `gemini` | `.gemini/settings.json` | `BeforeAgent` | `hookSpecificOutput.additionalContext` |
+| `cursor` | `.cursor/hooks.json` | `sessionStart` | `additional_context` |
+
+在 Codex 中打开 `/hooks`，核对并信任这条命令。`keel hook status` 只检查注册状态。返回的 `hookSpecificOutput.hookEventName` 为 `UserPromptSubmit`，供宿主把提醒加入当前轮次。参见 [Codex Hook 文档](https://developers.openai.com/codex/hooks/)。
+
+默认相对于有仓库标记的根目录操作。只有加上 `--global` 才会改用用户主目录。安装和卸载拒绝符号链接，保留其他配置和 Hook，JSON 排版可能变化。`all` 表示全部四家。`status` 默认检查全部，返回文件、命令及生效粒度。Cursor 只在会话开始时注入，其他三家每轮生效。
+
+宿主直接调用 `emit`，无需额外脚本。它优先使用标准输入中非空的 `cwd`，其次取 `workspace_roots` 中第一个非空路径（适用于 Cursor），最后回退到工作目录。它只补充上下文，不拦截工具。即使输入损坏或 Git 出错也以 0 退出。没有 `.keel/config.yaml` 时跳过任务与 Git 检查。
+
+以下为 `.keel/config.yaml` 的可选默认值，可在 `.keel/config.local.yaml` 逐字段覆盖。
+
+```yaml
+hooks:
+  reminder: true
+  repoSignals: true
+  gitTimeoutMs: 200
+```
+
+`reminder` 控制沟通提示。`repoSignals` 按任务 ID 倒序列出最近两个仍有未决问题的开放任务及问题数，用 `+N more` 标明其余任务数，省略问题原文。变更命中的 invariant 规则 ID 最多列出五条。
+
+`gitTimeoutMs` 是 Git 超时毫秒数，设为 0 可跳过 Git。超时后会结束 Git 进程组，保留其余提示。最终没有提醒内容时，四家宿主都收到 `{}`。
 
 ## `keel rules`
 
@@ -78,6 +117,11 @@ keel task unlink <id> --repo <name|path> [--repo <name|path>]...
 任务 ID 保留中文等 Unicode 字母和数字，并避开已归档的 ID。`keel task reopen archive/<id>` 将任务移回活动目录。状态更新保留额外元数据。在 `spec.md` 中可这样记录交接：
 
 ```md
+## 待决问题
+
+- [ ] 哪些客户端版本需要兼容旧格式？
+- [x] 保留现有端点
+
 ## 验收标准
 - [ ] 接口检查 [gate:producer]
 - [ ] SDK 兼容 [gate:sdk:contract]
@@ -87,6 +131,8 @@ keel task unlink <id> --repo <name|path> [--repo <name|path>]...
 ## 交接
 等待 Windows 测试机。
 ```
+
+`## 待决问题` 或 `## Open Questions` 下的 `- [ ]`、`- [x]`、`- [X]` 会被解析，普通列表项和代码围栏里的示例会跳过。有问题时，`task show` 与 `context --task` 会在 `openQuestions` 中返回 `text` 和 `resolved`。未勾选的条目会让 `done` 返回 `openQuestionsHint`，不阻止完成，也不会把提示写进元数据。
 
 也支持 `## Acceptance Criteria` 和 `## Handoff`。`verify --task <id>` 逐项显示本次结果。标记了门禁时以实际执行结果为准，没有仓库前缀表示本仓；未勾选的人工项是 `pending`。加 `--record` 将最近一次结果和时间写入任务目录的 `keel-verification.json`，不保存命令输出或环境变量。`task show` 和 `context --task` 分开展示当前清单与 `lastVerification`。历史结果不能替代本次验证。`task done` 用于改变状态并提示待核对事项，不代表验收通过。
 
@@ -159,7 +205,7 @@ keel migrate cleanup [--dry-run] [--state-dir <dir>]
 keel migrate rollback [--dry-run] [--force] [--state-dir <dir>]
 ```
 
-盘点并安全清理冲突旧框架配置（完整覆盖 Trellis 的 `.trellis/`、`AGENTS.md`、`CLAUDE.md`、`.agents/skills/trellis-*`、`.claude/`、`.codex/`、`.cursor/`、`.gemini/`，以及 `.cursorrules`、Windsurf、Spec-Kit、BMAD），外部 SHA-256 备份保护、支持无损回滚。
+盘点并安全清理冲突旧框架配置（完整覆盖 Trellis 的 `.trellis/`、`AGENTS.md`、`CLAUDE.md`、`.agents/skills/trellis-*`、`.claude/`、`.codex/`、`.cursor/`、`.gemini/`，以及 `.cursorrules`、Windsurf、Spec-Kit、BMAD），外部 SHA-256 备份保护、支持无损回滚。 迁移会保留配置文件中已有的 Keel 提醒。
 
 ## `keel ablate` 与 `keel restore`
 
@@ -169,7 +215,7 @@ keel ablate status [--state-dir <dir>]
 keel restore [--dry-run] [--force] [--state-dir <dir>]
 ```
 
-将 Keel 相关文件临时移入外部 SHA-256 校验快照以做 A/B 对比，随后逐字节恢复。`AGENTS.md` 和 `CLAUDE.md` 只剥离 Keel 块，剥离后为空才删除文件。
+将 Keel 相关文件临时移入外部 SHA-256 校验快照以做 A/B 对比，随后逐字节恢复。`AGENTS.md` 和 `CLAUDE.md` 只剥离 Keel 块，剥离后为空才删除文件。 仓库级 Hook 配置纳入同一快照，仅剥离 Keel 条目。恢复前检查所有路径的冲突，全局注册保持原样。
 
 ## `keel mcp`
 

@@ -10,10 +10,13 @@ use std::{
 pub(crate) struct Health {
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<crate::hook::Status>,
 }
 
 pub(crate) fn check_from(root: &Path, start: &Path) -> Health {
     let mut report = Health::default();
+    report.hooks = crate::hook::diagnose(root, &mut report.errors, &mut report.warnings);
     for directory in paths::orphan_keel(start) {
         report.warnings.push(format!(
             "Orphan .keel directory (no config.yaml): {}. Review its contents and move or archive it only if it is not needed, or explicitly initialize its project.",

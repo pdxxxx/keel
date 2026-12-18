@@ -1,0 +1,81 @@
+{
+  "acceptance": {
+    "complete": true,
+    "items": [
+      {
+        "criterion": {
+          "checked": true,
+          "text": "M1 ships six skills and managed guidance, exposes bilingual questions in CLI and MCP, and passes all gates before M2."
+        },
+        "state": "manual"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "gate": "rust-tests",
+          "text": "M2 covers reversible host configuration, fail-open emission, bounded Git signals, migration, diagnostics, ablation and restore."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "gate": "clippy",
+          "text": "The working tree passes strict linting."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "gate": "npm-wrapper",
+          "text": "The npm wrapper passes."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "gate": "doctor",
+          "text": "Repository health checks pass."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "text": "English and Chinese guides agree with the CLI. A second update reports no template drift."
+        },
+        "state": "manual"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "gate": "rust-tests",
+          "text": "Review fixes cover Cursor workspace roots, empty payloads, newest pending tasks and advisory doctor warnings without weakening write checks."
+        },
+        "state": "passed"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "text": "Verify the Codex prompt event name against the installed CLI and check the other native hosts in isolated projects."
+        },
+        "state": "manual"
+      }
+    ]
+  },
+  "coverage": "complete",
+  "executionSource": "worktree",
+  "format": "keel.verification/v1",
+  "gates": {
+    "self:clippy": "passed",
+    "self:doctor": "passed",
+    "self:npm-wrapper": "passed",
+    "self:rust-tests": "passed"
+  },
+  "passed": true,
+  "recordedAt": "2026-12-18T06:38:34.786Z",
+  "selection": "all",
+  "skippedRepos": null
+}

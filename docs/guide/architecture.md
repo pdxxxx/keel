@@ -7,7 +7,7 @@ Keel is a single pure-Rust executable (`keel`) serving both the CLI and the 15-t
 Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity) already handles planning, code search, and sub-agent execution well. Keel deliberately avoids:
 
 - Custom sub-agent definitions or dispatch rules.
-- Vendor-specific `PreToolUse` / `UserPromptSubmit` hooks.
+- Automatic hook installation and `PreToolUse` interception. [Optional reminders](./commands.md#keel-hook) run the same binary in read-only mode and always exit 0.
 - Python or Node.js runtimes for core execution (`@pdxxxx/keel` on npm is a zero-dependency launcher that downloads and SHA-256 verifies the prebuilt Rust binary).
 - Built-in LLM API calls.
 - Requiring a task directory for small changes.
@@ -41,10 +41,10 @@ Explain why this invariant exists.
 ### Tasks (`.keel/tasks/<YYYY-MM-DD>-<slug>/`)
 
 - `meta.json`: `id`, `title`, `status` (`open` | `done`), `createdAt`, `updatedAt`.
-- `spec.md`: single living document (Goal, Non-Goals, Acceptance Criteria, Decisions).
+- `spec.md` covers Goal, Non-Goals, Open Questions, Acceptance Criteria, Decisions & Notes and Handoff.
 - `research/`: optional notes directory.
 - Archived tasks live at `.keel/tasks/archive/<id>/`. Task IDs with `..` or absolute paths are rejected.
-- `distillHint` belongs to the `done` response only; it never goes into `meta.json`.
+- Only `done` returns `distillHint` and, for unresolved questions, `openQuestionsHint`. Both stay out of `meta.json`.
 
 ### Linked repositories (`.keel/config.yaml`)
 
@@ -98,7 +98,7 @@ memory:
   sources: [../private-exports]
 ```
 
-Only `repos`, `verify.jobs` and `memory.sources` are allowed. Repository entries replace paths by matching alias or append new aliases; `jobs` overrides the tracked config; memory sources append with de-duplication. `keel doctor` reports invalid local fields and warns when this file is not ignored in a Git worktree. The local file alone is not a repository marker and cannot bypass `--lock-root`. It stays local: don't commit or archive it. `ablate` and `restore` do not move, archive, or overwrite it.
+Only `repos`, `verify.jobs`, `memory.sources` and `hooks` are allowed. Each hook field overrides its tracked value independently. Repository entries replace paths by matching alias or append new aliases; `jobs` overrides the tracked config; memory sources append with de-duplication. `keel doctor` reports invalid local fields and warns when this file is not ignored in a Git worktree. The local file alone is not a repository marker and cannot bypass `--lock-root`. It stays local: don't commit or archive it. `ablate` and `restore` do not move, archive, or overwrite it.
 
 ### Verification gates (`.keel/config.yaml`)
 
@@ -144,5 +144,5 @@ Both `keel ablate` (`~/.keel-ablate/<repo-hash>/`) and `keel migrate cleanup` (`
 
 1. Rejects symlinks anywhere along workspace or backup paths.
 2. Writes and SHA-256 verifies every backup byte outside the repository before mutating any file.
-3. Ablation strips Keel blocks in `AGENTS.md` and `CLAUDE.md`. Migration cleanup preserves those blocks and removes Trellis blocks and Trellis entries in JSON hook settings.
+3. Ablation strips Keel guidance blocks and repository hook registrations. Migration cleanup preserves them and removes Trellis blocks and hooks. Neither operation edits global settings.
 4. On `restore` / `migrate rollback`, verifies every managed path against post-operation hashes before writing anything back (refusing conflicts unless `--force` is passed).

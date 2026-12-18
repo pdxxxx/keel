@@ -14,6 +14,8 @@ pub(crate) struct Handoff {
     handoff: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     criteria: Vec<Criterion>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    open_questions: Vec<Question>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_verification: Option<Value>,
 }
@@ -26,38 +28,76 @@ struct Criterion {
     gate: Option<String>,
 }
 
-// Only checklist entries inside the task's acceptance section have meaning.
-// Free-form prose, non-goals and checklists elsewhere are left to the author.
-fn checklist(spec: &str) -> (Vec<Criterion>, String) {
+#[derive(Serialize)]
+struct Question {
+    text: String,
+    resolved: bool,
+}
+
+impl Handoff {
+    pub(crate) fn unresolved(&self) -> usize {
+        self.open_questions.iter().filter(|q| !q.resolved).count()
+    }
+}
+
+// Only named sections contribute structured task data. A shorter fence or
+// a different delimiter inside a code example cannot end the example.
+pub(crate) fn checklist(spec: &str) -> Handoff {
+    enum Section {
+        Other,
+        Handoff,
+        Questions,
+        Acceptance,
+    }
     let mut next = Vec::new();
-    let mut handoff = false;
-    let mut result = Vec::new();
-    let mut inside = false;
-    let mut fenced = false;
+    let mut result = Handoff::default();
+    let mut section = Section::Other;
+    let mut fence: Option<&str> = None;
     for line in spec.lines().map(trim) {
-        if line.starts_with("```") || line.starts_with("~~~") {
-            fenced = !fenced;
+        if let Some(marker) = fence {
+            if line.starts_with(marker)
+                && line
+                    .trim_start_matches(marker.as_bytes()[0] as char)
+                    .trim()
+                    .is_empty()
+            {
+                fence = None;
+            }
             continue;
         }
-        if fenced {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let rest = line.trim_start_matches(line.as_bytes()[0] as char);
+            fence = Some(&line[..line.len() - rest.len()]);
             continue;
         }
         if let Some(heading) = line.strip_prefix("## ") {
-            handoff = heading.eq_ignore_ascii_case("Handoff") || heading == "交接";
-            inside = heading.eq_ignore_ascii_case("Acceptance Criteria")
-                || matches!(heading, "验收标准" | "验收条件");
+            section = match heading.trim().to_ascii_lowercase().as_str() {
+                "handoff" | "交接" => Section::Handoff,
+                "open questions" | "待决问题" => Section::Questions,
+                "acceptance criteria" | "验收标准" | "验收条件" => Section::Acceptance,
+                _ => Section::Other,
+            };
             continue;
         }
-        if handoff {
-            next.push(line);
-        }
-        if !inside {
-            continue;
+        match section {
+            Section::Handoff => {
+                next.push(line);
+                continue;
+            }
+            Section::Other => continue,
+            _ => {}
         }
         let Some((mark, item)) = line.strip_prefix("- [").and_then(|s| s.split_once("] ")) else {
             continue;
         };
         if !matches!(mark, " " | "x" | "X") {
+            continue;
+        }
+        if matches!(section, Section::Questions) {
+            result.open_questions.push(Question {
+                text: trim(item).to_owned(),
+                resolved: mark != " ",
+            });
             continue;
         }
         let (text, gate) = item
@@ -66,13 +106,14 @@ fn checklist(spec: &str) -> (Vec<Criterion>, String) {
             .map_or((item, None), |(text, gate)| {
                 (text, Some(trim(gate).to_owned()))
             });
-        result.push(Criterion {
+        result.criteria.push(Criterion {
             text: trim(text).to_owned(),
             checked: mark != " ",
             gate,
         });
     }
-    (result, next.join("\n").trim().to_owned())
+    result.handoff = next.join("\n").trim().to_owned();
+    result
 }
 
 const RECEIPT: &str = "keel-verification.json";
@@ -93,18 +134,16 @@ fn previous(root: &Path, path: &Path) -> Result<Option<Value>> {
 }
 
 pub(crate) fn handoff(root: &Path, dir: &Path, spec: &str) -> Result<Handoff> {
-    let (criteria, handoff) = checklist(spec);
-    let last_verification = previous(root, &dir.join(RECEIPT))?;
     Ok(Handoff {
-        criteria,
-        handoff,
-        last_verification,
+        last_verification: previous(root, &dir.join(RECEIPT))?,
+        ..checklist(spec)
     })
 }
 
 pub(crate) struct Acceptance {
     path: std::path::PathBuf,
     criteria: Vec<Criterion>,
+    pub(crate) unresolved: usize,
 }
 
 pub(crate) fn acceptance(root: &Path, dir: &Path, recording: bool) -> Result<Acceptance> {
@@ -114,12 +153,16 @@ pub(crate) fn acceptance(root: &Path, dir: &Path, recording: bool) -> Result<Acc
     }
     let spec = dir.join("spec.md");
     paths::check_write(root, &spec)?;
-    let criteria = if spec.try_exists()? {
-        checklist(&read_text(&spec)?).0
+    let parsed = if spec.try_exists()? {
+        checklist(&read_text(&spec)?)
     } else {
-        Vec::new()
+        Handoff::default()
     };
-    Ok(Acceptance { path, criteria })
+    Ok(Acceptance {
+        path,
+        unresolved: parsed.unresolved(),
+        criteria: parsed.criteria,
+    })
 }
 
 impl Acceptance {
@@ -208,5 +251,34 @@ impl Acceptance {
             report["recorded"] = json!(relative(root, &self.path));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn questions_are_separate_from_acceptance_and_ignore_examples() {
+        let task = checklist(
+            "## OPEN questions\n- Use `- [ ]` here\n- [ ] Which API? [gate:example]\n\
+             ````md\n```\n## Acceptance Criteria\n- [ ] fake\n````\n\
+             - [x] Decided\n## 待决问题\n- [X] 已决定\n~~~md\n## Open Questions\n- [ ] hidden\n~~~\n\
+             ## 验收条件\n- [ ] Test [gate:rust]\n## 交接\nNext\n## Other\n- [ ] ignore",
+        );
+        assert_eq!(task.unresolved(), 1);
+        assert_eq!(
+            json!(task),
+            json!({
+                "openQuestions":[
+                    {"text":"Which API? [gate:example]","resolved":false},
+                    {"text":"Decided","resolved":true},
+                    {"text":"已决定","resolved":true}
+                ],
+                "criteria":[{"text":"Test","checked":false,"gate":"rust"}],
+                "handoff":"Next"
+            })
+        );
+        assert_eq!(json!(checklist("## Other\n- [ ] text")), json!({}));
     }
 }

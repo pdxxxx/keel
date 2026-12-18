@@ -65,5 +65,6 @@ pub(crate) fn run(root: &Path, state: Option<&Path>, dry_run: bool) -> Result<Va
             );
         }
     }
+    crate::hook::ablate(root, &mut plan)?;
     snapshot::apply(root, Operation::Ablate, plan, state, dry_run)
 }

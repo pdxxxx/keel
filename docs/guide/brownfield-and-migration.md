@@ -50,7 +50,7 @@ Run `keel doctor` regularly (and in CI) to catch config typos, broken `AGENTS.md
 
 ## Migrating from Trellis, `.cursorrules`, or `CLAUDE.md`
 
-Do not run two workflow frameworks side by side — active Trellis hooks (`UserPromptSubmit` / `PreToolUse`) fire on every turn and conflict with Keel.
+Review active Trellis hooks before switching workflows. Migration cleanup removes matching legacy commands, preserves Keel reminders and leaves unrelated hooks alone.
 
 Keel 2.0 detects and safely cleans Trellis leftovers across `.trellis/`, `AGENTS.md`, `CLAUDE.md`, `.agents/skills/trellis-*`, `.claude/`, `.codex/`, `.cursor/`, and `.gemini/`, plus `.cursorrules`, Windsurf, Spec-Kit, and BMAD:
 

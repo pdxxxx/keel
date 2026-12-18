@@ -1,0 +1,226 @@
+{
+  "verifiedAt": "2026-12-18T06:37:43+00:00",
+  "platform": "Windows x64",
+  "binarySha256": "708564259cdb11b4a16ba3edb43c7432c8ec2d2b07fd2141b451fbb85c8d337a",
+  "hosts": {
+    "claude": "2.1.352 (Claude Code)",
+    "codex": "codex-cli 0.179.0",
+    "gemini": "0.74.1",
+    "cursor": "2026.12.15-99da7c2"
+  },
+  "method": "Native CLI processes, isolated user profiles, synthetic Git worktrees and loopback model services with a fixed LOCAL_OK response. No live inference or account validation.",
+  "checks": "Look for a unique pending task ID with count 2, its invariant ID and the guidance in the incoming model request. Check that the raw question marker stays absent. Cursor uses the hooks_additional_context field in its session request context.",
+  "codexTrust": "The fixture verified the sole enabled command and source via hooks/list and checked executable resolution before using the documented one-shot --dangerously-bypass-hook-trust option in its temporary profile. The default untrusted control skipped the hook.",
+  "codexBefore": {
+    "keelGit": true,
+    "bothScopesMissingContext": true,
+    "eventTaggedControlBothScopesDelivered": true,
+    "defaultUntrustedControlSkipped": true
+  },
+  "codexAdditional": {
+    "version": "codex-cli 0.165.0-alpha.1.2",
+    "enabledScopesChecked": [
+      "repo",
+      "global"
+    ],
+    "bothDelivered": true
+  },
+  "results": [
+    {
+      "host": "claude",
+      "scope": "repo",
+      "enabled": true,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": true,
+      "taskAndCount": true,
+      "matchedInvariant": true,
+      "reminder": true,
+      "rawQuestion": false
+    },
+    {
+      "host": "claude",
+      "scope": "repo",
+      "enabled": false,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": false,
+      "taskAndCount": false,
+      "matchedInvariant": false,
+      "reminder": false,
+      "rawQuestion": false
+    },
+    {
+      "host": "claude",
+      "scope": "global",
+      "enabled": true,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": true,
+      "taskAndCount": true,
+      "matchedInvariant": true,
+      "reminder": true,
+      "rawQuestion": false
+    },
+    {
+      "host": "claude",
+      "scope": "global",
+      "enabled": false,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": false,
+      "taskAndCount": false,
+      "matchedInvariant": false,
+      "reminder": false,
+      "rawQuestion": false
+    },
+    {
+      "host": "codex",
+      "scope": "repo",
+      "enabled": true,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": true,
+      "taskAndCount": true,
+      "matchedInvariant": true,
+      "reminder": true,
+      "rawQuestion": false
+    },
+    {
+      "host": "codex",
+      "scope": "repo",
+      "enabled": false,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": false,
+      "taskAndCount": false,
+      "matchedInvariant": false,
+      "reminder": false,
+      "rawQuestion": false
+    },
+    {
+      "host": "codex",
+      "scope": "global",
+      "enabled": true,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": true,
+      "taskAndCount": true,
+      "matchedInvariant": true,
+      "reminder": true,
+      "rawQuestion": false
+    },
+    {
+      "host": "codex",
+      "scope": "global",
+      "enabled": false,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": false,
+      "taskAndCount": false,
+      "matchedInvariant": false,
+      "reminder": false,
+      "rawQuestion": false
+    },
+    {
+      "host": "gemini",
+      "scope": "repo",
+      "enabled": true,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": true,
+      "taskAndCount": true,
+      "matchedInvariant": true,
+      "reminder": true,
+      "rawQuestion": false
+    },
+    {
+      "host": "gemini",
+      "scope": "repo",
+      "enabled": false,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": false,
+      "taskAndCount": false,
+      "matchedInvariant": false,
+      "reminder": false,
+      "rawQuestion": false
+    },
+    {
+      "host": "gemini",
+      "scope": "global",
+      "enabled": true,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": true,
+      "taskAndCount": true,
+      "matchedInvariant": true,
+      "reminder": true,
+      "rawQuestion": false
+    },
+    {
+      "host": "gemini",
+      "scope": "global",
+      "enabled": false,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": false,
+      "taskAndCount": false,
+      "matchedInvariant": false,
+      "reminder": false,
+      "rawQuestion": false
+    },
+    {
+      "host": "cursor",
+      "scope": "repo",
+      "enabled": true,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": true,
+      "taskAndCount": true,
+      "matchedInvariant": true,
+      "reminder": true,
+      "rawQuestion": false,
+      "contextBytes": 503
+    },
+    {
+      "host": "cursor",
+      "scope": "repo",
+      "enabled": false,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": false,
+      "taskAndCount": false,
+      "matchedInvariant": false,
+      "reminder": false,
+      "rawQuestion": false,
+      "contextBytes": 0
+    },
+    {
+      "host": "cursor",
+      "scope": "global",
+      "enabled": true,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": true,
+      "taskAndCount": true,
+      "matchedInvariant": true,
+      "reminder": true,
+      "rawQuestion": false,
+      "contextBytes": 503
+    },
+    {
+      "host": "cursor",
+      "scope": "global",
+      "enabled": false,
+      "exit": 0,
+      "localReply": true,
+      "keelGit": false,
+      "taskAndCount": false,
+      "matchedInvariant": false,
+      "reminder": false,
+      "rawQuestion": false,
+      "contextBytes": 0
+    }
+  ]
+}

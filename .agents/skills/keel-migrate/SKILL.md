@@ -14,7 +14,7 @@ Use this skill once when moving an existing repository from another AI coding se
 3. Configure `.keel/config.yaml`:
    - Add real project checks under `verify.gates` (use `paths` on module-specific gates in monorepos so `keel verify --git` stays fast).
    - Add existing ADR or archive directories (such as `docs/adr` or `.trellis/tasks/archive`) to `memory.sources` instead of copying them.
-4. Distill legacy specs 10:1 into `.keel/rules/`:
+4. Review legacy specs for rules worth keeping in `.keel/rules/`.
    - **Drop** generic coding style guides, directory overviews, boilerplate checklists, and old sub-agent/workflow instructions.
    - **Promote to gates** anything that can be checked by a command or test.
    - **Keep as scoped rules** (`keel rules add <id> --summary "..." --paths "..."`) only things an engineer or model cannot infer from reading nearby code: negative constraints ("never do X because Y"), historical bug traps, external system quirks, and tie-breakers where legacy and new patterns coexist. Keep each rule concise (~10-20 lines).

@@ -26,7 +26,7 @@
 
 Keel is a single Rust binary that stores project rules, optional task specs, and check commands under `.keel/`, searches local session logs across seven tools, and exposes 15 tools over stdio MCP.
 
-It does not manage sub-agents, install editor hooks, or tie you to a specific coding tool.
+Your coding tool controls sub-agents. Keel installs no hooks by default. Optional reminders run the same binary, read context and never block a turn.
 
 ## Install
 
@@ -48,10 +48,10 @@ Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), an
 For an existing npm installation (Node.js 20+):
 
 ```sh
-npm install -g @pdxxxx/keel@4.0.0 && keel --version
+npm install -g @pdxxxx/keel@4.1.0 && keel --version
 ```
 
-Expect `keel 4.0.0`. `keel update` refreshes managed repository templates, not the executable. Restart persistent MCP servers; `--lock-root` now defaults to project memory. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
+Expect `keel 4.1.0`. Restart persistent MCP servers and run `keel update --dry-run` to preview the new guidance and `keel-align` skill. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
 
 ## Quick Start
 
@@ -76,7 +76,7 @@ keel verify --git --plan
 keel verify --git
 ```
 
-`--plan` previews only. After running, check `executed`, `coverage` and `gaps`: `passed: true` can mean zero checks ran. `--staged` filters by staged paths but runs against the working tree. [Cross-repository contracts](./docs/guide/architecture.md#contracts) can require checks in an unchanged SDK.
+`--plan` previews only. After running, check `executed`, `coverage` and `gaps`: `passed: true` can mean zero checks ran. `--staged` filters by staged paths but runs against the working tree. [Cross-repository contracts](https://pdxxxx.github.io/keel/guide/architecture#contracts) can require checks in an unchanged SDK.
 
 Before editing, use `keel context --paths src/auth/session.rs` for constraints. Prefer active rules with `keel mem search "refresh" --scope project --intent current` and open a hit with `keel mem show <id> --around <turn>`. Save evidence with `keel verify --task <id> --record` and resume with `keel context --task <id>`.
 
@@ -92,13 +92,14 @@ keel migrate cleanup --dry-run   # preview safe removal (backed up; undo with `k
 
 ## Commands
 
-Global flags: `-C, --root <PATH>` and `--json`. Writes require a real `.keel/config.yaml` or `.git` marker (except `init`). JSON includes `root` and `rootFallback`; former arrays are under `items`.
+Global flags include `-C, --root <PATH>` and `--json`. Repository writes require a real `.keel/config.yaml` or `.git` marker except during `init`. Use `--global` explicitly for home hook settings. JSON includes `root` and `rootFallback`, with lists under `items`. `hook emit` uses the host's native JSON.
 
 | Command | Description |
 | --- | --- |
-| `keel init` | Creates `.keel/`, detects scripts, installs 5 skills, and updates `AGENTS.md` and any existing `CLAUDE.md`. Pass `--claude` to create `CLAUDE.md` if missing; `--reset-config` to replace existing config. |
+| `keel init` | Creates `.keel/`, detects scripts, installs 6 skills including `keel-align`, and updates `AGENTS.md` and any existing `CLAUDE.md`. Pass `--claude` to create `CLAUDE.md` if missing; `--reset-config` to replace existing config. |
 | `keel update` | Refreshes managed blocks and templates; use `--dry-run` to preview. |
-| `keel doctor` | Validates `.keel/config.yaml`, managed `AGENTS.md` and `CLAUDE.md` markers, `git`, and stale rules. |
+| `keel doctor` | Validates `.keel/config.yaml`, managed `AGENTS.md` and `CLAUDE.md` markers, repository hook settings, `git`, and stale rules. |
+| `keel hook` | `install`, `status`, `uninstall` and read-only `emit` for Claude, Codex, Gemini and Cursor. |
 | `keel rules` | `list`, `match [paths...] [--body] [--git \| --staged \| --base <ref>]`, `show <id>`, `add <id>`, `check [--stale \| --strict]`. |
 | `keel task` | `create`, `list`, `show`, `link`, `unlink`, `done`, `reopen`, `archive`. Task IDs use today's date, replacing any date prefix in the slug; `done` suggests a gate or rule and can name relevant Git hotspots. |
 | `keel verify` | Preview with `--plan`; save evidence with `--task <id> --record`. Runs gates in `.keel/config.yaml` (`--gate`, `--git`, `--staged`, `--base <ref>`, `--jobs N\|auto`, `--fail-fast`) with timeout and output-cap protection. |
@@ -106,12 +107,27 @@ Global flags: `-C, --root <PATH>` and `--json`. Writes require a real `.keel/con
 | `keel hotspots` | Ranks existing files by recent churn and bugfix commits (`--commits`, `--limit`). |
 | `keel mem` | `sources`, `sessions`, `search`, `show` (`--scope project \| linked \| all`) across `.keel/`, Claude Code, Codex, OpenCode, Antigravity, Gemini, and custom dirs. |
 | `keel migrate` | `scan`, `plan`, `cleanup [--dry-run]`, `rollback` backed by SHA-256 external snapshots. |
-| `keel ablate` / `restore` | Temporarily removes Keel surfaces, including the managed blocks in both guidance files, and restores byte-for-byte. |
+| `keel ablate` / `restore` | Temporarily removes Keel files, guidance blocks and repository hook entries, then restores the original bytes. |
 | `keel mcp` | Starts the stdio MCP server (15 tools, multi-repo per-call `root`, optional `--lock-root`). |
 
 `keel mem search` ranks CJK and Latin tokens, identifiers, and quoted phrases. By default it returns one match per session; adjust with `--per-session`, `--since`, and `--role`. `--scope all` retains the project boost. Use `--source keel` for `.keel/` tasks and rules; unknown sources are errors. Search skips command echoes and excludes active transcripts identified by `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. Pass `--include-active` to ignore those environment variables, or repeat `--exclude-session <ID>` to exclude specific sessions. Use `keel mem show <ID>` to read the transcript.
 
 Start a new session with `keel context`. Gates can declare `env` and `os`; ignore `.keel/config.local.yaml` in Git and use it for machine-specific repo paths, jobs, and memory sources. Project memory includes sessions from sibling Git worktrees by default without rescanning their rules or tasks. Use `--no-worktrees` for this checkout only.
+
+## Intent and optional reminders
+
+For ambiguous requests, `keel-align` checks the code and prior decisions, then asks only about unresolved choices with recommended defaults. It creates no files. Once confirmed, `keel-plan` records work spanning steps, repositories or sessions. Clear small edits can go straight to implementation.
+
+Under `## Open Questions` in `spec.md`, write `- [ ] Which format should we ship?`. Mark a decision `- [x]` or move it to Decisions & Notes. `keel task show <id>` and `keel context --task <id>` expose `openQuestions`. Remaining questions prompt a reminder on completion.
+
+```sh
+keel hook install --target codex --dry-run
+keel hook install --target codex
+keel hook status
+keel hook uninstall --target codex
+```
+
+Each registration calls `keel hook emit` directly. Claude, Codex and Gemini get prompt reminders. Cursor gets one at session start. In `.keel/config.yaml` or `.keel/config.local.yaml`, `hooks.reminder` and `hooks.repoSignals` default to true. `hooks.gitTimeoutMs` defaults to 200. Use 0 to skip Git. [See host paths, scope and examples](https://pdxxxx.github.io/keel/guide/commands#keel-hook).
 
 ## Across repositories
 
@@ -153,7 +169,7 @@ codex mcp add keel -- keel mcp
 
 Use `--root <path> --lock-root` to fence repository access and default memory to `project`. `--memory-scope project|linked|all` limits search, session lists, opening by ID and context.
 
-`keel_mem_search` accepts `excludeSession` and `includeActive`. `keel_task_update` with `action: "done"` returns `distillHint` without writing it to `meta.json`.
+`keel_mem_search` accepts `excludeSession` and `includeActive`. `keel_task_update` with `action: "done"` returns `distillHint` and, when needed, `openQuestionsHint`. Neither hint goes into `meta.json`.
 
 <details>
 <summary>Exposed MCP tools (15)</summary>
@@ -174,7 +190,7 @@ Use `--root <path> --lock-root` to fence repository access and default memory to
   tasks/             # optional task specs (meta.json + spec.md)
 AGENTS.md            # managed block (<!-- KEEL:START --> ... <!-- KEEL:END -->)
 CLAUDE.md            # optional Claude Code entry with the same managed block
-.agents/skills/      # keel-plan, keel-verify, keel-distill, keel-mem, keel-migrate
+.agents/skills/      # keel-align, keel-plan, keel-verify, keel-distill, keel-mem, keel-migrate
 ```
 
 ## License

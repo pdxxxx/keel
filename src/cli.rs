@@ -1,7 +1,7 @@
 use crate::{
     ablate,
     config::Jobs,
-    context, doctor, git, init, linked, mcp, mem, migrate, paths, rules,
+    context, doctor, git, hook, init, linked, mcp, mem, migrate, paths, rules,
     snapshot::{self, Operation},
     tasks, verify,
 };
@@ -64,6 +64,11 @@ enum Action {
     },
     #[command(about = "Check configuration, managed files, git and rule health")]
     Doctor,
+    #[command(
+        subcommand,
+        about = "Manage optional read-only prompt and session reminders"
+    )]
+    Hook(Hook),
     #[command(subcommand, about = "List, match, author and check engineering rules")]
     Rules(Rules),
     #[command(subcommand, about = "Create and maintain task contracts")]
@@ -96,7 +101,11 @@ enum Action {
     Context {
         #[arg(long, num_args = 1.., help = "Include planned paths without counting them as Git changes")]
         paths: Vec<String>,
-        #[arg(long, value_name = "ID")]
+        #[arg(
+            long,
+            value_name = "ID",
+            help = "Include task questions, acceptance criteria and handoff"
+        )]
         task: Option<String>,
         #[command(flatten)]
         selection: Selection,
@@ -221,6 +230,40 @@ enum Rules {
         strict: bool,
     },
 }
+#[derive(Args)]
+struct HookEdit {
+    #[arg(long, value_name = "claude|codex|gemini|cursor|all")]
+    target: hook::Target,
+    #[arg(long, help = "Use host settings in your home directory")]
+    global: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Subcommand)]
+enum Hook {
+    /// Register a command in the selected host settings
+    Install(HookEdit),
+    /// Remove only Keel reminders
+    Uninstall(HookEdit),
+    /// Check registrations without changing settings
+    Status {
+        #[arg(
+            long,
+            default_value = "all",
+            value_name = "claude|codex|gemini|cursor|all"
+        )]
+        target: hook::Target,
+        #[arg(long)]
+        global: bool,
+    },
+    /// Return advisory context in the host's native JSON format
+    Emit {
+        #[arg(long)]
+        host: hook::Host,
+    },
+}
+
 #[derive(Subcommand)]
 enum Task {
     Create {
@@ -238,6 +281,7 @@ enum Task {
         #[command(flatten)]
         linked: LinkedArgs,
     },
+    #[command(about = "Read the spec, open questions, acceptance criteria and handoff")]
     Show {
         id: String,
         #[command(flatten)]
@@ -253,6 +297,7 @@ enum Task {
         #[arg(long = "repo", value_name = "NAME|PATH", required = true)]
         repos: Vec<String>,
     },
+    #[command(about = "Mark done and flag any unresolved questions")]
     Done {
         id: String,
     },
@@ -445,6 +490,11 @@ pub(crate) fn run() -> Result<()> {
                 .trim_start_matches("error: ")
         ),
     };
+    // The wire response must bypass normal root errors and CLI output envelopes.
+    if let Action::Hook(Hook::Emit { host }) = &cli.command {
+        hook::emit(*host, cli.root.as_deref());
+        return Ok(());
+    }
     let cwd = env::current_dir()?;
     if let Action::Mcp {
         lock_root,
@@ -467,6 +517,28 @@ pub(crate) fn run() -> Result<()> {
         .root
         .as_ref()
         .map_or_else(|| cwd.clone(), |path| cwd.join(path));
+    if let Action::Hook(action) = &cli.command {
+        let (target, global, mode, dry_run) = match action {
+            Hook::Install(opts) => (opts.target, opts.global, hook::Mode::Install, opts.dry_run),
+            Hook::Uninstall(opts) => (
+                opts.target,
+                opts.global,
+                hook::Mode::Uninstall,
+                opts.dry_run,
+            ),
+            Hook::Status { target, global } => (*target, *global, hook::Mode::Status, false),
+            Hook::Emit { .. } => unreachable!(),
+        };
+        let selection = hook::scope(
+            &base,
+            cli.root.is_some(),
+            global,
+            mode != hook::Mode::Status,
+        )?;
+        let report = hook::configure(&selection, target, global, mode, dry_run)?;
+        cli.resolved = Some(selection);
+        return cli.print(&report);
+    }
     ensure!(
         base.is_dir(),
         "Invalid root directory: {}",
@@ -827,6 +899,6 @@ pub(crate) fn run() -> Result<()> {
             opts.backup.dry_run,
             opts.force,
         )?),
-        Action::Mcp { .. } => Ok(()),
+        Action::Mcp { .. } | Action::Hook(_) => Ok(()),
     }
 }

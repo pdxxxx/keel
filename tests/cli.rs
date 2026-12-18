@@ -44,12 +44,14 @@ impl Repo {
         self.command_for(Path::new(BIN))
     }
     fn command_for(&self, binary: &Path) -> Command {
+        let mut command = self.unrooted_command(binary);
+        command.arg("-C").arg(&self.root).arg("--json");
+        command
+    }
+    fn unrooted_command(&self, binary: &Path) -> Command {
         let mut command = Command::new(binary);
         command
             .current_dir(&self.home)
-            .arg("-C")
-            .arg(&self.root)
-            .arg("--json")
             .env("USERPROFILE", &self.home)
             .env("HOME", &self.home)
             .env("KEEL_CEILING_DIRS", self.temp.path())
@@ -108,6 +110,523 @@ impl Repo {
 fn put(path: &Path, bytes: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, bytes).unwrap();
+}
+
+const HOSTS: [(&str, &str, &str); 4] = [
+    ("claude", ".claude/settings.json", "UserPromptSubmit"),
+    ("codex", ".codex/hooks.json", "UserPromptSubmit"),
+    ("gemini", ".gemini/settings.json", "BeforeAgent"),
+    ("cursor", ".cursor/hooks.json", "sessionStart"),
+];
+
+#[test]
+fn hook_lifecycle_preserves_user_settings_and_reports_session_granularity() {
+    let repo = Repo::with_git();
+    repo.ok(&["init"]);
+    repo.ok(&["update"]);
+    let preview = repo.ok(&["hook", "install", "--target", "all", "--dry-run"]);
+    assert_eq!(preview["created"].as_array().unwrap().len(), 4);
+    let status = repo.ok(&["hook", "status"]);
+    assert_eq!(status["targets"].as_array().unwrap().len(), 4);
+    for (n, (host, file, event)) in HOSTS.into_iter().enumerate() {
+        assert!(!repo.root.join(file).exists());
+        assert_eq!(status["targets"][n]["installed"], false);
+        let user = if host == "cursor" {
+            json!({"command":"mine"})
+        } else {
+            json!({"matcher":"custom","hooks":[{"type":"command","command":"mine"}]})
+        };
+        let mut original =
+            json!({"color":"blue","hooks":{event:[user],"Stop":[{"command":"keep"}]}});
+        if host == "cursor" {
+            original["version"] = json!(1);
+        }
+        repo.put(file, original.to_string());
+        let dry = repo.ok(&["hook", "install", "--target", host, "--dry-run"]);
+        assert_eq!(dry["updated"], json!([file]));
+        assert_eq!(repo.read(file), original.to_string().as_bytes());
+        let install = repo.ok(&["hook", "install", "--target", host]);
+        assert_eq!(install["updated"], json!([file]));
+        let bytes = repo.read(file);
+        let config: Value = serde_json::from_slice(&bytes).unwrap();
+        let groups = config["hooks"][event].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0], user);
+        let command = format!("keel hook emit --host {host}");
+        if host == "cursor" {
+            assert_eq!(config["version"], 1);
+            assert_eq!(groups[1], json!({"command":command}));
+            assert_eq!(install["targets"][0]["granularity"], "session-start");
+            assert!(
+                install["targets"][0]["scopeNote"]
+                    .as_str()
+                    .unwrap()
+                    .contains("session start")
+            );
+        } else {
+            assert_eq!(
+                groups[1]["matcher"],
+                if host == "gemini" { "*" } else { "" }
+            );
+            assert_eq!(groups[1]["hooks"][0]["type"], "command");
+            assert_eq!(groups[1]["hooks"][0]["command"], command);
+        }
+        let status = repo.ok(&["hook", "status", "--target", host]);
+        assert_eq!(status["targets"], install["targets"]);
+        assert_eq!(status["targets"][0]["installed"], true);
+        assert_eq!(status["targets"][0]["command"], command);
+        assert!(
+            status["targets"][0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(file)
+        );
+        assert_eq!(
+            repo.ok(&["hook", "install", "--target", host])["skipped"],
+            json!([file])
+        );
+        repo.ok(&["hook", "uninstall", "--target", host, "--dry-run"]);
+        assert_eq!(repo.read(file), bytes);
+        repo.ok(&["hook", "uninstall", "--target", host]);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&repo.read(file)).unwrap(),
+            original
+        );
+        assert_eq!(
+            repo.ok(&["hook", "uninstall", "--target", host])["skipped"],
+            json!([file])
+        );
+    }
+}
+
+#[test]
+fn only_explicit_global_hook_edits_can_write_home() {
+    let repo = Repo::new();
+    repo.put(".keel/tasks/.gitkeep", "");
+    for action in ["install", "uninstall"] {
+        repo.fail(&["hook", action, "--target", "all"]);
+    }
+    let install = repo.ok(&["hook", "install", "--target", "all", "--global"]);
+    assert_eq!(install["created"].as_array().unwrap().len(), 4);
+    let status = repo.ok(&["hook", "status", "--global"]);
+    for (n, (_, file, _)) in HOSTS.into_iter().enumerate() {
+        assert!(repo.home.join(file).is_file());
+        assert!(!repo.root.join(file).exists());
+        assert_eq!(status["targets"][n]["installed"], true);
+    }
+    assert_eq!(
+        repo.ok(&["hook", "status"])["targets"][0]["installed"],
+        false
+    );
+    let removed = repo.ok(&["hook", "uninstall", "--target", "all", "--global"]);
+    assert_eq!(removed["removed"].as_array().unwrap().len(), 4);
+    assert!(
+        HOSTS
+            .iter()
+            .all(|(_, file, _)| !repo.home.join(file).exists())
+    );
+}
+
+fn emit(repo: &Repo, host: &str, payload: &str) -> Value {
+    emit_with(repo.command(), host, payload)
+}
+
+fn emit_with(mut command: Command, host: &str, payload: &str) -> Value {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = command
+        .args(["hook", "emit", "--host", host])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn cursor_hook_uses_the_first_nonempty_workspace_root_unless_cwd_is_set() {
+    let repo = Repo::new();
+    repo.put(".keel/config.yaml", "hooks: {repoSignals: false}");
+    repo.put(
+        ".keel/config.local.yaml",
+        "hooks: {reminder: false, repoSignals: true, gitTimeoutMs: 0}",
+    );
+    let task = repo.ok(&["task", "create", "pick-format"]);
+    repo.put(
+        task["specFile"].as_str().unwrap(),
+        "## Open Questions\n- [ ] Which format?\n",
+    );
+    let other = repo.temp.path().join("other");
+    put(
+        &other.join(".keel/config.yaml"),
+        "hooks: {reminder: false, repoSignals: false}",
+    );
+    // A global registration runs outside the project with no CLI root override.
+    let run = |payload: Value| {
+        emit_with(
+            repo.unrooted_command(Path::new(BIN)),
+            "cursor",
+            &payload.to_string(),
+        )
+    };
+    let expected = json!({"additional_context":format!(
+        "Unresolved questions in open tasks: {} (1).",task["id"].as_str().unwrap()
+    )});
+    assert_eq!(run(json!({"workspace_roots":[repo.root]})), expected);
+    assert_eq!(
+        run(json!({"cwd":"","workspace_roots":["",repo.root,other]})),
+        expected
+    );
+    assert_eq!(
+        run(json!({"cwd":other,"workspace_roots":[repo.root]})),
+        json!({})
+    );
+}
+
+#[test]
+fn hook_empty_context_is_a_noop_for_every_host() {
+    let repo = Repo::new();
+    for config in [
+        "hooks: {reminder: false, repoSignals: false}",
+        "hooks: {reminder: false}",
+    ] {
+        repo.put(".keel/config.yaml", config);
+        for (host, _, _) in HOSTS {
+            assert_eq!(emit(&repo, host, "{}"), json!({}), "{host} with {config}");
+        }
+    }
+}
+
+#[test]
+fn hook_questions_show_the_two_newest_ids_and_count_other_pending_tasks() {
+    let repo = Repo::new();
+    repo.put(
+        ".keel/config.yaml",
+        "hooks: {reminder: false, gitTimeoutMs: 0}",
+    );
+    // Imported specs may lack timestamps. Closed and resolved tasks never contribute to overflow.
+    for (id, status, count) in [
+        ("2026-12-16-old", "open", 3),
+        ("2026-12-18-latest", "open", 1),
+        ("2026-12-17-mid", "open", 2),
+        ("2026-12-19-closed", "done", 1),
+        ("2026-12-20-settled", "open", 0),
+    ] {
+        let dir = format!(".keel/tasks/{id}");
+        repo.put(
+            &format!("{dir}/meta.json"),
+            json!({"id":id,"title":id,"status":status}).to_string(),
+        );
+        repo.put(
+            &format!("{dir}/spec.md"),
+            format!(
+                "## Open Questions\n- [x] settled\n{}",
+                "- [ ] pending\n".repeat(count)
+            ),
+        );
+    }
+    assert_eq!(
+        emit(&repo, "cursor", "{}"),
+        json!({
+            "additional_context":"Unresolved questions in open tasks: 2026-12-18-latest (1), 2026-12-17-mid (2) +1 more."
+        })
+    );
+}
+
+#[test]
+fn hook_payloads_are_native_and_fail_open_outside_keel() {
+    let repo = Repo::with_git();
+    let sentinel = repo.temp.path().join("git-trace");
+    let plain = repo
+        .command()
+        .args(["hook", "emit", "--host", "cursor"])
+        .env("GIT_TRACE", &sentinel)
+        .output()
+        .unwrap();
+    assert!(plain.status.success() && !sentinel.exists());
+    let text =
+        serde_json::from_slice::<Value>(&plain.stdout).unwrap()["additional_context"].clone();
+    assert!(text.as_str().unwrap().contains("Mermaid"));
+    for (host, _, event) in HOSTS {
+        let expected = match host {
+            "cursor" => json!({"additional_context":text}),
+            _ => json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":text}}),
+        };
+        assert_eq!(emit(&repo, host, "not json"), expected);
+    }
+    repo.put(".keel/config.yaml", "version: 1");
+    let marked = repo
+        .command()
+        .args(["hook", "emit", "--host", "cursor"])
+        .env("GIT_TRACE", &sentinel)
+        .output()
+        .unwrap();
+    assert!(marked.status.success() && sentinel.is_file());
+    repo.put(".keel/config.yaml", "hooks: [");
+    assert_eq!(emit(&repo, "cursor", "{}")["additional_context"], text);
+    repo.put(
+        ".keel/config.yaml",
+        "hooks: {reminder: false, repoSignals: false}",
+    );
+    assert_eq!(emit(&repo, "cursor", "bad input"), json!({}));
+    put(
+        &repo.home.join(".keel/config.yaml"),
+        "hooks: {reminder: false}",
+    );
+    let other = json!({"cwd":repo.home}).to_string();
+    assert_eq!(emit(&repo, "cursor", &other)["additional_context"], text);
+    let missing = json!({"cwd":repo.root.join("missing")}).to_string();
+    assert_eq!(emit(&repo, "cursor", &missing)["additional_context"], text);
+}
+
+#[test]
+fn hook_signals_use_only_open_questions_and_active_matching_invariants() {
+    let repo = Repo::with_git();
+    repo.ok(&["init"]);
+    repo.put(
+        ".keel/config.yaml",
+        "hooks: {reminder: false, gitTimeoutMs: 2000}",
+    );
+    repo.put("src/中文 file.rs", "changed");
+    for (name, severity, glob) in [
+        ("risk", "invariant", "src/**"),
+        ("advice", "guideline", "src/**"),
+        ("unrelated", "invariant", "web/**"),
+    ] {
+        repo.put(
+            &format!(".keel/rules/{name}.md"),
+            format!(
+                "---\nid: {name}\nsummary: Check\nseverity: {severity}\npaths: ['{glob}']\n---\n"
+            ),
+        );
+    }
+    for (slug, done) in [("decide", false), ("closed", true), ("settled", false)] {
+        let created = repo.ok(&["task", "create", slug]);
+        let spec = if slug == "settled" {
+            "## Open Questions\n- [x] done"
+        } else {
+            "## 待决问题\n- [ ] private\n- [X] resolved\n- [ ] second\n"
+        };
+        repo.put(created["specFile"].as_str().unwrap(), spec);
+        if done {
+            repo.ok(&["task", "done", created["id"].as_str().unwrap()]);
+        }
+    }
+    let context = || {
+        emit(&repo, "cursor", "not JSON")["additional_context"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let text = context();
+    assert!(
+        text.contains("decide (2)") && text.contains("risk"),
+        "{text}"
+    );
+    for excluded in [
+        "private",
+        "closed",
+        "settled",
+        "advice",
+        "unrelated",
+        "Mermaid",
+    ] {
+        assert!(!text.contains(excluded), "{text}");
+    }
+    for n in 0..6 {
+        repo.put(
+            &format!(".keel/rules/high-{n}.md"),
+            format!(
+                "---\nid: high-{n}\nsummary: Limit\nseverity: invariant\npaths: ['src/**']\n---\n"
+            ),
+        );
+    }
+    let text = context();
+    assert!(
+        text.contains("high-4") && !text.contains("high-5") && text.contains("+2 more"),
+        "{text}"
+    );
+    // An unavailable Git executable must not suppress the task signal.
+    let output = repo
+        .command()
+        .env("PATH", &repo.home)
+        .args(["hook", "emit", "--host", "cursor"])
+        .output()
+        .unwrap();
+    assert!(output.status.success() && output.stderr.is_empty());
+    let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let text = data["additional_context"].as_str().unwrap();
+    assert!(
+        text.contains("decide (2)") && !text.contains("invariants"),
+        "{text}"
+    );
+    repo.put(".keel/config.local.yaml", "hooks: {gitTimeoutMs: 0}");
+    let text = context();
+    assert!(text.contains("decide") && !text.contains("risk"));
+    repo.put(".keel/config.local.yaml", "hooks: {repoSignals: false}");
+    assert_eq!(emit(&repo, "cursor", "not JSON"), json!({}));
+    repo.put(
+        ".keel/config.local.yaml",
+        "hooks: {reminder: true, repoSignals: false}",
+    );
+    let text = context();
+    assert!(text.contains("Mermaid") && !text.contains("decide"));
+}
+
+#[test]
+fn doctor_warns_on_unrelated_invalid_hook_json_but_writes_still_refuse_it() {
+    let repo = Repo::with_git();
+    repo.ok(&["init"]);
+    let file = ".cursor/hooks.json";
+    let jsonc = "{\n// personal settings\n\"version\": 1\n}";
+    repo.put(file, jsonc);
+    let report = repo.ok(&["doctor"]);
+    assert_eq!(report["errors"], json!([]));
+    let warnings = report["warnings"].to_string();
+    assert!(
+        warnings.contains(file) && warnings.contains("JSON"),
+        "{warnings}"
+    );
+    for action in ["install", "uninstall"] {
+        let out = repo.fail(&["hook", action, "--target", "all"]);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Invalid JSON"));
+        assert!(!repo.root.join(".claude/settings.json").exists());
+    }
+    let out = repo.fail(&["ablate", "--state-dir", repo.st()]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Invalid JSON"));
+    assert!(repo.root.join(".keel/config.yaml").is_file());
+    assert_eq!(repo.read(file), jsonc.as_bytes());
+}
+
+#[test]
+fn doctor_reports_bad_keel_json_and_wrong_host_without_partially_installing() {
+    let repo = Repo::new();
+    repo.ok(&["init"]);
+    assert!(repo.ok(&["doctor"]).get("hooks").is_none());
+    let broken = r#"{"command":"keel hook emit --host cursor""#;
+    repo.put(".cursor/hooks.json", broken);
+    repo.fail(&["hook", "install", "--target", "all"]);
+    assert!(!repo.root.join(".claude/settings.json").exists());
+    assert_eq!(repo.read(".cursor/hooks.json"), broken.as_bytes());
+    repo.put(".claude/settings.json", r#"{"name":"keel-reminder""#);
+    repo.put(".gemini/settings.json",r#"{"hooks":{"BeforeAgent":[{"matcher":"*","hooks":[{"command":"keel hook emit --host codex"}]}]}}"#);
+    let report: Value = serde_json::from_slice(&repo.fail(&["doctor"]).stdout).unwrap();
+    let errors = report["errors"].to_string();
+    assert!(
+        errors.contains(".cursor/hooks.json")
+            && errors.contains(".gemini/settings.json")
+            && errors.contains(".claude/settings.json"),
+        "{errors}"
+    );
+    repo.put(".cursor/hooks.json", "{}");
+    repo.put(".claude/settings.json", "{}");
+    repo.ok(&["hook", "install", "--target", "all"]);
+    assert_eq!(repo.ok(&["doctor"])["hooks"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn migration_keeps_keel_and_ablation_restores_exact_host_bytes_after_conflict_checks() {
+    use sha2::{Digest, Sha256};
+    let repo = Repo::with_git();
+    repo.ok(&["init"]);
+    repo.ok(&["hook", "install", "--target", "all"]);
+    assert_eq!(repo.ok(&["migrate", "plan"])["conflicts"], json!([]));
+    for (_, file, _) in HOSTS {
+        let mut data: Value = serde_json::from_slice(&repo.read(file)).unwrap();
+        data["hooks"]["Stop"] = json!([{"command":"trellis legacy"},{"command":"keep"}]);
+        data["theme"] = json!("dark");
+        repo.put(file, data.to_string());
+    }
+    repo.ok(&["migrate", "cleanup", "--state-dir", repo.st()]);
+    let mut originals = Vec::new();
+    for (host, file, _) in HOSTS {
+        let text = String::from_utf8(repo.read(file)).unwrap();
+        assert!(text.contains(&format!("keel hook emit --host {host}")));
+        assert!(text.contains("keep") && !text.contains("trellis"));
+        let bytes = format!("  {}\r\n", text.trim().replace('\n', "\r\n")).into_bytes();
+        repo.put(file, &bytes);
+        originals.push((file, bytes));
+    }
+    let report = repo.ok(&["ablate", "--state-dir", repo.st()]);
+    let store = Path::new(report["snapshotDir"].as_str().unwrap());
+    for (file, bytes) in &originals {
+        assert_eq!(fs::read(store.join("files").join(file)).unwrap(), *bytes);
+        let entry = report["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["relativePath"] == *file)
+            .unwrap();
+        assert_eq!(
+            entry["originalSha256"],
+            format!("{:x}", Sha256::digest(bytes))
+        );
+        let data: Value = serde_json::from_slice(&repo.read(file)).unwrap();
+        assert_eq!(data["hooks"], json!({"Stop":[{"command":"keep"}]}));
+        assert_eq!(data["theme"], "dark");
+    }
+    let cursor = ".cursor/hooks.json";
+    let after = repo.read(cursor);
+    repo.put(cursor, "{}");
+    repo.fail(&["restore", "--state-dir", repo.st()]);
+    assert!(!repo.root.join(".keel/config.yaml").exists());
+    repo.put(cursor, after);
+    repo.ok(&["restore", "--state-dir", repo.st()]);
+    for (file, bytes) in originals {
+        assert_eq!(repo.read(file), bytes);
+    }
+}
+
+#[test]
+fn questions_follow_task_handoffs_and_done_is_advisory() {
+    let repo = Repo::with_git();
+    let task = repo.ok(&["task", "create", "Choose a format"]);
+    let id = task["id"].as_str().unwrap();
+    let spec = task["specFile"].as_str().unwrap();
+    let initial = repo.ok(&["task", "show", id]);
+    assert!(
+        initial["spec"]
+            .as_str()
+            .unwrap()
+            .contains("## Open Questions")
+    );
+    assert!(initial.get("openQuestions").is_none());
+    repo.put(
+        spec,
+        "## 待决问题\n- [ ] 格式？\n- [X] 已确认\n```md\n## Open Questions\n- [ ] Example\n```\n",
+    );
+    let questions = json!([{"text":"格式？","resolved":false},{"text":"已确认","resolved":true}]);
+    assert_eq!(repo.ok(&["task", "show", id])["openQuestions"], questions);
+    assert_eq!(
+        repo.ok(&["context", "--task", id, "--sessions", "0"])["task"]["openQuestions"],
+        questions
+    );
+    let done = repo.ok(&["task", "done", id]);
+    assert_eq!(done["status"], "done");
+    assert!(done["openQuestionsHint"].as_str().unwrap().contains("1"));
+    let meta: Value =
+        serde_json::from_slice(&repo.read(&format!(".keel/tasks/{id}/meta.json"))).unwrap();
+    assert!(meta.get("openQuestionsHint").is_none());
+    repo.put(spec, "## Open Questions\n- [x] Resolved\n");
+    assert!(
+        repo.ok(&["task", "done", id])
+            .get("openQuestionsHint")
+            .is_none()
+    );
 }
 
 #[test]
@@ -476,7 +995,27 @@ fn init_detects_all_manifests_and_only_explicit_reset_replaces_config() {
         repo.put(name, "");
     }
     let output = repo.ok(&["init"]);
-    assert_eq!(output["created"].as_array().unwrap().len(), 9);
+    assert_eq!(output["created"].as_array().unwrap().len(), 10);
+    assert_eq!(
+        fs::read_dir(repo.root.join(".agents/skills"))
+            .unwrap()
+            .count(),
+        6
+    );
+    assert_eq!(
+        repo.read(".agents/skills/keel-align/SKILL.md"),
+        include_bytes!("../.agents/skills/keel-align/SKILL.md")
+    );
+    let guidance = String::from_utf8(repo.read("AGENTS.md")).unwrap();
+    for phrase in [
+        "keel-align",
+        "recommend defaults",
+        "user's language",
+        "Mermaid",
+        "evidence, gaps and risks",
+    ] {
+        assert!(guidance.contains(phrase));
+    }
     assert!(!repo.root.join("CLAUDE.md").exists());
     let cmds = output["detectedGates"]
         .as_array()
@@ -528,7 +1067,7 @@ fn update_is_dry_run_aware_idempotent_and_touches_only_managed_templates() {
     repo.put(".keel/rules/index.md", "custom index");
     let config = repo.read(".keel/config.yaml");
     let preview = repo.ok(&["update", "--dry-run"]);
-    assert_eq!(preview["created"].as_array().unwrap().len(), 5);
+    assert_eq!(preview["created"].as_array().unwrap().len(), 6);
     assert_eq!(repo.read("AGENTS.md"), before.as_bytes());
     assert!(!repo.root.join(".agents").exists());
     repo.ok(&["update", "--no-skills"]);
@@ -560,6 +1099,7 @@ fn claude_init_adopts_existing_files_and_update_refreshes_only_managed_blocks() 
         json!(["CLAUDE.md"])
     );
     let adopted = String::from_utf8(repo.read("CLAUDE.md")).unwrap();
+    assert!(adopted.contains("keel-align"));
     assert!(adopted.starts_with(&format!("{body}\r\n\r\n<!-- KEEL:START -->\r\n")));
     assert!(!adopted.replace("\r\n", "").contains('\n'));
     assert_eq!(repo.ok(&["init", "--no-skills"])["updated"], json!([]));
@@ -752,6 +1292,7 @@ fn tasks_and_rules_round_trip_via_real_cli_and_reject_bad_ids() {
             .contains("A task")
     );
     let done = repo.ok(&["task", "done", id]);
+    assert!(done.get("openQuestionsHint").is_none());
     let hint = done["distillHint"].as_str().unwrap();
     assert!(hint.contains("`keel verify`") && hint.contains("`keel rules add --paths`"));
     assert!(!hint.contains("Hotspots:"));

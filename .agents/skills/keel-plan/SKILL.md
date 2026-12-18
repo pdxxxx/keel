@@ -1,14 +1,14 @@
 ---
 name: keel-plan
-description: Align requirements and persist a concise living task spec in .keel/tasks/ when work is multi-step, ambiguous, or spans sessions.
+description: Save a shared task contract in .keel/tasks/ for work spanning steps, repositories or sessions.
 ---
 
 # Keel Plan
 
-Use this skill when a request is ambiguous, multi-step, or likely to span sessions. Skip it for trivial edits.
+Use `keel-align` to clarify intent and `keel-plan` to preserve the agreement. Skip the spec for a simple one-turn change.
 
-1. Start with `keel context`. Use `--task <id>` to resume a handoff or `--paths <files...>` to see relevant constraints and recommended checks before a diff exists.
+1. If the goal, boundaries or approach are unclear, start with `keel-align`. At minimum, check the facts first and ask only about unresolved choices, each with a recommendation. Use `keel context --task <id>` to resume a handoff or `keel context --paths <files...>` to see constraints and checks before a diff exists.
 2. Use `keel rules match --body <target-paths>` or `keel rules show <id>` for exact constraints; check prior decisions with `keel mem search "<topic>"`.
 3. Anchor work in the target repo with CLI `-C <target-repo>` or MCP `root`. For multiple repositories, declare optional `.keel/config.yaml` `repos` (repeatable aliases) or run `keel task create "<title>" --repo <name|path> ...`; keep the spec in the primary repo. Use `keel task link` / `unlink` to adjust the repo list without rewriting the spec.
-4. Maintain a single concise `spec.md` covering **Goal**, **Non-Goals**, **Acceptance Criteria**, and key **Decisions**. A checklist item can end with `[gate:sdk:contract]` to identify executable evidence. Put the next action and blocker under **Handoff** when crossing sessions.
-5. Execution strategy (inline vs. native sub-agents/swarms) is up to the host harness once requirements are clear.
+4. Keep one `spec.md` with **Goal**, **Non-Goals**, **Open Questions**, **Acceptance Criteria**, **Decisions & Notes** and **Handoff**. Record deferred decisions under `## Open Questions` as `- [ ] ...` instead of guessing. Check them off or move settled answers to Decisions & Notes. An acceptance item can end with `[gate:sdk:contract]` to identify executable evidence.
+5. Leave the next action and any blocker in Handoff. The host decides how to schedule the work.

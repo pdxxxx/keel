@@ -59,7 +59,7 @@ features:
 ```sh
 npm install -g @pdxxxx/keel@latest
 
-keel init                                    # 创建 .keel/、AGENTS.md 块与 5 个标准 skills
+keel init                                    # 创建 .keel/、AGENTS.md 块与 6 个技能
 keel rules add auth-rotation \
   --summary "Rotate refresh tokens atomically" \
   --body "Concurrent refreshes must not invalidate the new token." \

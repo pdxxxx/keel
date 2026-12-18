@@ -5,6 +5,7 @@ mod context;
 mod doctor;
 mod evidence;
 mod git;
+mod hook;
 mod init;
 mod linked;
 mod mcp;

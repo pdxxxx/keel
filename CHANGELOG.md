@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.1.0 - 2026-12-18
+
+- Use `keel-align` to clarify ambiguous requests before editing. The six bundled skills and managed guidance work without hooks.
+- Track decisions under `## Open Questions` or `## 待决问题` in task specs. CLI and MCP show each question and flag unresolved ones on completion without blocking it.
+- Opt into read-only reminders with `keel hook install`. Claude Code, Codex and Gemini CLI receive prompt context. Cursor receives session-start context. Configure `hooks.reminder`, `hooks.repoSignals` and `hooks.gitTimeoutMs` per project or locally.
+- Keep other host settings intact during installation, migration and removal. Repository hook entries participate in `ablate` and `restore`. Unrelated JSONC and linked host settings produce doctor warnings while edits remain guarded.
+
 ## 4.0.0 - 2026-12-14
 
 **Upgrading from 3.x:** `--lock-root` now defaults to project memory. MCP calls reject malformed selectors, and clients must match responses by JSON-RPC ID during verification. Unknown rule fields now fail matching. Check existing repositories with `keel doctor` and `keel rules check --strict`.

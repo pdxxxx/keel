@@ -1,5 +1,12 @@
 # 更新日志
 
+## 4.1.0 - 2026-12-18
+
+- 新增 `keel-align`，在改代码前厘清模糊需求。六个内置技能和托管指引无需安装 Hook 即可使用。
+- 在任务说明的 `## 待决问题` 或 `## Open Questions` 下记录选择。CLI 和 MCP 会显示问题状态，完成任务时提醒仍未拍板的事项。
+- 可用 `keel hook install` 启用只读提醒。Claude Code、Codex 和 Gemini CLI 每轮接收上下文，Cursor 在会话开始时接收。支持在项目和本机配置中分别调整沟通提示、仓库信号和 Git 超时。
+- 安装、迁移和卸载保留其他宿主配置。仓库级 Keel Hook 支持 `ablate` 与 `restore`。与 Keel 无关的 JSONC 和符号链接在 `doctor` 中只告警，写入时仍会被拒绝。
+
 ## 4.0.0 - 2026-12-14
 
 **从 3.x 升级：** 启用 `--lock-root` 时默认只读取项目记忆。MCP 拒绝格式错误的选择参数，验证期间可能先返回其他请求的结果，客户端应按 JSON-RPC ID 对应响应。规则含未知字段时匹配会报错。升级后运行 `keel doctor` 和 `keel rules check --strict`。[升级命令和 AI 提示词](./guide/getting-started#upgrade)

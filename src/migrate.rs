@@ -1,4 +1,5 @@
 use crate::{
+    hook::{self, Host},
     init,
     paths::{canonicalize, relative},
     rules,
@@ -15,12 +16,6 @@ use std::{
 };
 use walkdir::WalkDir;
 
-const SETTINGS: [&str; 4] = [
-    ".claude/settings.json",
-    ".codex/hooks.json",
-    ".cursor/hooks.json",
-    ".gemini/settings.json",
-];
 const HOOKS: [&str; 3] = [".claude/hooks", ".codex/hooks", ".cursor/hooks"];
 
 #[derive(Serialize)]
@@ -241,6 +236,9 @@ impl References {
 }
 
 fn retired(value: &Value, names: &References) -> bool {
+    if hook::managed(value) {
+        return false;
+    }
     if value.is_string() {
         return names.contains(value, true);
     }
@@ -336,7 +334,7 @@ pub(crate) fn scan(root: &Path) -> Result<Inventory> {
             }
         }
     }
-    for file in SETTINGS {
+    for file in Host::ALL.map(Host::file) {
         let path = safe_path(root, file)?;
         if !path.is_file() {
             continue;
@@ -465,7 +463,7 @@ pub(crate) fn cleanup(root: &Path, state: Option<&Path>, dry_run: bool) -> Resul
                     (!body.is_empty()).then(|| body.into_bytes()),
                 );
             }
-        } else if SETTINGS.contains(&file) {
+        } else if Host::ALL.iter().any(|host| host.file() == file) {
             let bytes = fs::read(path)?;
             let mut data: Value = serde_json::from_slice(&bytes)
                 .with_context(|| format!("Cannot safely edit {file}"))?;

@@ -7,6 +7,7 @@ paths:
   - src/snapshot.rs
   - src/ablate.rs
   - src/migrate.rs
+  - src/hook.rs
 ---
 
 # Transaction-Safe Ablation & Restore

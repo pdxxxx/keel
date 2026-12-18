@@ -74,6 +74,90 @@ fn cli_value(output: Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+#[test]
+fn explicit_dotfiles_repository_never_ablates_global_reminders() {
+    let temp = fixture();
+    let home = temp.path().join("home");
+    fs::create_dir(home.join(".git")).unwrap();
+    let run = |args: &[&str]| {
+        command(&temp, &home)
+            .arg("-C")
+            .arg(&home)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    cli_value(run(&["init", "--no-detect"]));
+    assert!(
+        !run(&["hook", "install", "--target", "codex"])
+            .status
+            .success()
+    );
+    cli_value(run(&["hook", "install", "--target", "codex", "--global"]));
+    let settings = home.join(".codex/hooks.json");
+    let before = fs::read(&settings).unwrap();
+    let state = temp.path().join("state");
+    cli_value(run(&["ablate", "--state-dir", state.to_str().unwrap()]));
+    assert_eq!(fs::read(settings).unwrap(), before);
+}
+
+#[test]
+fn hook_edits_refuse_linked_settings_before_writing_any_host() {
+    let temp = fixture();
+    let root = temp.path().join("repo");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    cli_value(
+        command(&temp, &root)
+            .args(["init", "--no-detect", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let home = temp.path().join("home");
+    link_dir(&root.join(".cursor"), &home);
+    let original =
+        r#"{"version":1,"hooks":{"sessionStart":[{"command":"keel hook emit --host cursor"}]}}"#;
+    fs::write(home.join("hooks.json"), original).unwrap();
+    let doctor = cli_value(
+        command(&temp, &root)
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(doctor["errors"], json!([]));
+    assert!(doctor.get("hooks").is_none());
+    let warnings = doctor["warnings"].to_string();
+    assert!(
+        warnings.contains(".cursor/hooks.json") && warnings.contains("symbolic link"),
+        "{warnings}"
+    );
+    for action in ["install", "uninstall"] {
+        let output = command(&temp, &root)
+            .args(["hook", action, "--target", "all"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("symbolic link"));
+        assert!(!root.join(".claude").exists());
+        assert_eq!(
+            fs::read_to_string(home.join("hooks.json")).unwrap(),
+            original
+        );
+    }
+    let out = command(&temp, &root)
+        .args(["ablate", "--state-dir"])
+        .arg(temp.path().join("state"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("symbolic link"));
+    assert!(root.join(".keel/config.yaml").is_file());
+    assert_eq!(
+        fs::read_to_string(home.join("hooks.json")).unwrap(),
+        original
+    );
+}
+
 struct Server {
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,

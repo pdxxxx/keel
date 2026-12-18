@@ -29,10 +29,10 @@ The tool's JSON text payload retains `root` and `rootFallback`; former arrays ar
 | `keel_rules_check` | `{ stale?, root? }` | Validate frontmatter/IDs and optionally flag stale/long rules |
 | `keel_task_list` | `{ status?, includeArchived?, includeLinked?, repos?, root? }` | List active (and optionally archived) tasks |
 | `keel_task_create` | `{ title, slug?, repos?, root? }` | Create task directory with `meta.json` and `spec.md` |
-| `keel_task_show` | `{ id, includeLinked?, repos?, root? }` | Read task metadata and full `spec.md` |
-| `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive"\|"link"\|"unlink", repos?, root? }` | Update or archive a task; `done` returns `distillHint` |
+| `keel_task_show` | `{ id, includeLinked?, repos?, root? }` | Read task metadata and full `spec.md`, including optional `openQuestions` |
+| `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive"\|"link"\|"unlink", repos?, root? }` | Update or archive a task; `done` returns `distillHint` and optional `openQuestionsHint` |
 | `keel_verify` | `{ gates?, git?, staged?, base?, plan?, record?, failFast?, jobs?, linked?, repos?, task?, root? }` | Run configured gates with timeout and output-cap protection |
-| `keel_context` | `{ git?, paths?, task?, includeLinked?, repos?, includeBody?, sessionLimit?, hotspotLimit?, root? }` | Read an agent's startup summary |
+| `keel_context` | `{ git?, paths?, task?, includeLinked?, repos?, includeBody?, sessionLimit?, hotspotLimit?, root? }` | Read an agent's startup summary, including `task.openQuestions` when available |
 | `keel_hotspots` | `{ commits?, limit?, root? }` | Rank existing files by recent bugfix churn |
 | `keel_mem_search` | `{ query, intent?, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, includeWorktrees?, root? }` | Find the best match per session across 7 local sources |
 | `keel_mem_sessions` | `{ source?, scope?, repos?, limit?, includeWorktrees?, root? }` | List recent local sessions sorted by mtime |

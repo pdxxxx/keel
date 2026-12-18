@@ -7,7 +7,7 @@ Keel 是一个单文件纯 Rust 可执行程序（`keel`），CLI 与 提供 15 
 Keel 假设你正在使用的编码工具（Claude Code、Codex、Cursor、OpenCode、Antigravity）本身擅长规划、代码搜索和原生子 Agent 调度，因此刻意不做以下事情：
 
 - 不定义自定义子 Agent 角色或派发规则。
-- 不拦截各平台私有 `PreToolUse` / `UserPromptSubmit` Hook。
+- 不自动安装 Hook，不拦截 `PreToolUse`。[可选提醒](./commands.md#keel-hook)直接调用同一二进制程序，只读上下文，退出码始终为 0。
 - 核心运行不依赖 Python 或 Node.js（npm 上的 `@pdxxxx/keel` 是零依赖极薄启动器，安装时从 GitHub Releases 下载并校验 SHA-256）。
 - 不内置任何大模型 API 密钥依赖。
 - 不强制为小改动创建任务目录。
@@ -41,10 +41,10 @@ paths:
 ### 任务（`.keel/tasks/<YYYY-MM-DD>-<slug>/`）
 
 - `meta.json`：`id`、`title`、`status`（`open` | `done`）、`createdAt`、`updatedAt`。
-- `spec.md`：单份活文档（目标、Non-Goals、验收标准、关键决策）。
+- `spec.md` 记录目标、不做的事项、待决问题、验收标准、决策和交接。
 - `research/`：可选调研笔记目录。
 - 归档任务位于 `.keel/tasks/archive/<id>/`，拒绝含 `..` 或绝对路径的非法 ID。
-- `distillHint` 只出现在 `done` 的响应中，不写入 `meta.json`。
+- 只有 `done` 响应含 `distillHint`，有未决问题时还会返回 `openQuestionsHint`。两者都不写入 `meta.json`。
 
 ### 关联仓库（`.keel/config.yaml`）
 
@@ -98,7 +98,7 @@ memory:
   sources: [../private-exports]
 ```
 
-只允许 `repos`、`verify.jobs` 和 `memory.sources`。同名仓库覆盖路径，新别名追加；并发度覆盖项目配置；记忆目录追加去重。`keel doctor` 会报告非法字段，并在 Git 工作树未忽略该文件时发出警告。只有本机配置不是仓库根标记，也不能绕过 `--lock-root`。它只留本机，不提交、不归档；`ablate` 和 `restore` 不迁移、归档或覆盖它。
+只允许 `repos`、`verify.jobs`、`memory.sources` 和 `hooks`。Hook 设置逐字段覆盖。同名仓库覆盖路径，新别名追加；并发度覆盖项目配置；记忆目录追加去重。`keel doctor` 会报告非法字段，并在 Git 工作树未忽略该文件时发出警告。只有本机配置不是仓库根标记，也不能绕过 `--lock-root`。它只留本机，不提交、不归档；`ablate` 和 `restore` 不迁移、归档或覆盖它。
 
 ### 校验门禁（`.keel/config.yaml`）
 
@@ -144,5 +144,5 @@ CLI 提供 `--since`（UTC 日期、RFC 3339 或以 `s/m/h/d/w` 为单一单位�
 
 1. 拒绝工作区或备份路径中的任何符号链接。
 2. 改动仓库前先将全部目标文件写入外部备份并校验 SHA-256。
-3. `ablate` 剥离 `AGENTS.md` 和 `CLAUDE.md` 中的 Keel 块。迁移清理保留 Keel 块，只剥离 Trellis 块及 JSON Hook 配置中的 Trellis 项。
+3. `ablate` 剥离 Keel 托管块及仓库级 Hook。迁移清理保留两者，移除 Trellis 块及 Hook。两项操作都不改全局设置。
 4. 恢复前全量检测冲突，若期间路径被改动则拒绝覆盖（除非显式传入 `--force`）。

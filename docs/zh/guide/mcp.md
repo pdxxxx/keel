@@ -29,10 +29,10 @@
 | `keel_rules_check` | `{ stale?, root? }` | 校验 frontmatter/ID，可选检查死路径与超长规则 |
 | `keel_task_list` | `{ status?, includeArchived?, includeLinked?, repos?, root? }` | 列出活跃（及可选归档）任务 |
 | `keel_task_create` | `{ title, slug?, repos?, root? }` | 创建任务目录、`meta.json` 与 `spec.md` |
-| `keel_task_show` | `{ id, includeLinked?, repos?, root? }` | 读取任务元数据与完整 `spec.md` |
-| `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive"\|"link"\|"unlink", repos?, root? }` | 更新任务状态或归档；`done` 返回 `distillHint` |
+| `keel_task_show` | `{ id, includeLinked?, repos?, root? }` | 读取任务元数据与完整 `spec.md`，有问题时附 `openQuestions` |
+| `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive"\|"link"\|"unlink", repos?, root? }` | 更新任务状态或归档；`done` 返回 `distillHint`，有未决问题时附 `openQuestionsHint` |
 | `keel_verify` | `{ gates?, git?, staged?, base?, plan?, record?, failFast?, jobs?, linked?, repos?, task?, root? }` | 运行门禁（自带超时强杀与末尾日志截断） |
-| `keel_context` | `{ git?, paths?, task?, includeLinked?, repos?, includeBody?, sessionLimit?, hotspotLimit?, root? }` | 只读聚合开局摘要 |
+| `keel_context` | `{ git?, paths?, task?, includeLinked?, repos?, includeBody?, sessionLimit?, hotspotLimit?, root? }` | 只读聚合开局摘要，指定任务时可返回 `task.openQuestions` |
 | `keel_hotspots` | `{ commits?, limit?, root? }` | 按近期 bugfix 频次对现存文件排序 |
 | `keel_mem_search` | `{ query, intent?, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, includeWorktrees?, root? }` | 检索 7 类本地记忆源，每个会话返回最佳命中 |
 | `keel_mem_sessions` | `{ source?, scope?, repos?, limit?, includeWorktrees?, root? }` | 按修改时间倒序列出最近会话摘要 |

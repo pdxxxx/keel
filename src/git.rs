@@ -1,8 +1,12 @@
 use crate::paths::{display, posix};
+use command_group::CommandGroup;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
@@ -15,6 +19,111 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+// A status check on the prompt path has one deadline, including pipe draining.
+// Never wait for a stalled reader after terminating the process group.
+fn bounded_output(command: &mut Command, budget: Duration) -> Option<Vec<u8>> {
+    if budget.is_zero() {
+        return None;
+    }
+    let start = Instant::now();
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    let mut group = command.group().kill_on_drop(true).spawn().ok()?;
+    #[cfg(not(windows))]
+    let mut group = command.group_spawn().ok()?;
+    let result = (|| {
+        let pipe = group.inner().stdout.take()?;
+        let reader = thread::Builder::new()
+            .spawn(move || {
+                // A very large worktree can skip this optional signal.
+                const CAP: u64 = 2 * 1024 * 1024;
+                let mut bytes = Vec::new();
+                pipe.take(CAP + 1).read_to_end(&mut bytes).ok()?;
+                (bytes.len() <= CAP as usize).then_some(bytes)
+            })
+            .ok()?;
+        loop {
+            let remaining = budget.checked_sub(start.elapsed())?;
+            if let Some(status) = group.inner().try_wait().ok()?
+                && reader.is_finished()
+            {
+                return status
+                    .success()
+                    .then(|| reader.join().ok().flatten())
+                    .flatten();
+            }
+            thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+    })();
+    if result.is_none() {
+        let _ = group.kill();
+        let _ = group.inner().try_wait();
+    }
+    result
+}
+
+pub(crate) fn prompt_changes(root: &Path, timeout_ms: u64) -> Option<Vec<String>> {
+    // Porcelain paths are top-level relative, even in a nested Keel project.
+    let top = root.ancestors().find(|dir| dir.join(".git").exists())?;
+    let bytes = bounded_output(
+        Command::new("git")
+            .current_dir(root)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+                "--",
+                ".",
+            ]),
+        Duration::from_millis(timeout_ms),
+    )?;
+    let prefix = root.strip_prefix(top).ok()?;
+    Some(
+        bytes
+            .split(|b| *b == 0)
+            .filter_map(|row| {
+                let name = String::from_utf8_lossy(row.get(3..)?);
+                Path::new(name.as_ref())
+                    .strip_prefix(prefix)
+                    .ok()
+                    .map(display)
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    #[test]
+    fn process_group_timeout_includes_a_descendant_holding_stdout() {
+        let mut slow = if cfg!(windows) {
+            let mut command = Command::new("cmd.exe");
+            command.args(["/D", "/C", "ping -n 6 127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 5 & wait"]);
+            command
+        };
+        let start = Instant::now();
+        assert!(bounded_output(&mut slow, Duration::from_millis(80)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            bounded_output(Command::new("git").arg("--version"), Duration::from_secs(2)).is_some()
+        );
+    }
 }
 
 /// Non-bare, existing worktrees belonging to the repository containing root.

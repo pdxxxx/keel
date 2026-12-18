@@ -51,7 +51,7 @@ keel hotspots --commits 150 --limit 10
 
 ## 从 Trellis、`.cursorrules` 或 `CLAUDE.md` 迁移
 
-不要让新旧两套框架同时激活——Trellis 的 `UserPromptSubmit` / `PreToolUse` Hook 会在每轮触发并与 Keel 打架。
+迁移前先检查活跃的 Trellis Hook。清理只移除命中的旧命令，保留 Keel 提醒及其他无关 Hook。
 
 Keel 2.0 内置覆盖多平台 Trellis 残留（`.trellis/`、`AGENTS.md`、`CLAUDE.md`、`.agents/skills/trellis-*`、`.claude/`、`.codex/`、`.cursor/`、`.gemini/`）及 `.cursorrules` / Windsurf / Spec-Kit / BMAD 的安全迁移命令：
 

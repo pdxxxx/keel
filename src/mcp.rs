@@ -54,7 +54,7 @@ fn tools(policy: &str) -> Value {
         tool("keel_task_create", "Create a lightweight task directory with spec.md and meta.json.", json!({
             "title": {"type": "string"}, "slug": {"type": "string"}, "repos": repos
         }), &["title"]),
-        tool("keel_task_show", "Read a task's metadata and living spec.md contents, optionally by repository-qualified ID.", json!({"id": {"type": "string"}, "includeLinked": include_linked, "repos": repos}), &["id"]),
+        tool("keel_task_show", "Read a task's metadata, spec.md, questions, acceptance criteria and handoff, optionally by repository-qualified ID.", json!({"id": {"type": "string"}, "includeLinked": include_linked, "repos": repos}), &["id"]),
         tool("keel_verify", "Run configured deterministic verification gates from .keel/config.yaml.", json!({
             "gates": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of gate names to run."},
             "plan":{"type":"boolean","description":"Preview the selection without running gates."},
@@ -82,10 +82,10 @@ fn tools(policy: &str) -> Value {
             "before":{"type":"integer","minimum":0}, "after":{"type":"integer","minimum":0}
         }), &["sessionId"]),
         tool("keel_rules_add", "Create or replace a scoped engineering rule.", json!({"id":{"type":"string"},"summary":{"type":"string"},"severity":{"type":"string","enum":["invariant","guideline","adr"]},"paths":{"type":"array","items":{"type":"string"}},"body":{"type":"string"},"force":{"type":"boolean"}}), &["id","summary"]),
-        tool("keel_task_update", "Update a task status or link/unlink repositories. The done response includes a distillHint.", json!({"id":{"type":"string"},"action":{"type":"string","enum":["done","reopen","archive","link","unlink"]},"repos":repos}), &["id","action"]),
+        tool("keel_task_update", "Update a task status or link/unlink repositories. The done response includes distillHint and, for unresolved decisions, openQuestionsHint.", json!({"id":{"type":"string"},"action":{"type":"string","enum":["done","reopen","archive","link","unlink"]},"repos":repos}), &["id","action"]),
         tool("keel_hotspots", "Rank existing project files by recent changes and bugfix commits.", json!({"commits":{"type":"integer","minimum":1,"default":100},"limit":{"type":"integer","minimum":1,"default":10}}), &[]),
         tool("keel_rules_show", "Read a rule by exact ID including its full body.", json!({"id":{"type":"string"}}), &["id"]),
-        tool("keel_context", "Read open tasks, current changes, matched rules, related sessions, and Git hotspots in one call.", json!({
+        tool("keel_context", "Read open tasks, current changes, matched rules, related sessions, and Git hotspots in one call. Supply task for questions, acceptance criteria and handoff.", json!({
             "git":{"type":"boolean","default":true},
             "includeLinked":include_linked, "repos":repos,
             "includeBody":{"type":"boolean","default":true},

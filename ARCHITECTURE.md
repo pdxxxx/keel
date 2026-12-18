@@ -7,7 +7,7 @@ Keel is a single pure-Rust executable (`keel`) that serves both the CLI and the 
 Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity) already handles planning, code search, and sub-agent scheduling well. Keel stays strictly in the repository contract, local memory, and verification layer:
 
 - No custom sub-agent definitions or dispatch rules.
-- No vendor `PreToolUse` / `UserPromptSubmit` hooks.
+- No `PreToolUse` interception, blocking hooks or automatic host registration. Only an explicit `keel hook install` opts into a reversible, script-free reminder. `emit` reads context at prompt or session start and always exits 0.
 - No Python or Node.js runtime required to run `keel` (the npm package `@pdxxxx/keel` is a zero-dependency launcher that downloads the SHA-256 verified Rust binary from GitHub Releases).
 - No built-in LLM API calls.
 - No task directory required for small edits.
@@ -18,10 +18,11 @@ Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity
   - `main.rs` / `cli.rs` — CLI parser (`-C/--root`, `--json`, clean single-line `stderr` diagnostics)
   - `mcp.rs` & `mcp_root.rs` — stdio JSON-RPC 2.0 MCP server (`2024-11-05`, 15 tools, per-call `root`, `initialize` `rootUri`/`workspaceFolders`, homeless-cwd write guard, `--lock-root`)
   - `init.rs` & `doctor.rs` — non-destructive `init`, template-only `update`, strict config & marker `doctor`
+  - `hook.rs` — host configuration, advisory context and native output formats. `git.rs` bounds the read-only status process group.
   - `repos.rs` & `linked.rs` — canonical, bounded one-hop repository selection shared by CLI and MCP
   - `context.rs` — read-only aggregation of tasks, changes, body-aware rules, project memory, and current-root hotspots
   - `plan.rs` — gate selection, required obligations and one-hop contract triggers shared by preview and execution
-  - `evidence.rs` — acceptance checklist, handoff notes and opt-in task verification records
+  - `evidence.rs` — open questions, acceptance checklist, handoff notes and opt-in task verification records
   - `rules.rs`, `tasks.rs`, `verify.rs`, `mem.rs`, `migrate.rs`, `ablate.rs`, `snapshot.rs`, `config.rs`, `git.rs`, `paths.rs`
 - `tests/` — real child-process CLI (`tests/cli.rs`) and stdio MCP (`tests/stdio.rs`) integration suites.
 - `npm/` — zero-dependency npm wrapper (`npm/install.js`, `npm/bin/keel.js`, `npm/test.mjs`).
@@ -53,12 +54,29 @@ Explain why this invariant exists.
 ### Tasks (`.keel/tasks/<YYYY-MM-DD>-<slug>/`)
 
 - `meta.json`: `id`, `title`, `status` (`open` | `done`), `createdAt`, `updatedAt`, optional `repos` selectors (configured aliases or portable paths, never private session IDs).
-- `spec.md`: single living document for goals, non-goals, acceptance criteria, and decisions.
+- `spec.md` holds Goal, Non-Goals, Open Questions, Acceptance Criteria, Decisions & Notes and Handoff. `keel-align` clarifies the goal read-only. `keel-plan` records the agreement for work spanning steps, repositories or sessions.
 - `keel-verification.json`: optional last run from `verify --task <id> --record`. It records named gate outcomes and manual checklist state separately from task status, without commands or logs. See [task evidence](./docs/guide/commands.md#keel-task).
 - `research/`: optional persisted notes.
 - Archived tasks live under `.keel/tasks/archive/<id>/`. Task IDs with `..` or absolute paths are rejected.
 - Slugs keep Unicode letters and digits and replace a leading date with today’s date. Up to 48 characters are retained. Active and archived IDs are reserved. Reopening an archived task moves it back to the active list without replacing a conflicting task.
 - Only a `done` response includes `distillHint`. It recommends an executable verification gate or a path-scoped rule and may list up to three of the top Git hotspots, preferring matches in uncommitted changes and falling back to the latest commit. Git inspection is best effort; the hint is not part of `meta.json`.
+
+`task show` and `context --task` expose checkboxes under `## Open Questions` or `## 待决问题` as `openQuestions` entries with `text` and `resolved`. Fenced examples and plain bullets are ignored. An empty list is omitted. Unresolved decisions add an ephemeral `openQuestionsHint` to `done` without blocking completion or changing verification.
+
+### Optional host reminders
+
+The managed block and six skills work without hooks. An explicit install registers only `keel hook emit --host <host>`. Claude and Codex use `UserPromptSubmit`, Gemini uses `BeforeAgent` and Cursor uses `sessionStart`. Only `--global` selects settings in the home directory. See the [host settings and commands](./docs/guide/commands.md#keel-hook).
+
+The following defaults apply in `.keel/config.yaml`. The local file overrides individual fields. These switches never install hooks.
+
+```yaml
+hooks:
+  reminder: true
+  repoSignals: true
+  gitTimeoutMs: 200
+```
+
+The emitter uses a nonempty `cwd` or the first nonempty `workspace_roots` entry from stdin before falling back to the working directory. Outside a Keel project it skips all task and Git work. Inside one, it lists the two newest open tasks with unresolved questions by descending ID, counts any additional tasks and shows up to five active invariant IDs matching changed files. A zero timeout disables Git. A timeout terminates the process group and drops only that signal. The host receives `{}` when there is no context. No response contains an allow or deny decision.
 
 ### Verification gates (`.keel/config.yaml`)
 
@@ -84,7 +102,7 @@ repos:
 - `timeoutMs` defaults to `120000` (`0` disables timeout). Timed-out gates terminate their process tree and report `exitCode: 124` with `timedOut: true`.
 - `maxOutputChars` defaults to `16000` (`0` disables truncation). Oversized logs keep the tail (preserving error summaries) with a truncation header.
 - `env` injects a string-to-string map into the child process. `os` restricts a gate to Windows, macOS, Linux, and/or Unix (Linux and macOS); an excluded gate is skipped, not failed.
-- `.keel/config.local.yaml` may override repo paths by name, override jobs, and append deduplicated memory directories. It is not a root marker, should be Git-ignored, and is never archived by ablation.
+- `.keel/config.local.yaml` may override repo paths by name, override jobs and individual hook settings, and append deduplicated memory directories. It is not a root marker, should be Git-ignored, and is never archived by ablation.
 - Invalid or unknown keys in `.keel/config.yaml` are caught by `keel doctor` and fail closed before gates run.
 - `--plan` returns readiness rather than pass/fail and never launches a gate. An execution reports gate success and required obligations separately from path coverage. `--staged` selects paths and always runs on the working tree. Missing required checks fail. [One-hop contracts](./docs/guide/architecture.md#contracts) force consumer checks on producer changes and supply the actual producer checkout as `KEEL_CONTRACT_ROOT`.
 
@@ -118,7 +136,7 @@ Linked Keel/custom hits and session summaries include `root`, the repository who
 
 1. Rejects symlinks anywhere along workspace or backup paths.
 2. Writes and SHA-256 verifies every backup file before mutating the repository.
-3. Ablation strips Keel blocks in `AGENTS.md` and `CLAUDE.md` (removing files that become empty). Migration cleanup preserves Keel blocks while stripping Trellis blocks and Trellis entries in JSON hook settings.
+3. Ablation strips Keel blocks in `AGENTS.md` and `CLAUDE.md` and removes Keel registrations from repository settings, dropping files that become empty. Migration cleanup preserves Keel entries and removes Trellis blocks and hooks. Both operations leave global settings alone.
 4. Verifies every path against post-operation hashes before restoring (refusing conflicts unless `--force` is passed).
 
 ### Multi-repo MCP root resolution (`src/mcp_root.rs`)

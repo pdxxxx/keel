@@ -34,6 +34,8 @@ pub(crate) struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]
     distill_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    open_questions_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     acceptance: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
@@ -56,6 +58,7 @@ fn record(root: &Path, dir: &Path, meta: Meta) -> Record {
         dir: relative(root, dir),
         spec_file: relative(root, &dir.join("spec.md")),
         distill_hint: None,
+        open_questions_hint: None,
         acceptance: None,
         repo: None,
         root: None,
@@ -163,7 +166,28 @@ pub(crate) fn create_linked(
         repos,
     };
     let mut spec = format!(
-        "# {title}\n\n## Goal\n\n- What problem are we solving?\n\n## Non-Goals\n\n- What is explicitly out of scope?\n\n## Acceptance Criteria\n\n- [ ] Concrete, verifiable outcome\n\n## Decisions & Notes\n\n- Record tradeoffs or links to `research/` notes here so they survive session compaction.\n"
+        "# {title}
+
+## Goal
+
+- What problem are we solving?
+
+## Non-Goals
+
+- What is explicitly out of scope?
+
+## Open Questions
+
+- List unresolved decisions as `- [ ] ...` and move settled ones into Decisions & Notes.
+
+## Acceptance Criteria
+
+- [ ] Concrete, verifiable outcome
+
+## Decisions & Notes
+
+- Record tradeoffs or links to `research/` notes here so they survive session compaction.
+"
     );
     if !meta.repos.is_empty() {
         spec.push_str("\n## Linked Repositories\n\n- Record each repository’s role, cross-repository changes, and shared interfaces here. See `meta.json` for the selected repositories.\n");
@@ -203,6 +227,24 @@ pub(crate) fn list(root: &Path, status: Option<&str>, archived: bool) -> Result<
     }
     records.sort_by(|left, right| right.meta.created_at.cmp(&left.meta.created_at));
     Ok(records)
+}
+
+// Prompt reminders only need counts. Do not load verification receipts or
+// include the user's question text in a host prompt.
+pub(crate) fn pending_questions(root: &Path) -> Result<Vec<(String, usize)>> {
+    paths::check_write(root, &root.join(".keel/tasks"))?;
+    let mut pending = list(root, Some("open"), false)?
+        .into_iter()
+        .filter_map(|record| {
+            let spec = root.join(record.spec_file);
+            paths::check_write(root, &spec).ok()?;
+            let count = evidence::checklist(&read_text(&spec).ok()?).unresolved();
+            (count > 0).then_some((record.meta.id, count))
+        })
+        .collect::<Vec<_>>();
+    // Dated IDs give reminders a stable order even with missing or tied createdAt.
+    pending.sort_unstable_by(|(left, _), (right, _)| right.cmp(left));
+    Ok(pending)
 }
 
 fn find_task(root: &Path, id: &str) -> Result<Option<(std::path::PathBuf, Meta)>> {
@@ -359,7 +401,7 @@ pub(crate) fn update(root: &Path, id: &str, action: &str) -> Result<Record> {
     }
     let (dir, mut meta) = task(root, id)?;
     let checklist = if action == "done" {
-        Some(evidence::acceptance(root, &dir, false)?.checklist())
+        Some(evidence::acceptance(root, &dir, false)?)
     } else {
         None
     };
@@ -402,9 +444,16 @@ pub(crate) fn update(root: &Path, id: &str, action: &str) -> Result<Record> {
     } else {
         crate::paths::write_bytes(&dir.join("meta.json"), bytes.as_bytes(), true)?;
         let mut record = record(root, &dir, meta);
-        if action == "done" {
+        if let Some(checklist) = checklist {
             record.distill_hint = Some(distill_hint(root));
-            record.acceptance = checklist;
+            record.acceptance = Some(checklist.checklist());
+            if checklist.unresolved > 0 {
+                let count = checklist.unresolved;
+                let noun = if count == 1 { "question" } else { "questions" };
+                record.open_questions_hint = Some(format!(
+                    "The task closed with {count} unresolved {noun}. Review Open Questions in spec.md."
+                ));
+            }
         }
         Ok(record)
     }

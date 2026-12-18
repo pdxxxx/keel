@@ -11,7 +11,7 @@ Global flags available on every command:
 keel init [-f | --force] [--reset-config] [--no-skills] [--no-detect] [--claude]
 ```
 
-Creates `.keel/`, auto-detects verification scripts (`package.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`), upserts the `AGENTS.md` managed block (with strict paired-marker checks), and installs 5 skills (`keel-plan`, `keel-verify`, `keel-distill`, `keel-mem`, `keel-migrate`). Even with `--force`, an existing `.keel/config.yaml` is preserved unless `--reset-config` is passed.
+Creates `.keel/`, auto-detects verification scripts (`package.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`), upserts the `AGENTS.md` managed block (with strict paired-marker checks), and installs 6 skills (`keel-align`, `keel-plan`, `keel-verify`, `keel-distill`, `keel-mem`, `keel-migrate`). Even with `--force`, an existing `.keel/config.yaml` is preserved unless `--reset-config` is passed.
 
 An existing `CLAUDE.md` gets the same managed block, preserving its text and LF or CRLF line endings. Use `--claude` to create the file if it is missing.
 
@@ -31,6 +31,8 @@ keel doctor
 
 Validates `.keel/` structure and `.keel/config.yaml`, checks managed markers in `AGENTS.md` and in `CLAUDE.md` when present, confirms `git` is on `PATH`, and runs `rules check --stale`. Malformed or overlapping markers cause a nonzero exit.
 
+Repository hooks are optional. Doctor lists installed Keel reminders. It warns about linked settings and invalid JSON unrelated to Keel, such as a personal JSONC file. Invalid JSON containing `keel hook emit` or `keel-reminder` and malformed Keel registrations are errors. Hook installation, removal and `ablate` still refuse symbolic links and invalid JSON.
+
 ### Cross-repository workflows
 
 The current repository stays the base. Use repeated `--repo <name|path>` to add targets without editing configuration, or `--linked` to add the directly configured repositories. You can combine them; canonical paths are de-duplicated. Paths supplied as repository selectors are relative to the base root unless absolute.
@@ -39,6 +41,43 @@ The current repository stays the base. Use repeated `--repo <name|path>` to add 
 - `keel task create --repo` adds repository references to the task metadata and a **Linked Repositories** section to its single canonical spec. `task list --linked` (or `--repo`) reports the owner repository and root. To read a task in another repository, use `task show sdk:<id>`, or select repositories and search for a unique ID; ambiguous IDs must be qualified.
 - `keel verify --task <id>` reads the task in the base repository and adds the repositories from its metadata. Combine it with `--linked`, repeated `--repo`, and one Git filter. Every repository uses its own config and Git worktree. A multi-repo report includes `repos` and may include `skippedRepos`. Fail-fast and cancellation prevent later repositories from starting. Single-repo reports retain the original fields and add coverage information.
 - `mem search` and `mem sessions` support `--scope linked` and repeated `--repo`. Linked selection includes the base; a session that opened elsewhere can still match through structured evidence of work in a selected repository. This does not change the default all-scope search.
+
+## `keel hook`
+
+`init` and `update` leave host settings alone. Preview a reminder with `keel hook install --target codex --dry-run --json`. Remove `--dry-run` to register it. The host needs `keel` on its PATH.
+
+```sh
+keel hook install --target <host|all> [--global] [--dry-run]
+keel hook status [--target <host|all>] [--global]
+keel hook uninstall --target <host|all> [--global] [--dry-run]
+keel hook emit --host <host>
+```
+
+| Host | File | Event | Context field |
+| --- | --- | --- | --- |
+| `claude` | `.claude/settings.json` | `UserPromptSubmit` | `hookSpecificOutput.additionalContext` |
+| `codex` | `.codex/hooks.json` | `UserPromptSubmit` | `hookSpecificOutput.additionalContext` |
+| `gemini` | `.gemini/settings.json` | `BeforeAgent` | `hookSpecificOutput.additionalContext` |
+| `cursor` | `.cursor/hooks.json` | `sessionStart` | `additional_context` |
+
+For Codex, open `/hooks` to review and trust the exact command. `keel hook status` checks registration only. The Codex response includes `hookSpecificOutput.hookEventName` set to `UserPromptSubmit` so the host can attach the reminder to the turn. See the [Codex hooks reference](https://developers.openai.com/codex/hooks/).
+
+Paths are relative to a marked repository unless you pass `--global` to select your home directory. Install and uninstall refuse symbolic links and preserve other settings and hooks, although JSON formatting can change. `all` selects all four hosts. Status defaults to all and reports the file, command and granularity. Cursor receives context only at session start. The other three run per prompt.
+
+The host invokes `emit` directly, without scripts. It uses a nonempty `cwd` from stdin, then the first nonempty path in `workspace_roots` (Cursor), then the working directory. It always exits 0, including on malformed input or Git failure. It never intercepts tools. Without `.keel/config.yaml` it skips task and Git reads.
+
+Override these defaults in `.keel/config.yaml` or individual fields in `.keel/config.local.yaml`.
+
+```yaml
+hooks:
+  reminder: true
+  repoSignals: true
+  gitTimeoutMs: 200
+```
+
+`reminder` controls communication guidance. `repoSignals` lists unresolved counts for the two newest open tasks with outstanding questions, ordered by descending task ID. `+N more` counts additional tasks. Question text stays private. Up to five invariant IDs can appear for changed files.
+
+Set `gitTimeoutMs` to 0 to skip Git or to a positive deadline in milliseconds. A timeout kills the Git process group without affecting other reminders. If the final message is empty, all four hosts receive `{}`.
 
 ## `keel rules`
 
@@ -78,6 +117,11 @@ keel task unlink <id> --repo <name|path> [--repo <name|path>]...
 Task IDs preserve Unicode letters and numbers and reserve archived names. To move a task back into the active list, use `keel task reopen archive/<id>`. Status changes preserve extra metadata. For a resumable handoff, write:
 
 ```md
+## Open Questions
+
+- [ ] Which clients need the fallback?
+- [x] Keep the existing endpoint
+
 ## Acceptance Criteria
 - [ ] Schema check [gate:producer]
 - [ ] SDK round trip [gate:sdk:contract]
@@ -87,6 +131,8 @@ Task IDs preserve Unicode letters and numbers and reserve archived names. To mov
 ## Handoff
 Waiting for a Windows test machine.
 ```
+
+`## Open Questions` (also `## 待决问题`) accepts `- [ ]`, `- [x]` and `- [X]`. Fenced examples and plain bullets are ignored. `task show` and `context --task` include `openQuestions` with `text` and `resolved` when present. Unresolved items add `openQuestionsHint` to `done` without blocking it or writing the hint to metadata.
 
 `verify --task <id>` reports each marked gate's actual result; an unchecked manual item remains pending. A gate marker takes precedence over a checkbox. Unqualified gates refer to the primary repo. `--record` additionally writes the latest timestamped result to `keel-verification.json` in that task without command output or environment values. `task show` and `context --task` distinguish the current checklist from `lastVerification`. A saved run never passes a new run. `task done` changes status and reports outstanding review needs; it does not certify acceptance.
 
@@ -159,7 +205,7 @@ keel migrate cleanup [--dry-run] [--state-dir <dir>]
 keel migrate rollback [--dry-run] [--force] [--state-dir <dir>]
 ```
 
-Detects and safely retires conflicting legacy setups (Trellis across `.trellis/`, `AGENTS.md`, `CLAUDE.md`, `.agents/skills/trellis-*`, `.claude/`, `.codex/`, `.cursor/`, `.gemini/`; plus `.cursorrules`, Windsurf, Spec-Kit, BMAD) with SHA-256 external backup and conflict-safe rollback.
+Detects and safely retires conflicting legacy setups (Trellis across `.trellis/`, `AGENTS.md`, `CLAUDE.md`, `.agents/skills/trellis-*`, `.claude/`, `.codex/`, `.cursor/`, `.gemini/`; plus `.cursorrules`, Windsurf, Spec-Kit, BMAD) with SHA-256 external backup and conflict-safe rollback. Migration preserves Keel reminders in shared settings.
 
 ## `keel ablate` & `keel restore`
 
@@ -169,7 +215,7 @@ keel ablate status [--state-dir <dir>]
 keel restore [--dry-run] [--force] [--state-dir <dir>]
 ```
 
-Temporarily removes Keel surfaces into a SHA-256 verified external snapshot for A/B benchmarking and restores byte-for-byte. For `AGENTS.md` and `CLAUDE.md`, ablation removes only the Keel block and deletes the file if nothing remains.
+Temporarily removes Keel surfaces into a SHA-256 verified external snapshot for A/B benchmarking and restores byte-for-byte. For `AGENTS.md` and `CLAUDE.md`, ablation removes only the Keel block and deletes the file if nothing remains. Repository hook files join the same snapshot. Only Keel entries are stripped. Restore checks all paths for conflicts before writing. Global registrations remain untouched.
 
 ## `keel mcp`
 

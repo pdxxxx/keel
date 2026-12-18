@@ -716,13 +716,28 @@ fn tasks_round_trip_archive_filter_and_root_discovery() {
     let spec = fs::read_to_string(task_dir.join("spec.md")).unwrap();
     let show = server.data("keel_task_show", json!({"id":id}));
     assert_eq!(show["spec"], spec);
+    assert!(spec.contains("## Open Questions"));
+    assert!(show.get("openQuestions").is_none());
     assert!(spec.contains("## Acceptance Criteria\n\n- [ ]"));
+    let spec = format!("{spec}\n## Open Questions\n- [ ] Format?\n- [x] Scope\n");
+    put(&task_dir.join("spec.md"), &spec);
+    let questions = json!([{"text":"Format?","resolved":false},{"text":"Scope","resolved":true}]);
+    assert_eq!(
+        server.data("keel_task_show", json!({"id":id}))["openQuestions"],
+        questions
+    );
+    let context = server.data(
+        "keel_context",
+        json!({"task":id,"git":false,"sessionLimit":0,"hotspotLimit":0}),
+    );
+    assert_eq!(context["task"]["openQuestions"], questions);
     let next = server.data(
         "keel_task_create",
         json!({"title":"New", "slug":"long-task"}),
     );
     assert_eq!(next["id"], format!("{id}-2"));
     let done = server.data("keel_task_update", json!({"id":id,"action":"done"}));
+    assert!(done["openQuestionsHint"].as_str().unwrap().contains("1"));
     let hint = done["distillHint"].as_str().unwrap();
     assert!(hint.contains("`keel verify`") && hint.contains("`keel rules add --paths`"));
     assert!(!hint.contains("Hotspots:"));
@@ -730,6 +745,7 @@ fn tasks_round_trip_archive_filter_and_root_discovery() {
         serde_json::from_slice(&fs::read(task_dir.join("meta.json")).unwrap()).unwrap();
     assert_eq!(still_on_disk["status"], "done");
     assert!(still_on_disk.get("distillHint").is_none());
+    assert!(still_on_disk.get("openQuestionsHint").is_none());
     assert!(created.get("distillHint").is_none());
     assert!(
         server

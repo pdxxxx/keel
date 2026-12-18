@@ -62,16 +62,18 @@ pub(crate) struct RootSelection {
     pub(crate) fallback: bool,
 }
 
-fn boundaries() -> (Option<PathBuf>, Vec<PathBuf>) {
-    let normalize = |path: PathBuf| canonicalize(path).ok();
+pub(crate) fn home_dir() -> Option<PathBuf> {
     let home = if cfg!(windows) {
         std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
     } else {
         std::env::var_os("HOME")
-    }
-    .filter(|value| !value.is_empty())
-    .map(PathBuf::from)
-    .and_then(normalize);
+    };
+    home.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+fn boundaries() -> (Option<PathBuf>, Vec<PathBuf>) {
+    let normalize = |path: PathBuf| canonicalize(path).ok();
+    let home = home_dir().and_then(normalize);
     let ceilings = std::env::var_os("KEEL_CEILING_DIRS")
         .into_iter()
         .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
@@ -205,15 +207,25 @@ pub(crate) fn linked_entry(metadata: &std::fs::Metadata) -> bool {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct LinkedWritePath(String);
+
+impl std::fmt::Display for LinkedWritePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Refusing symbolic link in Keel write path: {}", self.0)
+    }
+}
+
+impl std::error::Error for LinkedWritePath {}
+
 pub(crate) fn check_write(root: &Path, target: &Path) -> anyhow::Result<()> {
     let mut current = root.to_owned();
     for part in target.strip_prefix(root)?.components() {
         current.push(part);
         match std::fs::symlink_metadata(&current) {
-            Ok(meta) if linked_entry(&meta) => anyhow::bail!(
-                "Refusing symbolic link in Keel write path: {}",
-                relative(root, &current)
-            ),
+            Ok(meta) if linked_entry(&meta) => {
+                return Err(LinkedWritePath(relative(root, &current)).into());
+            }
             Ok(meta) if current != target && !meta.is_dir() => {
                 anyhow::bail!("Not a directory: {}", relative(root, &current))
             }

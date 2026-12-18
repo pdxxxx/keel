@@ -16,7 +16,7 @@ pub(crate) struct Rule {
     pub id: String,
     file: String,
     summary: String,
-    severity: &'static str,
+    pub severity: &'static str,
     pub paths: Vec<String>,
     global: bool,
     #[serde(flatten)]
