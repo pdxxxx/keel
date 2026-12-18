@@ -1,0 +1,55 @@
+{
+  "acceptance": {
+    "complete": true,
+    "items": [
+      {
+        "criterion": {
+          "checked": true,
+          "text": "Verify version consistency, package contents, project gates, docs and a Windows release build."
+        },
+        "state": "manual"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "text": "Push main, pass CI and publish an annotated v4.1.0 tag on the tested commit."
+        },
+        "state": "manual"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "text": "Confirm all five native assets, the SHA-256 manifest and the published npm package."
+        },
+        "state": "manual"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "text": "Run an isolated public npm install and check CLI, MCP, template upgrades and hook output."
+        },
+        "state": "manual"
+      },
+      {
+        "criterion": {
+          "checked": true,
+          "text": "Upgrade the existing Windows Cargo installation and verify the active CLI, MCP and project templates."
+        },
+        "state": "manual"
+      }
+    ]
+  },
+  "coverage": "complete",
+  "executionSource": "worktree",
+  "format": "keel.verification/v1",
+  "gates": {
+    "self:clippy": "passed",
+    "self:doctor": "passed",
+    "self:npm-wrapper": "passed",
+    "self:rust-tests": "passed"
+  },
+  "passed": true,
+  "recordedAt": "2026-12-18T07:16:16.678Z",
+  "selection": "all",
+  "skippedRepos": null
+}
