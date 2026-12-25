@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.3.1 - 2026-12-25
+
+- Add conditional semantic code-search guidance to opt-in hook reminders when remote context is locally enabled. Hook emission remains read-only, network-free and fail-open; pure-local output and reminder opt-outs are unchanged.
+- Include optional semantic-search guidance in managed AGENTS/CLAUDE blocks while keeping exact literals, call sites and surrounding context suitable for local file tools.
+- Isolate hook integration tests from host user configuration and cover native payloads, configuration layers, byte-identical local output and zero network/file mutations.
+
 ## 4.3.0 - 2026-12-25
 
 - Include Git worktree identity (`isWorktree`, `commonRootHash`) in remote code and memory synchronization.

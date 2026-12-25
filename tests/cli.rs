@@ -54,6 +54,12 @@ impl Repo {
             .current_dir(&self.home)
             .env("USERPROFILE", &self.home)
             .env("HOME", &self.home)
+            .env("APPDATA", self.home.join("appdata"))
+            .env("LOCALAPPDATA", self.home.join("cache"))
+            .env("XDG_CACHE_HOME", self.home.join("cache"))
+            .env_remove("KEEL_CONTEXT_URL")
+            .env_remove("KEEL_CONTEXT_KEY")
+            .env_remove("KEEL_CONTEXT_CONFIG")
             .env("KEEL_CEILING_DIRS", self.temp.path())
             .env_remove("KEEL_MEM_DIRS")
             .env_remove("KEEL_MEM_EXCLUDE_SESSION")
@@ -255,6 +261,138 @@ fn emit_with(mut command: Command, host: &str, payload: &str) -> Value {
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).unwrap()
+}
+
+const LOCAL_HOOK_REMINDER: &str = "Lead with your judgment in the user's language. Skip pleasantries and templates. Flag faulty premises. When unclear, check code and Keel context first, then ask only about unresolved choices with recommended defaults. Sketch complex flows, architecture or tradeoffs (terminal ASCII, document Mermaid). State actual checks, results, gaps and risks.";
+const REMOTE_HOOK_REMINDER: &str = "Remote semantic code search is enabled: for conceptual, cross-file, or unfamiliar code discovery, prefer keel_code_search (pass root when needed; lexical: true + noSync: true for fast exact symbol lookup) over blind multi-round grep/glob; use rg/file reads for exact literals, call sites, or full surrounding context.";
+
+fn expected_hook(host: &str, event: &str, text: &str) -> Value {
+    match host {
+        "cursor" => json!({"additional_context":text}),
+        _ => json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":text}}),
+    }
+}
+
+#[test]
+fn pure_local_hook_output_keeps_its_exact_bytes() {
+    let repo = Repo::new();
+    for marked in [false, true] {
+        if marked { repo.put(".keel/config.yaml", "hooks: {repoSignals: false}\n"); }
+        for (host, _, event) in HOSTS {
+            let output = repo.command().args(["hook", "emit", "--host", host]).output().unwrap();
+            assert_eq!(output.status.code(), Some(0));
+            assert!(output.stderr.is_empty());
+            let expected = format!("{}\n", expected_hook(host, event, LOCAL_HOOK_REMINDER));
+            assert_eq!(output.stdout, expected.as_bytes());
+            assert!(!expected.contains("keel_code_search"));
+        }
+    }
+}
+
+#[test]
+fn enabled_remote_hook_guidance_uses_local_user_and_environment_configuration() {
+    let remote = "context: {url: 'https://example.invalid', key: fixture-private-key, enabled: true}\n";
+    let text = format!("{LOCAL_HOOK_REMINDER}\n{REMOTE_HOOK_REMINDER}");
+    for layer in ["local", "user", "custom", "env"] {
+        for marked in [false, true] {
+            if layer == "local" && !marked { continue; }
+            let repo = Repo::new();
+            if marked { repo.put(".keel/config.yaml", "hooks: {repoSignals: false}\n"); }
+            let custom = repo.home.join("context-custom.yaml");
+            match layer {
+                "local" => repo.put(".keel/config.local.yaml", remote),
+                "user" => {
+                    put(&repo.home.join(".config/keel/context.yaml"), remote);
+                    put(&repo.home.join("appdata/keel/context.yaml"), remote);
+                }
+                "custom" => put(&custom, remote),
+                _ => (),
+            }
+            for (host, _, event) in HOSTS {
+                let mut command = if marked { repo.command() } else { repo.unrooted_command(Path::new(BIN)) };
+                if layer == "env" { command.env("KEEL_CONTEXT_URL", "https://example.invalid").env("KEEL_CONTEXT_KEY", "fixture-private-key"); }
+                if layer == "custom" { command.env("KEEL_CONTEXT_CONFIG", &custom); }
+                let actual = emit_with(command, host, "{}");
+                assert_eq!(actual, expected_hook(host, event, &text), "{layer}, marked={marked}");
+                assert!(!actual.to_string().contains("fixture-private-key"));
+                assert!(!actual.to_string().contains("example.invalid"));
+            }
+        }
+    }
+}
+
+#[test]
+fn disabled_or_invalid_remote_configuration_preserves_local_hook_bytes() {
+    for remote in [
+        "context: {url: 'https://example.invalid', key: fixture-private-key, enabled: false}",
+        "context: {url: 'https://example.invalid'}",
+        "context: {url: invalid-url, key: fixture-private-key}",
+        "context: {enabled: invalid}",
+        "context: [",
+    ] {
+        for marked in [false, true] {
+            let repo = Repo::new();
+            if marked {
+                repo.put(".keel/config.yaml", "hooks: {repoSignals: false}\n");
+                repo.put(".keel/config.local.yaml", remote);
+            } else {
+                put(&repo.home.join(".config/keel/context.yaml"), remote);
+                put(&repo.home.join("appdata/keel/context.yaml"), remote);
+            }
+            for (host, _, event) in HOSTS {
+                let output = repo.command().args(["hook", "emit", "--host", host]).output().unwrap();
+                assert_eq!(output.status.code(), Some(0));
+                assert!(output.stderr.is_empty());
+                assert_eq!(output.stdout, format!("{}\n", expected_hook(host, event, LOCAL_HOOK_REMINDER)).as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn reminder_opt_out_preserves_signals_without_either_reminder() {
+    let repo = Repo::new();
+    repo.put(".keel/config.yaml", "hooks: {reminder: false, gitTimeoutMs: 0}\n");
+    repo.put(".keel/config.local.yaml", "context: {url: 'https://example.invalid', key: fixture-private-key}\n");
+    repo.put(".keel/tasks/decision/meta.json", r#"{"id":"decision","title":"Decision","status":"open"}"#);
+    repo.put(".keel/tasks/decision/spec.md", "## Open Questions\n- [ ] Pending choice\n");
+    for (host, _, event) in HOSTS {
+        assert_eq!(emit(&repo, host, "{}"), expected_hook(host, event, "Unresolved questions in open tasks: decision (1)."));
+    }
+    repo.put(".keel/config.yaml", "hooks: {reminder: false, repoSignals: false}\n");
+    for (host, _, _) in HOSTS { assert_eq!(emit(&repo, host, "{}"), json!({})); }
+}
+
+#[test]
+fn remote_hook_uses_effective_payload_root_without_writes_or_network() {
+    use std::collections::BTreeMap;
+    use std::net::TcpListener;
+    let repo = Repo::new();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    repo.put(".keel/config.yaml", "hooks: {repoSignals: false}\n");
+    repo.put(".keel/config.local.yaml", format!("context: {{url: 'http://{}', key: fixture-private-key, timeoutMs: 1, watch: true}}\n", listener.local_addr().unwrap()));
+    let disabled = repo.root.join("disabled");
+    put(&disabled.join(".keel/config.yaml"), "hooks: {repoSignals: false}\n");
+    put(&disabled.join(".keel/config.local.yaml"), "context: {enabled: false}\n");
+    let snapshot = || {
+        walkdir::WalkDir::new(repo.temp.path()).into_iter().map(|entry| {
+            let entry = entry.unwrap();
+            let content = entry.file_type().is_file().then(|| fs::read(entry.path()).unwrap());
+            (entry.path().to_owned(), content)
+        }).collect::<BTreeMap<_, _>>()
+    };
+    let before = snapshot();
+    for (host, _, event) in HOSTS {
+        let enabled = emit_with(repo.unrooted_command(Path::new(BIN)), host, &json!({"cwd":repo.root}).to_string());
+        assert_eq!(enabled, expected_hook(host, event, &format!("{LOCAL_HOOK_REMINDER}\n{REMOTE_HOOK_REMINDER}")));
+        assert_eq!(emit(&repo, host, &json!({"cwd":disabled}).to_string()), expected_hook(host, event, LOCAL_HOOK_REMINDER));
+        let mut command = repo.unrooted_command(Path::new(BIN));
+        command.env("KEEL_CONTEXT_URL", format!("http://{}", listener.local_addr().unwrap())).env("KEEL_CONTEXT_KEY", "fixture-private-key");
+        assert_eq!(emit_with(command, host, "{}"), enabled);
+    }
+    assert_eq!(snapshot(), before);
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 }
 
 #[test]

@@ -480,6 +480,11 @@ pub(crate) fn configure(
 }
 
 const REMINDER: &str = "Lead with your judgment in the user's language. Skip pleasantries and templates. Flag faulty premises. When unclear, check code and Keel context first, then ask only about unresolved choices with recommended defaults. Sketch complex flows, architecture or tradeoffs (terminal ASCII, document Mermaid). State actual checks, results, gaps and risks.";
+const CODE_CONTEXT_REMINDER: &str = "Remote semantic code search is enabled: for conceptual, cross-file, or unfamiliar code discovery, prefer keel_code_search (pass root when needed; lexical: true + noSync: true for fast exact symbol lookup) over blind multi-round grep/glob; use rg/file reads for exact literals, call sites, or full surrounding context.";
+
+fn code_context_enabled(root: &Path) -> bool {
+    crate::context_client::settings::load(root).is_ok_and(|settings| settings.enabled)
+}
 
 fn safe_id(id: &str) -> bool {
     !id.is_empty()
@@ -546,6 +551,10 @@ fn context(start: Option<&Path>, explicit: bool) -> String {
         .and_then(|path| paths::select_root(path, explicit, false).ok())
         .filter(|root| !root.fallback && root.path.join(".keel/config.yaml").is_file())
     else {
+        let fallback = start.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
+        if fallback.as_deref().is_some_and(code_context_enabled) {
+            return format!("{REMINDER}\n{CODE_CONTEXT_REMINDER}");
+        }
         return REMINDER.into();
     };
     let root = &root.path;
@@ -558,6 +567,9 @@ fn context(start: Option<&Path>, explicit: bool) -> String {
     let mut lines = Vec::new();
     if config.hooks.reminder {
         lines.push(REMINDER.to_owned());
+        if code_context_enabled(root) {
+            lines.push(CODE_CONTEXT_REMINDER.to_owned());
+        }
     }
     if config.hooks.repo_signals && errors.is_empty() {
         let mut pending = tasks::pending_questions(root)
