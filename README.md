@@ -24,7 +24,7 @@
 
 ---
 
-Keel is a single Rust binary that stores project rules, optional task specs, and check commands under `.keel/`, searches local session logs across seven tools, and exposes 15 tools over stdio MCP.
+Keel is a single Rust binary that stores project rules, optional task specs, and check commands under `.keel/`, searches local session logs across seven tools, and exposes 17 tools over stdio MCP. [Opt-in remote context](docs/remote-context.md) adds semantic retrieval with local disk hydration.
 
 Your coding tool controls sub-agents. Keel installs no hooks by default. Optional reminders run the same binary, read context and never block a turn.
 
@@ -108,7 +108,7 @@ Global flags include `-C, --root <PATH>` and `--json`. Repository writes require
 | `keel mem` | `sources`, `sessions`, `search`, `show` (`--scope project \| linked \| all`) across `.keel/`, Claude Code, Codex, OpenCode, Antigravity, Gemini, and custom dirs. |
 | `keel migrate` | `scan`, `plan`, `cleanup [--dry-run]`, `rollback` backed by SHA-256 external snapshots. |
 | `keel ablate` / `restore` | Temporarily removes Keel files, guidance blocks and repository hook entries, then restores the original bytes. |
-| `keel mcp` | Starts the stdio MCP server (15 tools, multi-repo per-call `root`, optional `--lock-root`). |
+| `keel mcp` | Starts the stdio MCP server (17 tools, multi-repo per-call `root`, optional `--lock-root`). |
 
 `keel mem search` ranks CJK and Latin tokens, identifiers, and quoted phrases. By default it returns one match per session; adjust with `--per-session`, `--since`, and `--role`. `--scope all` retains the project boost. Use `--source keel` for `.keel/` tasks and rules; unknown sources are errors. Search skips command echoes and excludes active transcripts identified by `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. Pass `--include-active` to ignore those environment variables, or repeat `--exclude-session <ID>` to exclude specific sessions. Use `keel mem show <ID>` to read the transcript.
 

@@ -1,0 +1,818 @@
+pub(crate) mod settings;
+mod watch;
+pub(crate) use watch::{Watch, WatchPool};
+
+use crate::{git, linked, mem, paths, rules};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use flate2::{Compression, write::GzEncoder};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use settings::{Settings, SyncMem};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, UNIX_EPOCH},
+};
+
+const MAX_FILE: u64 = 2 * 1024 * 1024;
+static SYNC_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn sync_lock(root: &Path) -> Arc<Mutex<()>> {
+    let mut locks = SYNC_LOCKS.lock().unwrap_or_else(|error| error.into_inner());
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    locks.entry(root.to_owned()).or_default().clone()
+}
+
+pub(crate) fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    ensure!(
+        !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+        "Remote context request cancelled"
+    );
+    Ok(())
+}
+
+pub(crate) fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub(crate) fn workspace(root: &Path) -> Result<(PathBuf, String)> {
+    let root = paths::canonicalize(root)?;
+    let mut user_roots = Vec::new();
+    if let Some(home) = paths::home_dir() {
+        user_roots.push(home.join(".config/keel"));
+        user_roots.push(home);
+    }
+    if cfg!(windows)
+        && let Some(appdata) = std::env::var_os("APPDATA")
+    {
+        user_roots.push(PathBuf::from(appdata).join("keel"));
+    }
+    ensure!(
+        !user_roots
+            .iter()
+            .any(|path| paths::canonicalize(path).is_ok_and(|path| path == root)),
+        "Remote context cannot use HOME or the user configuration directory as a repository"
+    );
+    ensure!(
+        paths::nearest_repo(&root) == Some(root.as_path()),
+        "Remote context requires a real repository marker outside HOME"
+    );
+    Ok((root.clone(), hash(paths::display(&root).as_bytes())))
+}
+
+pub(crate) fn redact(text: &str) -> String {
+    static SECRETS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)|(?i-u:\b(?:sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|AKIA[A-Z0-9]{16})\b|\bBearer[ \t]+[a-z0-9._~+/=-]+)"
+    ).expect("static secret pattern")
+    });
+    SECRETS.replace_all(text, "[REDACTED]").into_owned()
+}
+
+struct Client<'a> {
+    settings: Settings,
+    agent: ureq::Agent,
+    cancel: Option<&'a AtomicBool>,
+}
+
+#[derive(Debug)]
+struct HttpStatus {
+    status: u16,
+    invalid_base_snapshot: bool,
+}
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Remote context HTTP status {}", self.status)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+impl HttpStatus {
+    fn from_response(status: u16, response: ureq::Response) -> Self {
+        let mut bytes = Vec::new();
+        let invalid_base_snapshot = status == 400
+            && response
+                .into_reader()
+                .take(16_385)
+                .read_to_end(&mut bytes)
+                .is_ok()
+            && bytes.len() <= 16_384
+            && serde_json::from_slice::<Value>(&bytes).is_ok_and(|body| {
+                body["error"]
+                    .as_str()
+                    .or_else(|| body["error"]["code"].as_str())
+                    .or_else(|| body["code"].as_str())
+                    == Some("invalid_base_snapshot")
+            });
+        Self {
+            status,
+            invalid_base_snapshot,
+        }
+    }
+}
+
+impl<'a> Client<'a> {
+    fn new(root: &Path) -> Result<Self> {
+        Self::cancellable(root, None)
+    }
+
+    fn cancellable(root: &Path, cancel: Option<&'a AtomicBool>) -> Result<Self> {
+        check_cancel(cancel)?;
+        let settings = settings::load(root)?;
+        ensure!(
+            settings.enabled,
+            "Remote context is not configured or is disabled"
+        );
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_millis(settings.timeout_ms))
+            .redirects(0)
+            .build();
+        Ok(Self {
+            settings,
+            agent,
+            cancel,
+        })
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&Value>,
+        gzip: bool,
+    ) -> Result<Value> {
+        check_cancel(self.cancel)?;
+        let mut request = self
+            .agent
+            .request(method, &format!("{}{route}", self.settings.url))
+            .set("Authorization", &format!("Bearer {}", self.settings.key));
+        let response = if let Some(body) = body {
+            let mut bytes = serde_json::to_vec(body)?;
+            if gzip {
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(&bytes)?;
+                bytes = encoder.finish()?;
+                request = request.set("Content-Encoding", "gzip");
+            }
+            request
+                .set("Content-Type", "application/json")
+                .send_bytes(&bytes)
+        } else {
+            request.call()
+        };
+        check_cancel(self.cancel)?;
+        let response = response.map_err(|error| match error {
+            ureq::Error::Status(status, response) => {
+                anyhow::Error::new(HttpStatus::from_response(status, response))
+            }
+            _ => anyhow::anyhow!("Remote context unavailable (network or timeout)"),
+        })?;
+        ensure!(
+            (200..300).contains(&response.status()),
+            "Remote context rejected redirect"
+        );
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| anyhow::anyhow!("Cannot read remote context response"))?;
+        ensure!(
+            bytes.len() <= 8 * 1024 * 1024,
+            "Remote context response too large"
+        );
+        check_cancel(self.cancel)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid remote context response"))
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    snapshot: Option<String>,
+    files: BTreeMap<String, FileState>,
+    sessions: BTreeMap<String, mem::SyncCursor>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct FileState {
+    modified: u128,
+    size: u64,
+    hash: String,
+}
+
+fn state_path(root: &Path, key: &str, client: &Client) -> Result<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+    }
+    .filter(|path| path.is_absolute())
+    .or_else(|| paths::home_dir().map(|home| home.join(".cache")))
+    .context("No user cache directory")?;
+    let path = base
+        .join("keel/context")
+        .join(hash(
+            format!("{}\n{}", client.settings.url, client.settings.key).as_bytes(),
+        ))
+        .join(format!("{key}.json"));
+    settings::no_links(&path)?;
+    ensure!(
+        !path.starts_with(root),
+        "Remote context cache must be outside repository"
+    );
+    Ok(path)
+}
+
+fn load_state(path: &Path) -> State {
+    fs::read(path)
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(path: &Path, state: &State) -> Result<()> {
+    settings::no_links(path)?;
+    fs::create_dir_all(path.parent().context("Invalid cache path")?)?;
+    paths::write_bytes(path, &serde_json::to_vec(state)?, path.exists())
+}
+
+fn safe_file(root: &Path, path: &str) -> Result<PathBuf> {
+    ensure!(
+        !path.is_empty() && !path.contains(['\\', ':']),
+        "Unsafe remote context path"
+    );
+    let relative = Path::new(path);
+    ensure!(
+        relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_))),
+        "Unsafe remote context path"
+    );
+    let candidate = root.join(relative);
+    settings::no_links(&candidate)?;
+    let canonical = paths::canonicalize(&candidate)?;
+    ensure!(
+        canonical.starts_with(root) && canonical.is_file(),
+        "Remote context path escapes repository"
+    );
+    Ok(canonical)
+}
+
+fn scan(
+    root: &Path,
+    settings: &Settings,
+    old: &BTreeMap<String, FileState>,
+    cancel: Option<&AtomicBool>,
+) -> Result<BTreeMap<String, FileState>> {
+    let secret_files = settings::secret_files(root);
+    let mut ignores = ignore::gitignore::GitignoreBuilder::new(root);
+    for pattern in &settings.ignore {
+        ignores.add_line(None, pattern)?;
+    }
+    let ignores = ignores.build()?;
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .require_git(false)
+        .add_custom_ignore_filename(".keelignore");
+    builder.filter_entry(|entry| {
+        !matches!(
+            entry.file_name().to_str(),
+            Some(".git" | ".keel" | "node_modules" | "target")
+        )
+    });
+    let mut files = BTreeMap::new();
+    for entry in builder.build() {
+        check_cancel(cancel)?;
+        let entry = entry?;
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        if ignores
+            .matched_path_or_any_parents(entry.path(), false)
+            .is_ignore()
+        {
+            continue;
+        }
+        let path = paths::relative(root, entry.path());
+        if path
+            .split('/')
+            .any(|part| part == ".env" || part.starts_with(".env."))
+            || path.ends_with(".pem")
+            || path.ends_with(".key")
+        {
+            continue;
+        }
+        let real = safe_file(root, &path).with_context(|| format!("Cannot scan {path}"))?;
+        if secret_files.contains(&real) {
+            continue;
+        }
+        let meta = fs::metadata(&real)?;
+        if meta.len() > MAX_FILE {
+            continue;
+        }
+        let modified = meta
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        if let Some(previous) = old
+            .get(&path)
+            .filter(|previous| previous.modified == modified && previous.size == meta.len())
+        {
+            files.insert(path, previous.clone());
+            continue;
+        }
+        let bytes = bounded_read(&real)?;
+        if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+            continue;
+        }
+        files.insert(
+            path,
+            FileState {
+                modified,
+                size: bytes.len() as u64,
+                hash: hash(&bytes),
+            },
+        );
+    }
+    Ok(files)
+}
+
+fn bounded_read(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_FILE,
+        "File exceeds remote context size limit"
+    );
+    Ok(bytes)
+}
+
+pub(crate) fn sync(root: &Path, mem_only: bool, code_only: bool) -> Result<Value> {
+    sync_cancellable(root, mem_only, code_only, None)
+}
+
+pub(crate) fn sync_cancellable(
+    root: &Path,
+    mem_only: bool,
+    code_only: bool,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Value> {
+    let check_cancel = || -> Result<()> {
+        ensure!(
+            !cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)),
+            "Remote context sync cancelled"
+        );
+        Ok(())
+    };
+    check_cancel()?;
+    let (root, key) = workspace(root)?;
+    let lock = sync_lock(&root);
+    let _guard = lock
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Remote context sync already in progress"))?;
+    let client = Client::cancellable(&root, cancelled)?;
+    let cache = state_path(&root, &key, &client)?;
+    let mut state = load_state(&cache);
+    let mut report = json!({"workspaceKey": key});
+    if !mem_only {
+        let files = scan(&root, &client.settings, &state.files, cancelled)?;
+        let manifest: Vec<_> = files
+            .iter()
+            .map(|(path, file)| json!({"path": path, "blobHash": file.hash, "size": file.size}))
+            .collect();
+        check_cancel()?;
+        let mut diff = json!({
+            "workspaceKey": key, "displayName": root.file_name().unwrap_or_default().to_string_lossy(),
+            "rootPath": paths::display(&root), "baseSnapshotId": state.snapshot, "files": manifest
+        });
+        let response = match client.request("POST", "/v1/sync/diff", Some(&diff), false) {
+            Err(error)
+                if state.snapshot.is_some()
+                    && error
+                        .downcast_ref::<HttpStatus>()
+                        .is_some_and(|error| error.invalid_base_snapshot) =>
+            {
+                state.snapshot = None;
+                save_state(&cache, &state).context("Cannot clear stale snapshot state")?;
+                diff["baseSnapshotId"] = Value::Null;
+                check_cancel()?;
+                client.request("POST", "/v1/sync/diff", Some(&diff), false)?
+            }
+            response => response?,
+        };
+        let snapshot = response["snapshotId"]
+            .as_str()
+            .context("Missing snapshotId")?;
+        let missing = response["missingBlobs"]
+            .as_array()
+            .context("Missing missingBlobs")?;
+        let mut blobs = Vec::new();
+        let mut batch_size = 0;
+        for missing in missing {
+            check_cancel()?;
+            let wanted = missing.as_str().context("Invalid missing blob hash")?;
+            let (path, _) = files
+                .iter()
+                .find(|(_, file)| file.hash == wanted)
+                .context("Server requested unknown blob")?;
+            let bytes = bounded_read(&safe_file(&root, path)?)?;
+            ensure!(
+                hash(&bytes) == wanted,
+                "File changed during sync; retry catch-up"
+            );
+            batch_size += bytes.len();
+            blobs.push(json!({"blobHash": wanted, "contentBase64": STANDARD.encode(bytes)}));
+            if batch_size >= 4 * 1024 * 1024 {
+                client.request(
+                    "POST",
+                    "/v1/sync/blobs",
+                    Some(&json!({"snapshotId": snapshot, "blobs": blobs})),
+                    true,
+                )?;
+                blobs.clear();
+                batch_size = 0;
+            }
+        }
+        if !blobs.is_empty() {
+            client.request(
+                "POST",
+                "/v1/sync/blobs",
+                Some(&json!({"snapshotId": snapshot, "blobs": blobs})),
+                true,
+            )?;
+        }
+        check_cancel()?;
+        state.snapshot = Some(snapshot.to_owned());
+        state.files = files;
+        report["code"] = response;
+        save_state(&cache, &state).context("Cannot persist code sync state")?;
+    }
+    if !code_only && client.settings.sync_mem != SyncMem::Off {
+        check_cancel()?;
+        let mut cursors = state.sessions.clone();
+        let sessions = mem::sync_sessions(
+            &root,
+            client.settings.sync_mem == SyncMem::KeelOnly,
+            &mut cursors,
+        )?;
+        let mut accepted = 0_u64;
+        let mut queued = 0_u64;
+        for session in sessions {
+            for turns in session["turns"]
+                .as_array()
+                .context("Invalid local memory turns")?
+                .chunks(64)
+            {
+                check_cancel()?;
+                let mut batch = session.clone();
+                batch["turns"] = json!(turns);
+                batch["fromTurn"] = turns[0]["turnNo"].clone();
+                let response = client.request(
+                    "POST",
+                    "/v1/sync/mem",
+                    Some(&json!({
+                        "workspaceKey": key,
+                        "displayName": root.file_name().unwrap_or_default().to_string_lossy(),
+                        "rootPath": paths::display(&root), "sessions": [batch]
+                    })),
+                    true,
+                )?;
+                let count = response["acceptedTurns"]
+                    .as_u64()
+                    .context("Missing acceptedTurns")?;
+                ensure!(
+                    count == turns.len() as u64,
+                    "Remote context did not acknowledge all memory turns; cursor retained"
+                );
+                accepted += count;
+                queued += response["queuedMemJobs"].as_u64().unwrap_or_default();
+            }
+        }
+        report["mem"] = json!({"acceptedTurns":accepted,"queuedMemJobs":queued});
+        check_cancel()?;
+        state.sessions = cursors;
+        save_state(&cache, &state)?;
+    }
+    Ok(report)
+}
+
+pub(crate) fn status(root: &Path) -> Result<Value> {
+    status_cancellable(root, None)
+}
+
+pub(crate) fn status_cancellable(root: &Path, cancel: Option<&AtomicBool>) -> Result<Value> {
+    check_cancel(cancel)?;
+    let (root, key) = workspace(root)?;
+    let settings = settings::load(&root)?;
+    if !settings.enabled {
+        return Ok(
+            json!({"configured": false, "workspaceKey": key, "configSource": settings.config_source}),
+        );
+    }
+    let client = Client::cancellable(&root, cancel)?;
+    let mut response = client.request(
+        "GET",
+        &format!("/v1/status?workspaceKey={key}"),
+        None,
+        false,
+    )?;
+    ensure!(
+        response.is_object(),
+        "Invalid remote context status response"
+    );
+    response["configSource"] = json!(client.settings.config_source);
+    Ok(response)
+}
+
+#[allow(dead_code)]
+pub(crate) fn delete(root: &Path) -> Result<Value> {
+    let (root, key) = workspace(root)?;
+    Client::new(&root)?.request("DELETE", &format!("/v1/workspaces/{key}"), None, false)
+}
+
+pub(crate) struct Search<'a> {
+    pub query: &'a str,
+    pub scope: &'a str,
+    pub limit: usize,
+    pub max_chars: Option<usize>,
+    pub paths: &'a [String],
+    pub lexical: bool,
+    pub catch_up: bool,
+}
+
+pub(crate) fn search(
+    root: &Path,
+    options: linked::Options<'_>,
+    request: Search<'_>,
+) -> Result<Value> {
+    search_cancellable(root, options, request, None)
+}
+
+pub(crate) fn search_cancellable(
+    root: &Path,
+    options: linked::Options<'_>,
+    request: Search<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value> {
+    let client = Client::cancellable(root, cancel)?;
+    let selection = options.resolve(root)?;
+    let mut targets = Vec::new();
+    let mut local = BTreeMap::new();
+    let mut warnings = Vec::new();
+    for target in &selection.targets {
+        check_cancel(cancel)?;
+        let (root, key) = workspace(&target.root)?;
+        let target_client = Client::new(&root)?;
+        ensure!(
+            target_client.settings.url == client.settings.url
+                && target_client.settings.key == client.settings.key,
+            "Linked repositories must use the same context endpoint and key"
+        );
+        if request.catch_up
+            && let Err(error) = sync_cancellable(
+                &root,
+                request.scope == "mem",
+                request.scope == "code",
+                cancel,
+            )
+        {
+            warnings.push(error.to_string());
+        }
+        let state = load_state(&state_path(&root, &key, &client)?);
+        targets.push(json!({"workspaceKey": key, "snapshotId": state.snapshot}));
+        local.insert(key, root);
+    }
+    let response = client.request("POST", "/v1/retrieve", Some(&json!({
+        "targets": targets, "query": request.query, "scope": request.scope, "maxResults": request.limit,
+        "pathGlobs": (!request.paths.is_empty()).then_some(request.paths), "mode": if request.lexical { "lexical" } else { "auto" }
+    })), false)?;
+    let max_chars = request.max_chars.unwrap_or(client.settings.max_chars);
+    let mut remaining = max_chars;
+    let mut hits = Vec::new();
+    for pointer in response["hits"]
+        .as_array()
+        .context("Missing retrieve hits")?
+        .iter()
+        .take(request.limit)
+    {
+        check_cancel(cancel)?;
+        if remaining == 0 {
+            break;
+        }
+        let key = pointer["workspaceKey"]
+            .as_str()
+            .or_else(|| (local.len() == 1).then(|| local.keys().next().unwrap().as_str()))
+            .context("Missing hit workspaceKey for multi-repo response")?;
+        let root = local
+            .get(key)
+            .context("Hit belongs to an unrequested workspace")?;
+        let hydrated = hydrate(root, pointer, request.scope, remaining);
+        match hydrated {
+            Ok(mut hit) => {
+                let text = hit["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(remaining)
+                    .collect::<String>();
+                remaining -= text.chars().count();
+                hit["text"] = json!(text);
+                hits.push(hit);
+            }
+            Err(_) => warnings.push("Skipped unavailable or unsafe local hit".to_owned()),
+        }
+    }
+    let mut output = json!({"mode": response["mode"], "degradedReason": response["degradedReason"],
+        "freshness": response["freshness"], "indexingPending": response["indexingPending"], "hits": hits,
+        "warnings": warnings, "truncated": remaining == 0});
+    if let Some(timings) = response.get("timingsMs") {
+        output["timingsMs"] = timings.clone();
+    }
+    linked::note_skips(&mut output, &selection);
+    output["root"] = json!(paths::display(root));
+    output["rootFallback"] = json!(false);
+    check_cancel(cancel)?;
+    fit_budget(&mut output, max_chars)?;
+    Ok(output)
+}
+
+fn fit_budget(output: &mut Value, budget: usize) -> Result<()> {
+    loop {
+        let length = serde_json::to_string(output)?.chars().count();
+        if length <= budget {
+            return Ok(());
+        }
+        output["truncated"] = json!(true);
+        let excess = length - budget;
+        if let Some(hit) = output["hits"]
+            .as_array_mut()
+            .and_then(|hits| hits.last_mut())
+        {
+            let text = hit["text"].as_str().unwrap_or_default();
+            let count = text.chars().count();
+            if count > 0 {
+                hit["text"] = json!(
+                    text.chars()
+                        .take(count.saturating_sub(excess))
+                        .collect::<String>()
+                );
+            } else {
+                output["hits"].as_array_mut().unwrap().pop();
+            }
+        } else if output["warnings"]
+            .as_array()
+            .is_some_and(|warnings| !warnings.is_empty())
+        {
+            output["warnings"] = json!([]);
+        } else {
+            bail!("maxChars is too small for remote context response metadata");
+        }
+    }
+}
+
+fn hydrate(root: &Path, pointer: &Value, scope: &str, budget: usize) -> Result<Value> {
+    let mut hit = json!({});
+    for field in [
+        "kind",
+        "workspaceKey",
+        "path",
+        "startLine",
+        "endLine",
+        "symbol",
+        "blobHash",
+        "source",
+        "sessionKey",
+        "turn",
+        "score",
+        "reason",
+    ] {
+        if let Some(value) = pointer.get(field) {
+            hit[field] = value.clone();
+        }
+    }
+    hit["root"] = json!(paths::display(root));
+    match pointer["kind"].as_str() {
+        Some("code") if scope != "mem" => {
+            let path = pointer["path"].as_str().context("Missing path")?;
+            let bytes = bounded_read(&safe_file(root, path)?)?;
+            let text = std::str::from_utf8(&bytes)?;
+            let start = pointer["startLine"]
+                .as_u64()
+                .filter(|line| *line > 0)
+                .context("Invalid startLine")? as usize;
+            let end = pointer["endLine"].as_u64().context("Invalid endLine")? as usize;
+            ensure!(
+                end >= start && end <= text.lines().count(),
+                "Invalid line range"
+            );
+            let excerpt = text
+                .lines()
+                .skip(start - 1)
+                .take(end - start + 1)
+                .collect::<Vec<_>>()
+                .join("\n");
+            hit["text"] = json!(excerpt.chars().take(budget).collect::<String>());
+            hit["stale"] = json!(pointer["blobHash"].as_str() != Some(hash(&bytes).as_str()));
+            let matched = rules::matching(root, &[path.to_owned()], true)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|rule| {
+                    rule.severity == "invariant"
+                        && rule
+                            .lifecycle
+                            .status
+                            .as_deref()
+                            .is_none_or(|status| status == "active")
+                        && rule.lifecycle.superseded_by.is_none()
+                })
+                .map(|rule| rule.id)
+                .collect::<Vec<_>>();
+            hit["invariants"] = json!(matched);
+            hit["hotspot"] = json!(
+                git::hotspots(root, 100, usize::MAX)
+                    .iter()
+                    .any(|item| item.file == path)
+            );
+        }
+        Some("mem") if scope != "code" => {
+            let session = pointer["sessionKey"]
+                .as_str()
+                .context("Missing sessionKey")?;
+            let turn = pointer["turn"].as_u64().context("Missing turn")? as usize;
+            let detail = mem::remote_show(root, session, turn)?;
+            let detail = serde_json::to_value(detail)?;
+            ensure!(
+                detail["summary"]["id"] == session
+                    && detail["summary"]["source"] == pointer["source"],
+                "Mismatched memory reference"
+            );
+            hit["text"] = json!(
+                redact(detail["turns"][0]["text"].as_str().unwrap_or_default())
+                    .chars()
+                    .take(budget)
+                    .collect::<String>()
+            );
+            hit["reference"] = detail["summary"]["file"].clone();
+        }
+        _ => bail!("Unexpected remote hit kind"),
+    }
+    Ok(hit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redaction_preserves_prose_and_removes_multiline_keys() {
+        let text = "normal prose 中文\nBearer token-value\nsk-secret123456\nghu_12345678\nAKIA1234567890123456\n-----BEGIN RSA PRIVATE KEY-----\nsecret\n-----END RSA PRIVATE KEY-----\nend";
+        let result = redact(text);
+        assert!(result.starts_with("normal prose 中文\n"));
+        assert!(result.ends_with("\nend"));
+        assert_eq!(result.matches("[REDACTED]").count(), 5);
+        assert!(!result.contains("secret"));
+    }
+
+    #[test]
+    fn budget_counts_json_escapes_and_unicode() {
+        let mut output =
+            json!({"hits":[{"text":"中文\n\"\\".repeat(100)}],"warnings":[],"truncated":false});
+        fit_budget(&mut output, 100).unwrap();
+        assert!(serde_json::to_string(&output).unwrap().chars().count() <= 100);
+        assert_eq!(output["truncated"], true);
+        assert!(fit_budget(&mut output, 1).is_err());
+    }
+
+    #[test]
+    fn unsafe_portable_paths_are_rejected_before_reading() {
+        let directory = tempfile::tempdir().unwrap();
+        for path in [
+            "../secret",
+            "/secret",
+            "C:/secret",
+            "a/../../secret",
+            "a\\secret",
+            "a:stream",
+            "",
+        ] {
+            assert!(safe_file(directory.path(), path).is_err(), "{path}");
+        }
+    }
+}

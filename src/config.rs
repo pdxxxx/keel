@@ -257,7 +257,7 @@ fn apply_local(root: &Path, config: &mut Config, errors: &mut Vec<String>) {
         }
     };
     let mut schema = Schema::default();
-    if schema.object(&data, "config", &["repos", "verify", "memory", "hooks"]) {
+    if schema.object(&data, "config", &["repos", "verify", "memory", "hooks", "context"]) {
         schema.hooks(&data, &mut config.hooks);
         let mut names = HashSet::new();
         for (index, item) in schema.array(&data, "repos", "config").iter().enumerate() {
@@ -341,7 +341,7 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
     schema.object(
         &data,
         "config",
-        &["version", "verify", "memory", "repos", "contracts", "hooks"],
+        &["version", "verify", "memory", "repos", "contracts", "hooks", "context"],
     );
     schema.hooks(&data, &mut config.hooks);
     if data
@@ -489,6 +489,9 @@ pub(crate) fn inspect(root: &Path) -> Result<(Config, Vec<String>)> {
         });
     }
     apply_local(root, &mut config, &mut schema.errors);
+    if let Err(error) = crate::context_client::settings::load(root) {
+        schema.errors.push(error.to_string());
+    }
     Ok((config, schema.errors))
 }
 

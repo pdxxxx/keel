@@ -1,6 +1,6 @@
 # MCP Server
 
-`keel mcp` runs directly inside the single Rust `keel` binary over stdio JSON-RPC 2.0 (`protocolVersion: "2024-11-05"`), exposing **15 tools** with zero external runtime dependencies.
+`keel mcp` runs directly inside the single Rust `keel` binary over stdio JSON-RPC 2.0 (`protocolVersion: "2024-11-05"`), exposing **17 tools** with zero external runtime dependencies. Optional remote retrieval adds `keel_code_search` and `keel_code_status`, and `semantic: true` on `keel_mem_search`; see [configuration and privacy](../remote-context.md).
 
 ## Multi-repo & MCP aggregator support
 

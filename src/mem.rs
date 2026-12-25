@@ -1124,7 +1124,7 @@ fn read_document(
 ) -> Option<bool> {
     let intrinsic = matches!(doc.source, "keel" | "custom");
     let mut file = File::open(&doc.path).ok()?;
-    if doc.path.extension().is_some_and(|ext| ext == "md") {
+    if doc.source == "keel" || doc.path.extension().is_some_and(|ext| ext == "md") {
         if let Ok(Some(text)) = artifact_preview(&mut file, full_artifact) {
             visit("artifact", trim(&text), None);
         }
@@ -1338,6 +1338,124 @@ pub(crate) struct Detail {
     turns: Vec<Turn>,
     #[serde(rename = "startTurn", skip_serializing_if = "Option::is_none")]
     start_turn: Option<usize>,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(crate) struct SyncCursor {
+    pub last_synced_turn: usize,
+    pub byte_offset: u64,
+    pub modified_ms: i64,
+}
+
+fn sync_documents(root: &Path, keel_only: bool) -> Result<Vec<Document>> {
+    let mut documents = if keel_only { Vec::new() } else {
+        selected_documents(root, None, None, true)?.filter(|doc| doc.source != "keel").collect::<Vec<_>>()
+    };
+    let settings = crate::context_client::settings::load(root)?;
+    let secret_files = crate::context_client::settings::secret_files(root);
+    let mut ignores = ignore::gitignore::GitignoreBuilder::new(root);
+    for pattern in settings.ignore { ignores.add_line(None, &pattern)?; }
+    let ignores = ignores.build()?;
+    for entry in WalkDir::new(root.join(".keel")).follow_links(false).into_iter().filter_map(Result::ok) {
+        if !entry.file_type().is_file() { continue; }
+        let path = entry.path();
+        if keel_only && !path.starts_with(root.join(".keel/tasks")) && !path.starts_with(root.join(".keel/rules")) { continue; }
+        if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("config.local.yaml") || name == ".env" || name.starts_with(".env.")) || ignores.matched_path_or_any_parents(path, false).is_ignore() { continue; }
+        if path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| extension.eq_ignore_ascii_case("key") || extension.eq_ignore_ascii_case("pem")) { continue; }
+        if crate::context_client::settings::no_links(path).is_err() { continue; }
+        if crate::paths::canonicalize(path).is_ok_and(|path| secret_files.contains(&path)) { continue; }
+        let Ok(metadata) = path.metadata() else { continue };
+        if metadata.len() > 2 * 1024 * 1024 { continue; }
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        if text.contains('\0') { continue; }
+        documents.push(Document {
+            source: "keel", path: path.to_owned(), root: None, claude_dir: None,
+            modified_ms: DateTime::<Utc>::from(metadata.modified().unwrap_or(UNIX_EPOCH)).timestamp_millis(),
+        });
+    }
+    Ok(documents)
+}
+
+pub(crate) fn sync_watch_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+    Ok(locations_scoped(root, None, false)?.into_iter()
+        .filter(|(source, directory)| !matches!(*source, "keel" | "custom") && directory.is_dir())
+        .map(|(_, directory)| directory).collect())
+}
+
+fn sync_tail(doc: &Document, offset: u64, start: usize) -> Result<(Vec<Value>, usize, u64)> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(&doc.path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new(file);
+    let mut bytes = offset;
+    let mut turns = Vec::new();
+    let mut count = start;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 || !line.ends_with(b"\n") { break; }
+        bytes += read as u64;
+        if let Ok(text) = std::str::from_utf8(&line) {
+            json_turn(doc.source, trim(text), &mut |role, text, timestamp| {
+                count += 1;
+                turns.push(json!({"turnNo":count,"role":role,"text":crate::context_client::redact(text),"timestamp":timestamp}));
+            });
+        }
+    }
+    Ok((turns, count, bytes))
+}
+
+pub(crate) fn remote_show(root: &Path, session: &str, turn: usize) -> Result<Detail> {
+    let scope = MemoryScope { restricted: true, include_worktrees: false, locked_root: Some(root) };
+    let roots = attribution_roots(root, None, None, scope);
+    anyhow::ensure!(turn > 0, "Invalid memory turn");
+    for doc in sync_documents(root, false)? {
+        if doc.id() == session && doc.source != "custom" {
+            crate::context_client::settings::no_links(&doc.path)?;
+            let result = detail(root, &doc, &roots, &mut aliases::Cache::new(), true, turn - 1..turn, false)
+                .ok_or_else(|| anyhow::anyhow!("Unavailable project memory reference"))?;
+            anyhow::ensure!(result.turns.len() == 1, "Memory turn is outside this session");
+            return Ok(result);
+        }
+    }
+    bail!("Unavailable project memory reference")
+}
+
+pub(crate) fn sync_sessions(
+    root: &Path,
+    keel_only: bool,
+    cursors: &mut std::collections::BTreeMap<String, SyncCursor>,
+) -> Result<Vec<Value>> {
+    let scope = MemoryScope { restricted: true, include_worktrees: false, locked_root: Some(root) };
+    let roots = attribution_roots(root, None, None, scope);
+    let mut cache = aliases::Cache::new();
+    let mut result = Vec::new();
+    for doc in sync_documents(root, keel_only)? {
+        if doc.source == "custom" { continue; }
+        if crate::context_client::settings::no_links(&doc.path).is_err() { continue; }
+        let Ok(metadata) = doc.path.metadata() else { continue };
+        let id = doc.id();
+        let previous = cursors.get(&id).cloned().unwrap_or_default();
+        if previous.byte_offset == metadata.len() && previous.modified_ms == doc.modified_ms { continue; }
+        let start = if metadata.len() > previous.byte_offset && doc.source != "keel" { previous.last_synced_turn } else { 0 };
+        let Some(detail) = detail(root, &doc, &roots, &mut cache, true, start..usize::MAX, false) else { continue };
+        let mut turns: Vec<_> = detail.turns.iter().enumerate().map(|(index, turn)| json!({
+            "turnNo": start + index + 1, "role": turn.role,
+            "text": crate::context_client::redact(&turn.text), "timestamp": turn.timestamp
+        })).collect();
+        let mut count = detail.summary.turn_count;
+        let mut offset = metadata.len();
+        if doc.source != "keel" && doc.path.extension().is_some_and(|extension| extension == "jsonl") {
+            (turns, count, offset) = sync_tail(&doc, if start == 0 { 0 } else { previous.byte_offset }, start)?;
+        }
+        if !turns.is_empty() {
+            result.push(json!({"source": doc.source, "sessionKey": id,
+                "title": crate::context_client::redact(&detail.summary.title), "fromTurn": start + 1, "turns": turns}));
+        }
+        cursors.insert(id, SyncCursor { last_synced_turn: count, byte_offset: offset, modified_ms: doc.modified_ms });
+    }
+    Ok(result)
 }
 
 fn detail(

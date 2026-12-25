@@ -1,7 +1,7 @@
 use crate::config::Jobs;
 pub use crate::mcp_root::McpRoots;
 use crate::paths::{self, RootSelection, trim};
-use crate::{context, git, linked, mem, repos, rules, tasks, verify};
+use crate::{context, context_client, git, linked, mem, repos, rules, tasks, verify};
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -66,6 +66,8 @@ fn tools(policy: &str) -> Value {
             "linked": include_linked, "repos": repos, "task": {"type":"string"}
         }), &[]),
         tool("keel_mem_search", "Search across local AI coding transcripts and repository Keel task/rule artifacts.", json!({
+            "semantic": {"type":"boolean","default":false},
+            "noSync": {"type":"boolean","default":false,"description":"Skip pre-query synchronization and use the cached snapshot."},
             "query": {"type":"string"}, "source": source, "limit": {"type": "number"}, "scope": scope, "repos": repos, "includeWorktrees": include_worktrees,
             "since": {"type":"string"}, "role": {"type":"string","enum":["user","assistant","artifact"]}, "perSession": {"type":"integer","minimum":1,"default":1},
             "intent":{"type":"string","enum":["history","current"],"default":"history"},
@@ -92,7 +94,14 @@ fn tools(policy: &str) -> Value {
             "paths":{"type":"array","items":{"type":"string","minLength":1}}, "task":{"type":"string"},
             "sessionLimit":{"type":"integer","minimum":0,"default":5},
             "hotspotLimit":{"type":"integer","minimum":0,"default":5}
-        }), &[])
+        }), &[]),
+        tool("keel_code_search", "Search opt-in remote context and hydrate code from local disk.", json!({
+            "noSync": {"type":"boolean","default":false,"description":"Skip pre-query synchronization and use the cached snapshot."},
+            "query":{"type":"string"}, "limit":{"type":"integer","minimum":0,"default":8},
+            "maxChars":{"type":"integer","minimum":0}, "includeLinked":include_linked, "repos":repos,
+            "paths":{"type":"array","items":{"type":"string"}}, "lexical":{"type":"boolean"}
+        }), &["query"]),
+        tool("keel_code_status", "Read opt-in remote context indexing status.", json!({}), &[])
     ]})
 }
 
@@ -350,6 +359,13 @@ fn call(
             .map_or(default, |n| n as usize)
     };
     match name {
+        "keel_code_search" => payload(context_client::search_cancellable(root, options(args["includeLinked"] == true), context_client::Search {
+            query: required(args, "query")?, scope: "code", limit: count_arg(args, "limit", 8)?,
+            max_chars: args.get("maxChars").map(|_| count_arg(args, "maxChars", 12000)).transpose()?,
+            paths: &strings(args, "paths").into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            lexical: args["lexical"] == true, catch_up: !bool_arg(args, "noSync", false)?,
+        }, cancel)?, false),
+        "keel_code_status" => payload(context_client::status_cancellable(root, cancel)?, false),
         "keel_rules_list" => payload(rules::list(root)?, false),
         "keel_rules_match" => {
             let values = strings(args, "paths")
@@ -486,6 +502,20 @@ fn call(
             };
             let query = required(args, "query")?;
             let options = options(scope == "linked" || !repo_refs.is_empty());
+            if args["semantic"] == true {
+                match context_client::search_cancellable(root, options, context_client::Search {
+                    query, scope: "mem", limit: limit(args, 15), max_chars: None, paths: &[], lexical: false, catch_up: !bool_arg(args, "noSync", false)?,
+                }, cancel) {
+                    Ok(result) => return payload(result, false),
+                    Err(error) => {
+                        context_client::check_cancel(cancel)?;
+                        let selection = options.resolve(root)?;
+                        let targets = if options.requested() { selection.targets.iter().map(|target| target.root.clone()).collect::<Vec<_>>() } else { Vec::new() };
+                        let rows = mem::search_with_scope(root, &targets, query, filters, memory_scope()?)?;
+                        return payload(json!({"mode":"local", "degradedReason":error.to_string(), "items":rows}), false);
+                    }
+                }
+            }
             if options.requested() {
                 let targets = options.resolve(root)?;
                 let roots = targets
@@ -616,6 +646,7 @@ fn handle_request(
     roots: &mut McpRoots,
     request: &Value,
     cancel: Option<&AtomicBool>,
+    watch_roots: Option<&mpsc::Sender<std::path::PathBuf>>,
 ) -> Option<Value> {
     let id = &request["id"];
     let Some(method) = request["method"].as_str() else {
@@ -669,6 +700,7 @@ fn handle_request(
                                 | "keel_verify"
                                 | "keel_mem_search"
                                 | "keel_mem_sessions"
+                                | "keel_code_search"
                                 | "keel_context"
                         )
                         && args.get("task").is_none()
@@ -699,13 +731,18 @@ fn handle_request(
                     Ok((selected, None))
                 };
                 match resolve_call() {
-                    Ok((selection, rebased)) => rooted_call(
+                    Ok((selection, rebased)) => {
+                        if !selection.fallback && validate_arguments(name, args).is_ok()
+                            && let Some(watch_roots) = watch_roots {
+                            let _ = watch_roots.send(selection.path.clone());
+                        }
+                        rooted_call(
                         roots,
                         &selection,
                         name,
                         rebased.as_ref().unwrap_or(args),
                         cancel,
-                    ),
+                    )},
                     Err(err) => {
                         let mut result = text(err.to_string(), true);
                         result["_meta"] = json!({"root": null});
@@ -724,6 +761,11 @@ type CancelFlags = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 struct Frame {
     value: Value,
     cancellation: Option<(String, Arc<AtomicBool>)>,
+}
+
+fn remote_call(value: &Value) -> bool {
+    value["method"] == "tools/call" && (matches!(value["params"]["name"].as_str(), Some("keel_code_search" | "keel_code_status"))
+        || (value["params"]["name"] == "keel_mem_search" && value["params"]["arguments"]["semantic"] == true))
 }
 
 fn feed(
@@ -765,7 +807,7 @@ fn feed(
             continue;
         }
         let cancellation = (value["method"] == "tools/call"
-            && value["params"]["name"] == "keel_verify"
+            && (value["params"]["name"] == "keel_verify" || remote_call(&value))
             && (value["id"].is_number() || value["id"].is_string()))
         .then(|| {
             let id = value["id"].to_string();
@@ -794,11 +836,60 @@ fn write_frame(output: &mut impl Write, frame: &Value) -> io::Result<()> {
     output.flush()
 }
 
-// Only verification runs off the event loop. A single worker bounds execution;
-// ordinary reads and root notifications still use the session's live state.
 struct ActiveVerification {
     job: Option<std::thread::JoinHandle<Option<Value>>>,
     cancellation: Option<(String, Arc<AtomicBool>)>,
+}
+
+const MAX_REMOTE_JOBS: usize = 4;
+
+#[derive(Default)]
+struct RemoteJobs {
+    active: Vec<ActiveVerification>,
+    queued: std::collections::VecDeque<(Frame, McpRoots)>,
+}
+
+impl RemoteJobs {
+    fn stop(&self) {
+        for work in &self.active {
+            if let Some((_, flag)) = &work.cancellation { flag.store(true, Ordering::Relaxed); }
+        }
+        for (frame, _) in &self.queued {
+            if let Some((_, flag)) = &frame.cancellation { flag.store(true, Ordering::Relaxed); }
+        }
+    }
+
+    fn poll(&mut self, flags: &CancelFlags, output: &mut impl Write, watch_roots: &mpsc::Sender<std::path::PathBuf>, eof: bool) -> io::Result<()> {
+        let mut index = 0;
+        while index < self.active.len() {
+            if !self.active[index].job.as_ref().unwrap().is_finished() { index += 1; continue; }
+            let mut work = self.active.swap_remove(index);
+            let response = work.job.take().unwrap().join().map_err(|_| io::Error::other("Remote context worker failed"))?;
+            let cancelled = work.cancellation.as_ref().is_some_and(|(_, flag)| flag.load(Ordering::Relaxed));
+            forget_request(flags, work.cancellation.take());
+            if !cancelled && !eof && let Some(response) = response { write_frame(output, &response)?; }
+        }
+        while self.active.len() < MAX_REMOTE_JOBS {
+            let Some((frame, mut roots)) = self.queued.pop_front() else { break };
+            if eof || frame.cancellation.as_ref().is_some_and(|(_, flag)| flag.load(Ordering::Relaxed)) {
+                forget_request(flags, frame.cancellation);
+                continue;
+            }
+            let Frame { value, cancellation } = frame;
+            let cancel = cancellation.as_ref().map(|(_, flag)| flag.clone());
+            let touched = watch_roots.clone();
+            let job = std::thread::Builder::new().name("keel-remote-context".into()).spawn(move || {
+                if context_client::check_cancel(cancel.as_deref()).is_err() { return None; }
+                handle_request(&mut roots, &value, cancel.as_deref(), Some(&touched))
+            })?;
+            self.active.push(ActiveVerification { job: Some(job), cancellation });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RemoteJobs {
+    fn drop(&mut self) { self.stop(); }
 }
 
 impl Drop for ActiveVerification {
@@ -829,6 +920,10 @@ pub fn serve_session(
     input: impl BufRead + Send + 'static,
     mut output: impl Write,
 ) -> io::Result<()> {
+    let mut watchers = context_client::WatchPool::default();
+    let mut watched_root = None;
+    let (watch_tx, watch_rx) = mpsc::channel::<std::path::PathBuf>();
+    let mut remote = RemoteJobs::default();
     // The reader must keep reaching cancellation notifications while a tool
     // runs; backpressure here would block cancellation behind queued requests.
     let (tx, rx) = mpsc::channel();
@@ -845,6 +940,16 @@ pub fn serve_session(
     let mut eof = false;
     loop {
         verify::check_interrupted()?;
+        watchers.reap();
+        for root in watch_rx.try_iter() { if !eof { watchers.touch(&root, roots.locked_root()); } }
+        remote.poll(&flags, &mut output, &watch_tx, eof)?;
+        if !eof && let Ok(selected) = roots.for_call("keel_code_status", None, &[])
+            && !selected.fallback
+            && watched_root.as_ref() != Some(&selected.path)
+        {
+            watched_root = Some(selected.path.clone());
+            watchers.touch(&selected.path, roots.locked_root());
+        }
         if active
             .as_ref()
             .is_some_and(|work| eof || work.job.as_ref().unwrap().is_finished())
@@ -882,6 +987,8 @@ pub fn serve_session(
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     eof = true;
+                    remote.stop();
+                    watchers.stop();
                     continue;
                 }
             }
@@ -890,6 +997,10 @@ pub fn serve_session(
         let tool = (frame.value["method"] == "tools/call")
             .then(|| frame.value["params"]["name"].as_str())
             .flatten();
+        if remote_call(&frame.value) {
+            remote.queued.push_back((frame, snapshot.unwrap_or_else(|| roots.clone())));
+            continue;
+        }
         if active.is_some()
             && matches!(
                 tool,
@@ -906,9 +1017,10 @@ pub fn serve_session(
                 cancellation,
             } = frame;
             let cancel = cancellation.as_ref().map(|(_, flag)| flag.clone());
+            let touched = watch_tx.clone();
             let job = std::thread::Builder::new()
                 .name("keel-verify".into())
-                .spawn(move || handle_request(&mut snapshot, &value, cancel.as_deref()))?;
+                .spawn(move || handle_request(&mut snapshot, &value, cancel.as_deref(), Some(&touched)))?;
             active = Some(ActiveVerification {
                 job: Some(job),
                 cancellation,
@@ -941,6 +1053,7 @@ pub fn serve_session(
             snapshot.as_mut().unwrap_or(&mut roots),
             &value,
             cancellation.as_ref().map(|(_, flag)| flag.as_ref()),
+            Some(&watch_tx),
         ) {
             verify::check_interrupted()?;
             write_frame(&mut output, &response)?;

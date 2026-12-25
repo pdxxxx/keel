@@ -1,0 +1,521 @@
+use flate2::read::GzDecoder;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_keel");
+
+struct Request {
+    route: String,
+    body: Value,
+    release: mpsc::Sender<()>,
+}
+struct Http {
+    url: String,
+    requests: mpsc::Receiver<Request>,
+    stopped: Arc<AtomicBool>,
+    job: Option<thread::JoinHandle<()>>,
+}
+
+impl Http {
+    fn new(hold: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sent, requests) = mpsc::channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        let job = thread::spawn(move || {
+            let mut jobs = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                let sent = sent.clone();
+                let stop = stop.clone();
+                jobs.push(thread::spawn(move || {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut headers = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 { return; }
+                        if line == "\r\n" { break; }
+                        headers.push_str(&line);
+                    }
+                    let route = headers.split_whitespace().nth(1).unwrap().to_owned();
+                    let lower = headers.to_ascii_lowercase();
+                    let length = lower.lines().find_map(|line| line.strip_prefix("content-length: ")).map(|length| length.trim().parse::<usize>().unwrap()).unwrap_or(0);
+                    let mut bytes = vec![0; length];
+                    reader.read_exact(&mut bytes).unwrap();
+                    if lower.contains("content-encoding: gzip") {
+                        let mut raw = Vec::new();
+                        GzDecoder::new(bytes.as_slice()).read_to_end(&mut raw).unwrap(); bytes = raw;
+                    }
+                    let body: Value = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
+                    let (release, released) = mpsc::channel();
+                    sent.send(Request { route: route.clone(), body: body.clone(), release }).unwrap();
+                    if route.starts_with(hold) && !hold.is_empty() {
+                        while !stop.load(Ordering::Relaxed) {
+                            match released.recv_timeout(Duration::from_millis(10)) {
+                                Ok(()) => break,
+                                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    let response = match route.as_str() {
+                        "/v1/sync/diff" => json!({"workspaceId":"workspace", "snapshotId":"snapshot", "missingBlobs":[], "status":"ready"}),
+                        "/v1/sync/mem" => json!({"acceptedTurns":body["sessions"].as_array().unwrap().iter().map(|session|session["turns"].as_array().unwrap().len()).sum::<usize>(),"queuedMemJobs":0}),
+                        "/v1/retrieve" => json!({"mode":"lexical","freshness":"current","indexingPending":false,"hits":[]}),
+                        _ => json!({"status":"ready"}),
+                    }.to_string();
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response);
+                }));
+            }
+            for job in jobs {
+                job.join().unwrap();
+            }
+        });
+        Self {
+            url,
+            requests,
+            stopped,
+            job: Some(job),
+        }
+    }
+
+    fn next(&self) -> Request {
+        self.requests
+            .recv_timeout(Duration::from_secs(5))
+            .expect("missing HTTP request")
+    }
+}
+
+impl Drop for Http {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        let _ = self.job.take().unwrap().join();
+    }
+}
+
+struct Fixture {
+    temp: tempfile::TempDir,
+    home: PathBuf,
+    cwd: PathBuf,
+}
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let cwd = temp.path().join("unmarked-hub");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&cwd).unwrap();
+        Self { temp, home, cwd }
+    }
+    fn repo(&self, name: &str, http: &Http, watch: bool) -> PathBuf {
+        let root = self.temp.path().join(name);
+        fs::create_dir_all(root.join(".keel/rules")).unwrap();
+        fs::write(root.join(".keel/config.yaml"), "version: 1\n").unwrap();
+        fs::write(root.join(".keel/config.local.yaml"), format!("context: {{url: '{}', key: test-key, watch: {watch}, syncMem: off, timeoutMs: 1800}}\n", http.url)).unwrap();
+        fs::write(root.join("file.rs"), "initial\n").unwrap();
+        root
+    }
+    fn hub(&self, locked: Option<&Path>) -> Hub {
+        let mut command = Command::new(BIN);
+        command.current_dir(&self.cwd).arg("mcp");
+        if let Some(root) = locked {
+            command.arg("--root").arg(root).arg("--lock-root");
+        }
+        command
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("APPDATA", self.home.join("appdata"))
+            .env("LOCALAPPDATA", self.home.join("cache"))
+            .env("XDG_CACHE_HOME", self.home.join("cache"))
+            .env("KEEL_CEILING_DIRS", self.temp.path());
+        for name in [
+            "KEEL_CONTEXT_URL",
+            "KEEL_CONTEXT_KEY",
+            "KEEL_CONTEXT_CONFIG",
+            "KEEL_MEM_DIRS",
+        ] {
+            command.env_remove(name);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let output = child.stdout.take().unwrap();
+        let (sent, received) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let Ok(line) = line else { break };
+                if sent
+                    .send(serde_json::from_str::<Value>(&line).unwrap())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Hub {
+            child,
+            input,
+            received,
+            reader: Some(reader),
+        }
+    }
+}
+
+struct Hub {
+    child: Child,
+    input: Option<ChildStdin>,
+    received: mpsc::Receiver<Value>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+impl Hub {
+    fn send(&mut self, value: Value) {
+        writeln!(self.input.as_mut().unwrap(), "{value}").unwrap();
+        self.input.as_mut().unwrap().flush().unwrap();
+    }
+    fn call(&mut self, id: u64, name: &str, args: Value) {
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}));
+    }
+    fn response(&self) -> Value {
+        self.received
+            .recv_timeout(Duration::from_secs(3))
+            .expect("MCP response blocked")
+    }
+    fn finish(&mut self) {
+        self.input.take();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "MCP shutdown timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+impl Drop for Hub {
+    fn drop(&mut self) {
+        self.input.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.reader.take().unwrap().join();
+    }
+}
+fn success(response: &Value) -> Value {
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn held_remote_search_does_not_block_ping_rules_or_local_memory() {
+    let http = Http::new("/v1/retrieve");
+    let fixture = Fixture::new();
+    let root = fixture.repo("repo", &http, false);
+    let mut hub = fixture.hub(None);
+    hub.call(
+        1,
+        "keel_code_search",
+        json!({"root":root,"query":"hold","noSync":true}),
+    );
+    let held = http.next();
+    assert_eq!(held.route, "/v1/retrieve");
+    hub.send(json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+    hub.call(3, "keel_rules_list", json!({"root":root}));
+    hub.call(
+        4,
+        "keel_mem_search",
+        json!({"root":root,"query":"local","source":"keel"}),
+    );
+    for expected in [2, 3, 4] {
+        assert_eq!(hub.response()["id"], expected);
+    }
+    hub.call(
+        5,
+        "keel_context",
+        json!({"root":root,"sessionLimit":0,"hotspotLimit":0}),
+    );
+    let context = hub.response();
+    assert_eq!(context["id"], 5);
+    success(&context);
+    hub.call(6, "keel_task_list", json!({"root":root}));
+    let tasks = hub.response();
+    assert_eq!(tasks["id"], 6);
+    success(&tasks);
+    held.release.send(()).unwrap();
+    let response = hub.response();
+    assert_eq!(response["id"], 1);
+    success(&response);
+    hub.finish();
+}
+
+#[test]
+fn different_repositories_sync_concurrently_but_same_root_skips() {
+    let http = Http::new("/v1/sync/diff");
+    let fixture = Fixture::new();
+    let first = fixture.repo("first", &http, false);
+    let second = fixture.repo("second", &http, false);
+    let mut hub = fixture.hub(None);
+    hub.call(1, "keel_code_search", json!({"root":first,"query":"first"}));
+    let held_first = http.next();
+    assert_eq!(held_first.route, "/v1/sync/diff");
+    hub.call(
+        2,
+        "keel_code_search",
+        json!({"root":second,"query":"second"}),
+    );
+    let held_second = http.next();
+    assert_eq!(held_second.route, "/v1/sync/diff");
+    assert_ne!(
+        held_first.body["workspaceKey"],
+        held_second.body["workspaceKey"]
+    );
+    hub.call(
+        3,
+        "keel_code_search",
+        json!({"root":first.join(".keel"),"query":"same"}),
+    );
+    let same = hub.response();
+    assert_eq!(same["id"], 3);
+    assert!(
+        success(&same)["warnings"]
+            .to_string()
+            .contains("sync already in progress")
+    );
+    held_first.release.send(()).unwrap();
+    held_second.release.send(()).unwrap();
+    let responses = [hub.response(), hub.response()];
+    for response in responses {
+        assert!(
+            success(&response)["warnings"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    hub.finish();
+}
+
+#[test]
+fn remote_pool_limits_inflight_jobs_and_cancels_queued_work() {
+    let http = Http::new("/v1/");
+    let fixture = Fixture::new();
+    let root = fixture.repo("repo", &http, false);
+    let mut hub = fixture.hub(None);
+    for (id, name, semantic) in [
+        (1, "keel_code_search", false),
+        (2, "keel_code_status", false),
+        (3, "keel_mem_search", true),
+        (4, "keel_code_search", false),
+    ] {
+        let args = if name == "keel_code_status" {
+            json!({"root":root})
+        } else if semantic {
+            json!({"root":root,"query":"held","semantic":true,"noSync":true})
+        } else {
+            json!({"root":root,"query":"held","noSync":true})
+        };
+        hub.call(id, name, args);
+    }
+    let held = [http.next(), http.next(), http.next(), http.next()];
+    hub.call(
+        5,
+        "keel_code_search",
+        json!({"root":root,"query":"cancel queued","noSync":true}),
+    );
+    hub.call(
+        6,
+        "keel_code_search",
+        json!({"root":root,"query":"queued","noSync":true}),
+    );
+    hub.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}));
+    hub.send(json!({"jsonrpc":"2.0","id":9,"method":"ping"}));
+    assert_eq!(hub.response()["id"], 9);
+    assert!(
+        http.requests
+            .recv_timeout(Duration::from_millis(150))
+            .is_err()
+    );
+    for request in held {
+        request.release.send(()).unwrap();
+    }
+    let queued = http.next();
+    assert_eq!(queued.body["query"], "queued");
+    queued.release.send(()).unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        let response = hub.response();
+        success(&response);
+        ids.push(response["id"].as_u64().unwrap());
+    }
+    ids.sort();
+    assert_eq!(ids, vec![1, 2, 3, 4, 6]);
+    hub.finish();
+}
+
+#[test]
+fn cancellation_stops_sync_followups_and_does_not_poison_reused_id() {
+    let http = Http::new("/v1/sync/diff");
+    let fixture = Fixture::new();
+    let root = fixture.repo("repo", &http, false);
+    let mut hub = fixture.hub(None);
+    hub.call(1, "keel_code_search", json!({"root":root,"query":"cancel"}));
+    let held = http.next();
+    hub.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}));
+    hub.send(json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+    assert_eq!(hub.response()["id"], 2);
+    held.release.send(()).unwrap();
+    assert!(
+        hub.received
+            .recv_timeout(Duration::from_millis(200))
+            .is_err()
+    );
+    assert!(http.requests.try_recv().is_err());
+    hub.call(1, "keel_code_status", json!({"root":root}));
+    success(&hub.response());
+    assert!(http.next().route.starts_with("/v1/status"));
+    hub.finish();
+}
+
+#[test]
+fn eof_cancels_held_and_queued_remote_requests_with_bounded_exit() {
+    let http = Http::new("/v1/retrieve");
+    let fixture = Fixture::new();
+    let root = fixture.repo("repo", &http, false);
+    let mut hub = fixture.hub(None);
+    for id in 1..=5 {
+        hub.call(
+            id,
+            "keel_code_search",
+            json!({"root":root,"query":"held","noSync":true}),
+        );
+    }
+    let _held = [http.next(), http.next(), http.next(), http.next()];
+    hub.finish();
+    assert!(hub.received.try_iter().next().is_none());
+    assert!(http.requests.try_recv().is_err());
+}
+
+#[test]
+fn homeless_hub_attaches_per_call_watcher_and_preserves_lock_boundaries() {
+    let http = Http::new("");
+    let fixture = Fixture::new();
+    let root = fixture.repo("repo", &http, true);
+    let outside = fixture.repo("outside", &http, false);
+    let mut hub = fixture.hub(None);
+    hub.call(1, "keel_rules_list", json!({"root":root}));
+    success(&hub.response());
+    let initial = http.next();
+    assert_eq!(initial.route, "/v1/sync/diff");
+    fs::write(root.join("file.rs"), "edited\n").unwrap();
+    let wanted = format!("{:x}", Sha256::digest(b"edited\n"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let request = http.next();
+        if request.route == "/v1/sync/diff"
+            && request.body["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|file| file["blobHash"] == wanted)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+    hub.finish();
+    let mut locked = fixture.hub(Some(&root));
+    locked.call(
+        2,
+        "keel_code_search",
+        json!({"root":outside,"query":"blocked","noSync":true}),
+    );
+    assert_eq!(locked.response()["result"]["isError"], true);
+    locked.call(3, "keel_rules_list", json!({"root":outside}));
+    assert_eq!(locked.response()["result"]["isError"], true);
+    locked.finish();
+    assert!(http.requests.try_iter().all(|request| {
+        request.body["rootPath"]
+            .as_str()
+            .is_none_or(|path| !path.ends_with("outside"))
+    }));
+}
+
+#[test]
+fn eof_stops_an_inflight_dynamic_watcher() {
+    let http = Http::new("/v1/sync/diff");
+    let fixture = Fixture::new();
+    let root = fixture.repo("repo", &http, true);
+    let mut hub = fixture.hub(None);
+    hub.call(1, "keel_rules_list", json!({"root":root}));
+    success(&hub.response());
+    let _held = http.next();
+    hub.finish();
+    assert!(http.requests.try_recv().is_err());
+}
+
+#[test]
+fn cancelled_status_and_semantic_memory_do_not_emit_stale_responses() {
+    let http = Http::new("/v1/");
+    let fixture = Fixture::new();
+    let root = fixture.repo("repo", &http, false);
+    let mut hub = fixture.hub(Some(&root));
+    hub.call(1, "keel_code_status", json!({"root":root}));
+    hub.call(
+        2,
+        "keel_mem_search",
+        json!({"root":root,"semantic":true,"query":"held","noSync":true}),
+    );
+    let held = [http.next(), http.next()];
+    for id in [1, 2] {
+        hub.send(
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}}),
+        );
+    }
+    hub.send(json!({"jsonrpc":"2.0","id":3,"method":"ping"}));
+    assert_eq!(hub.response()["id"], 3);
+    for request in held {
+        request.release.send(()).unwrap();
+    }
+    assert!(
+        hub.received
+            .recv_timeout(Duration::from_millis(200))
+            .is_err()
+    );
+    hub.call(
+        4,
+        "keel_mem_search",
+        json!({"root":root,"semantic":true,"scope":"all","query":"blocked","noSync":true}),
+    );
+    assert_eq!(hub.response()["result"]["isError"], true);
+    assert!(http.requests.try_recv().is_err());
+    hub.finish();
+}

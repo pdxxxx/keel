@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.2.0 - 2026-12-25
+
+- Opt into remote semantic context with `keel code search|status`, `keel index sync|watch`, and `keel mem search --semantic`. Use `--no-sync` for immediate cached-snapshot queries; remote requests default to a 60-second timeout.
+- Merge environment, repository-local, user-default and non-secret shared configuration. Guard secrets and symbolic links; status reports configuration origins without credentials.
+- Serve 17 MCP tools, including `keel_code_search` and `keel_code_status`. Shared hubs get four cancellable remote workers, an eight-root LRU watcher pool and per-repository sync locks while local requests remain responsive.
+- Hydrate results from local files with blob-hash stale checks, active invariant IDs, Git hotspots and character budgets. Sync attributed, redacted memory incrementally and fall back to local memory search when remote retrieval is unavailable.
+
 ## 4.1.0 - 2026-12-18
 
 - Use `keel-align` to clarify ambiguous requests before editing. The six bundled skills and managed guidance work without hooks.

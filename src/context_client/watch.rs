@@ -1,0 +1,245 @@
+use super::{settings, sync_cancellable, workspace};
+use anyhow::Result;
+use notify::{RecursiveMode, Watcher};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(crate) struct Watch {
+    stop: mpsc::Sender<()>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    job: Option<thread::JoinHandle<()>>,
+}
+
+const MAX_WATCHERS: usize = 8;
+
+#[derive(Default)]
+pub(crate) struct WatchPool {
+    active: VecDeque<(PathBuf, Watch)>,
+    retired: Vec<Watch>,
+    pending: VecDeque<PathBuf>,
+}
+
+impl WatchPool {
+    pub(crate) fn touch(&mut self, root: &Path, locked: Option<&Path>) {
+        let Ok((root, _)) = workspace(root) else {
+            return;
+        };
+        if locked.is_some_and(|locked| !root.starts_with(locked)) {
+            return;
+        }
+        if let Some(index) = self.active.iter().position(|(path, _)| path == &root) {
+            let entry = self.active.remove(index).unwrap();
+            self.active.push_back(entry);
+            return;
+        }
+        self.pending.retain(|path| path != &root);
+        self.pending.push_back(root);
+        if self.pending.len() > MAX_WATCHERS {
+            self.pending.pop_front();
+        }
+        self.reap();
+    }
+
+    pub(crate) fn reap(&mut self) {
+        self.retired.retain(|watch| !watch.finished());
+        while self.retired.len() < MAX_WATCHERS {
+            let Some(root) = self.pending.pop_front() else {
+                break;
+            };
+            let Ok(watch) = Watch::start(&root) else {
+                continue;
+            };
+            if self.active.len() == MAX_WATCHERS {
+                let (_, oldest) = self.active.pop_front().unwrap();
+                oldest.stop();
+                self.retired.push(oldest);
+            }
+            self.active.push_back((root, watch));
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        for watch in self
+            .active
+            .iter()
+            .map(|(_, watch)| watch)
+            .chain(self.retired.iter())
+        {
+            watch.stop();
+        }
+    }
+}
+
+impl Drop for WatchPool {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Watch {
+    pub(crate) fn start(root: &Path) -> Result<Self> {
+        Self::start_with(root, false)
+    }
+
+    fn start_with(root: &Path, foreground: bool) -> Result<Self> {
+        let root = root.to_owned();
+        let (stop, stopped) = mpsc::channel();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancelled.clone();
+        let job = thread::Builder::new()
+            .name("keel-context-watch".into())
+            .spawn(move || {
+                let Ok(config) = settings::load(&root) else {
+                    return;
+                };
+                if !config.enabled || (!foreground && !config.watch) || workspace(&root).is_err() {
+                    return;
+                }
+                let (events, received) = mpsc::sync_channel(1);
+                let Ok(mut watcher) =
+                    notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                        if event.is_ok_and(|event| {
+                            matches!(
+                                event.kind,
+                                notify::EventKind::Create(_)
+                                    | notify::EventKind::Modify(_)
+                                    | notify::EventKind::Remove(_)
+                            )
+                        }) {
+                            let _ = events.try_send(());
+                        }
+                    })
+                else {
+                    return;
+                };
+                if watcher.watch(&root, RecursiveMode::Recursive).is_err() {
+                    return;
+                }
+                if config.sync_mem == settings::SyncMem::Project {
+                    for directory in crate::mem::sync_watch_dirs(&root).unwrap_or_default() {
+                        if settings::no_links(&directory).is_ok() {
+                            let _ = watcher.watch(&directory, RecursiveMode::Recursive);
+                        }
+                    }
+                }
+                let mut changed = Some(Instant::now());
+                let mut last = Instant::now();
+                loop {
+                    match stopped.recv_timeout(Duration::from_millis(50)) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    }
+                    if received.try_recv().is_ok() {
+                        changed = Some(Instant::now());
+                    }
+                    if changed.is_some_and(|time| time.elapsed() >= Duration::from_millis(200))
+                        || last.elapsed() >= Duration::from_secs(30)
+                    {
+                        if settings::load(&root).is_ok_and(|current| {
+                            !current.enabled || (!foreground && !current.watch)
+                        }) {
+                            break;
+                        }
+                        if let Err(error) =
+                            sync_cancellable(&root, false, false, Some(&worker_cancel))
+                        {
+                            eprintln!("keel context watch: {error}");
+                        }
+                        changed = None;
+                        last = Instant::now();
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            cancelled,
+            job: Some(job),
+        })
+    }
+
+    pub(crate) fn foreground(root: &Path) -> Result<()> {
+        workspace(root)?;
+        anyhow::ensure!(
+            settings::load(root)?.enabled,
+            "Remote context is not configured"
+        );
+        let _interrupt = crate::verify::install_interrupt_handler()?;
+        let _watch = Self::start_with(root, true)?;
+        loop {
+            crate::verify::check_interrupted()?;
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.stop.send(());
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.job.as_ref().is_none_or(|job| job.is_finished())
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(job) = self.job.take() {
+            let _ = job.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_pool_refreshes_lru_and_rejects_unmarked_or_locked_out_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut roots = Vec::new();
+        for index in 0..9 {
+            let root = temp.path().join(format!("repo-{index}"));
+            std::fs::create_dir_all(root.join(".keel")).unwrap();
+            std::fs::write(root.join(".keel/config.yaml"), "version: 1\n").unwrap();
+            std::fs::write(
+                root.join(".keel/config.local.yaml"),
+                "context: {enabled: false}\n",
+            )
+            .unwrap();
+            roots.push(crate::paths::canonicalize(root).unwrap());
+        }
+        let mut pool = WatchPool::default();
+        pool.touch(temp.path(), None);
+        pool.touch(&roots[1], Some(&roots[0]));
+        assert!(pool.active.is_empty());
+        for root in &roots[..8] {
+            pool.touch(root, None);
+        }
+        assert_eq!(pool.active.len(), MAX_WATCHERS);
+        pool.touch(&roots[0], None);
+        pool.touch(&roots[8], None);
+        assert_eq!(pool.active.len(), MAX_WATCHERS);
+        assert!(!pool.active.iter().any(|(root, _)| root == &roots[1]));
+        assert_eq!(pool.active.front().unwrap().0, roots[2]);
+        assert_eq!(pool.active.back().unwrap().0, roots[8]);
+        assert!(pool.active.iter().any(|(root, _)| root == &roots[0]));
+        pool.stop();
+        assert!(
+            pool.active
+                .iter()
+                .all(|(_, watch)| watch.cancelled.load(std::sync::atomic::Ordering::Relaxed))
+        );
+        assert!(
+            pool.retired
+                .iter()
+                .all(|watch| watch.cancelled.load(std::sync::atomic::Ordering::Relaxed))
+        );
+    }
+}

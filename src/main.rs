@@ -2,6 +2,7 @@ mod ablate;
 mod cli;
 mod config;
 mod context;
+mod context_client;
 mod doctor;
 mod evidence;
 mod git;

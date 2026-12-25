@@ -1,7 +1,7 @@
 use crate::{
     ablate,
     config::Jobs,
-    context, doctor, git, hook, init, linked, mcp, mem, migrate, paths, rules,
+    context, context_client, doctor, git, hook, init, linked, mcp, mem, migrate, paths, rules,
     snapshot::{self, Operation},
     tasks, verify,
 };
@@ -127,6 +127,10 @@ enum Action {
     },
     #[command(subcommand, about = "Read local project and session memory")]
     Mem(Memory),
+    #[command(subcommand, about = "Search opt-in remote code context")]
+    Code(Code),
+    #[command(subcommand, about = "Synchronize opt-in remote context")]
+    Index(Index),
     #[command(
         subcommand,
         about = "Inspect and safely retire conflicting workflow files"
@@ -141,7 +145,7 @@ enum Action {
     },
     #[command(about = "Restore a verified ablation snapshot")]
     Restore(Recovery),
-    #[command(about = "Serve 15 tools over JSON-RPC stdio")]
+    #[command(about = "Serve 17 tools over JSON-RPC stdio")]
     Mcp {
         #[arg(long, help = "Reject tool roots outside the startup directory")]
         lock_root: bool,
@@ -160,6 +164,37 @@ struct LinkedArgs {
         help = "Add a repository by configured name or path; repeatable"
     )]
     repos: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum Code {
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+        #[arg(long)]
+        max_chars: Option<usize>,
+        #[command(flatten)]
+        linked: LinkedArgs,
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        #[arg(long)]
+        lexical: bool,
+        #[arg(long, help = "Query the cached snapshot without synchronizing first")]
+        no_sync: bool,
+    },
+    Status,
+}
+
+#[derive(Subcommand)]
+enum Index {
+    Sync {
+        #[arg(long, conflicts_with = "code_only")]
+        mem_only: bool,
+        #[arg(long)]
+        code_only: bool,
+    },
+    Watch,
 }
 impl LinkedArgs {
     fn options(&self) -> linked::Options<'_> {
@@ -350,6 +385,10 @@ enum Memory {
     },
     Search {
         query: String,
+        #[arg(long)]
+        semantic: bool,
+        #[arg(long, requires = "semantic", help = "Query remote memory without synchronizing first")]
+        no_sync: bool,
         #[arg(long, value_parser=["history","current"], default_value="history", help="Prefer active rules or preserve search relevance")]
         intent: String,
         #[command(flatten)]
@@ -429,6 +468,47 @@ fn refs(names: &[String]) -> Vec<&str> {
 }
 
 impl Cli {
+    fn print_search(&self, result: &serde_json::Value) -> Result<()> {
+        if self.json { return self.print(result); }
+        let mut output = io::stdout().lock();
+        for field in ["mode", "freshness", "timingsMs", "indexingPending", "degradedReason", "truncated", "warnings", "skippedRepos"] {
+            if let Some(value) = result.get(field).filter(|value| !value.is_null()) {
+                writeln!(output, "{field}: {}", value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()))?;
+            }
+        }
+        for hit in result["hits"].as_array().into_iter().flatten() {
+            if hit["kind"] == "code" {
+                let location = format!("{}:{}-{}", hit["path"].as_str().unwrap_or_default(), hit["startLine"], hit["endLine"]);
+                writeln!(output, "\n{} — {}", location, hit["symbol"].as_str().unwrap_or_default())?;
+                if hit["stale"] == true { writeln!(output, "WARNING: stale index; excerpt is from the current local file")?; }
+                writeln!(output, "invariants: {}", hit["invariants"])?;
+            } else {
+                writeln!(output, "\n{} turn {}", hit["sessionKey"].as_str().unwrap_or_default(), hit["turn"])?;
+            }
+            writeln!(output, "root: {}", hit["root"].as_str().unwrap_or_default())?;
+            writeln!(output, "reason: {}", hit["reason"].as_str().unwrap_or_default())?;
+            writeln!(output, "{}", hit["text"].as_str().unwrap_or_default())?;
+        }
+        Ok(())
+    }
+
+    fn print_sync(&self, result: &serde_json::Value) -> Result<()> {
+        if self.json { return self.print(result); }
+        let mut output = io::stdout().lock();
+        if let Some(code) = result.get("code") {
+            if code["unchanged"] == true {
+                writeln!(output, "Code unchanged; snapshot {}", code["snapshotId"].as_str().unwrap_or_default())?;
+            } else {
+                writeln!(output, "Code sync: {} (snapshot {})", code["status"].as_str().unwrap_or("complete"), code["snapshotId"].as_str().unwrap_or_default())?;
+            }
+        }
+        if let Some(memory) = result.get("mem") {
+            writeln!(output, "Memory sync: {} accepted turns, {} queued jobs", memory["acceptedTurns"], memory["queuedMemJobs"])?;
+        }
+        writeln!(output, "{}", yaml_serde::to_string(result)?.trim_end())?;
+        Ok(())
+    }
+
     fn ad_hoc_repos(&mut self) -> Option<&mut Vec<String>> {
         match &mut self.command {
             Action::Verify {
@@ -441,6 +521,7 @@ impl Cli {
             | Action::Task(Task::List { linked, .. } | Task::Show { linked, .. }) => {
                 Some(&mut linked.repos)
             }
+            Action::Code(Code::Search { linked, .. }) => Some(&mut linked.repos),
             Action::Mem(Memory::Search { filter, .. } | Memory::Sessions { filter, .. }) => {
                 Some(&mut filter.repos)
             }
@@ -587,6 +668,12 @@ pub(crate) fn run() -> Result<()> {
     });
     let root = &cli.resolved.as_ref().expect("root was just selected").path;
     match &cli.command {
+        Action::Code(Code::Search { query, limit, max_chars, linked, paths, lexical, no_sync }) => cli.print_search(&context_client::search(root, linked.options(), context_client::Search {
+            query, scope: "code", limit: *limit, max_chars: *max_chars, paths, lexical: *lexical, catch_up: !*no_sync,
+        })?),
+        Action::Code(Code::Status) => cli.print(&context_client::status(root)?),
+        Action::Index(Index::Sync { mem_only, code_only }) => cli.print_sync(&context_client::sync(root, *mem_only, *code_only)?),
+        Action::Index(Index::Watch) => context_client::Watch::foreground(root),
         Action::Init {
             force,
             reset_config,
@@ -794,6 +881,8 @@ pub(crate) fn run() -> Result<()> {
             }
             Memory::Search {
                 query,
+                semantic,
+                no_sync,
                 intent,
                 filter,
                 limit,
@@ -816,6 +905,14 @@ pub(crate) fn run() -> Result<()> {
                     per_session: *per_session,
                 };
                 let options = filter.options();
+                if *semantic {
+                    match context_client::search(root, options, context_client::Search {
+                        query, scope: "mem", limit: *limit, max_chars: None, paths: &[], lexical: false, catch_up: !*no_sync,
+                    }) {
+                        Ok(result) => return cli.print_search(&result),
+                        Err(error) => eprintln!("keel: semantic search unavailable; using local streaming search: {error}"),
+                    }
+                }
                 if options.requested() {
                     let targets = options.resolve(root)?;
                     let roots = targets

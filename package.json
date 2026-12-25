@@ -1,6 +1,6 @@
 {
   "name": "@pdxxxx/keel",
-  "version": "4.1.0",
+  "version": "4.2.0",
   "description": "Repo rules, task specs, session memory, and verification gates for coding agents.",
   "type": "module",
   "license": "MIT",

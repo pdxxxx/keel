@@ -10,13 +10,14 @@ Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity
 - No `PreToolUse` interception, blocking hooks or automatic host registration. Only an explicit `keel hook install` opts into a reversible, script-free reminder. `emit` reads context at prompt or session start and always exits 0.
 - No Python or Node.js runtime required to run `keel` (the npm package `@pdxxxx/keel` is a zero-dependency launcher that downloads the SHA-256 verified Rust binary from GitHub Releases).
 - No built-in LLM API calls.
+- Optional remote semantic context uses a synchronous HTTP client; see [remote context](docs/remote-context.md). The service returns pointers, and Keel hydrates local code and memory without introducing an LLM runtime.
 - No task directory required for small edits.
 
 ## Code layout
 
 - `Cargo.toml`, `src/` — single Rust crate producing `keel`:
   - `main.rs` / `cli.rs` — CLI parser (`-C/--root`, `--json`, clean single-line `stderr` diagnostics)
-  - `mcp.rs` & `mcp_root.rs` — stdio JSON-RPC 2.0 MCP server (`2024-11-05`, 15 tools, per-call `root`, `initialize` `rootUri`/`workspaceFolders`, homeless-cwd write guard, `--lock-root`)
+  - `mcp.rs` & `mcp_root.rs` — stdio JSON-RPC 2.0 MCP server (`2024-11-05`, 17 tools, per-call `root`, `initialize` `rootUri`/`workspaceFolders`, homeless-cwd write guard, `--lock-root`)
   - `init.rs` & `doctor.rs` — non-destructive `init`, template-only `update`, strict config & marker `doctor`
   - `hook.rs` — host configuration, advisory context and native output formats. `git.rs` bounds the read-only status process group.
   - `repos.rs` & `linked.rs` — canonical, bounded one-hop repository selection shared by CLI and MCP
@@ -142,6 +143,10 @@ Linked Keel/custom hits and session summaries include `root`, the repository who
 ### Multi-repo MCP root resolution (`src/mcp_root.rs`)
 
 The input reader handles cancellation independently. One verification worker uses an immutable snapshot of the session roots and revalidates repository markers. The event loop serves reads and pings during verification, serializes writes and further runs, and writes whole JSON-RPC responses. Clients correlate responses by ID.
+
+Remote code search/status and semantic memory search use a separate pool of at most four synchronous workers, with queued requests retaining their session-root snapshot. Local reads, pings and cancellation remain on their existing paths; verification still has its own single worker and mutating-tool queue. Cancelled remote replies are discarded, and EOF cancels queued/in-flight remote work before joining. HTTP cancellation is cooperative: an in-flight request is bounded by the configured timeout rather than forcibly interrupted.
+
+Shared hubs can start in an unmarked directory: valid per-call roots attach opt-in background watchers through a bounded eight-root LRU pool. Evicted watchers are stopped and reaped without joining on the event loop; shutdown stops all watchers before joining. Up to eight retiring threads and eight pending root touches bound churn. Canonical-root sync locks serialize only the same repository, allowing unrelated repositories to sync concurrently. Root markers, HOME exclusion, lock boundaries and memory policy still apply.
 
 1. Per-call `arguments.root` takes precedence over startup `--root`.
 2. Without either, `keel_rules_match` infers the repository from absolute `paths`. Multiple repositories produce ordered `projects` groups. Relative paths are interpreted against the selected repository; a pinned root rejects absolute paths outside it.

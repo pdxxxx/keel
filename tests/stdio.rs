@@ -8,7 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_keel");
-const TOOLS: [&str; 15] = [
+const TOOLS: [&str; 17] = [
     "keel_rules_list",
     "keel_rules_match",
     "keel_rules_check",
@@ -24,6 +24,8 @@ const TOOLS: [&str; 15] = [
     "keel_hotspots",
     "keel_rules_show",
     "keel_context",
+    "keel_code_search",
+    "keel_code_status",
 ];
 
 struct Fixture {
@@ -96,6 +98,12 @@ impl Fixture {
             .current_dir(cwd)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
+            .env("APPDATA", self.home.join("appdata"))
+            .env("LOCALAPPDATA", self.home.join("cache"))
+            .env("XDG_CACHE_HOME", self.home.join("cache"))
+            .env_remove("KEEL_CONTEXT_URL")
+            .env_remove("KEEL_CONTEXT_KEY")
+            .env_remove("KEEL_CONTEXT_CONFIG")
             .env("KEEL_CEILING_DIRS", self._temp.path())
             .env("KEEL_MEM_DIRS", &self.env_dir)
             .env_remove("KEEL_MEM_EXCLUDE_SESSION")
@@ -275,7 +283,7 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
             .collect::<Vec<_>>(),
         TOOLS
     );
-    let expected_keys: [&[&str]; 15] = [
+    let expected_keys: [&[&str]; 17] = [
         &["root"],
         &[
             "git",
@@ -306,12 +314,14 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
             "includeWorktrees",
             "intent",
             "limit",
+            "noSync",
             "perSession",
             "query",
             "repos",
             "role",
             "root",
             "scope",
+            "semantic",
             "since",
             "source",
         ],
@@ -350,6 +360,8 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
             "sessionLimit",
             "task",
         ],
+        &["includeLinked", "lexical", "limit", "maxChars", "noSync", "paths", "query", "repos", "root"],
+        &["root"],
     ];
     for (tool, keys) in tools.iter().zip(expected_keys) {
         let schema = &tool["inputSchema"];
@@ -398,6 +410,10 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
         );
     }
     let search = &tools[7]["inputSchema"]["properties"];
+    for index in [7, 15] {
+        assert_eq!(tools[index]["inputSchema"]["properties"]["noSync"]["type"], "boolean");
+        assert_eq!(tools[index]["inputSchema"]["properties"]["noSync"]["default"], false);
+    }
     assert_eq!(search["excludeSession"]["type"], "string");
     assert_eq!(search["includeActive"]["type"], "boolean");
     assert_eq!(search["includeActive"]["default"], false);
@@ -433,6 +449,35 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
     server.send(b"{\"jsonrpc\":\"1.0\",\"id\":3,\"method\":\"ping\"}\n");
     assert_eq!(server.response()["error"]["code"], -32600);
     server.finish();
+}
+
+#[test]
+fn fast_query_arguments_are_typed_and_status_never_returns_credentials() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root.join(".keel/rules")).unwrap();
+    fs::write(fixture.root.join(".keel/config.yaml"), "version: 1\n").unwrap();
+    fs::write(fixture.root.join(".keel/config.local.yaml"), "context: {url: 'https://private-context.example.invalid', key: opaque-private-key, enabled: false, watch: false}\n").unwrap();
+    let mut server = fixture.start();
+    let status: Value = serde_json::from_str(&server.text("keel_code_status", json!({}), false)).unwrap();
+    assert_eq!(status["configured"], false);
+    assert_eq!(status["configSource"], json!({"url":"local", "key":"local"}));
+    for value in [true, false] {
+        let error = server.text("keel_code_search", json!({"query":"needle", "noSync":value}), true);
+        assert!(error.contains("not configured"));
+        let result: Value = serde_json::from_str(&server.text("keel_mem_search", json!({"query":"needle", "semantic":true, "noSync":value}), false)).unwrap();
+        assert_eq!(result["mode"], "local");
+    }
+    for name in ["keel_code_search", "keel_mem_search"] {
+        let error = server.text(name, json!({"query":"needle", "noSync":"true"}), true);
+        assert!(error.contains("noSync"));
+    }
+    let local: Value = serde_json::from_str(&server.text("keel_mem_search", json!({"query":"needle", "noSync":true}), false)).unwrap();
+    assert!(local.get("mode").is_none());
+    assert!(local["items"].is_array());
+    let output = status.to_string();
+    assert!(!output.contains("opaque-private-key"));
+    assert!(!output.contains("private-context.example.invalid"));
+    assert!(!output.contains("config.local.yaml"));
 }
 
 #[test]

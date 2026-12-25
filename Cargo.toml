@@ -1,6 +1,6 @@
 [package]
 name = "keel"
-version = "4.1.0"
+version = "4.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Repository rules, task contracts, local session memory, and deterministic verification over CLI and MCP"
@@ -10,6 +10,11 @@ include = ["/src/**/*.rs", "/tests/**/*.rs", "/build.rs", "/assets/keel.ico", "/
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
+flate2 = "1"
+ignore = "0.4"
+notify = "8"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
 command-group = "5.0.1"
