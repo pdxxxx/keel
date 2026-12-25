@@ -1,5 +1,12 @@
 # 更新日志
 
+## 4.3.0 - 2026-12-25
+
+- 远端代码与记忆同步携带 Git worktree 身份元数据 `isWorktree` 和 `commonRootHash`。
+- 主仓同步后自动清理已消失的同仓 worktree，保护当前工作区、主仓记录、存活 Git 根目录及不可用卷。
+- 新增 `keel index prune --dry-run` 预览清理；`--all-missing` 可包含已消失的主仓。支持未挂载磁盘保护与孤立端点缓存清理，不删除仓库文件。
+- 关联 worktree 仅上传直接归属自身的会话和本地文件，不扩展到主仓或兄弟历史；主仓同步和本地记忆搜索的既有范围不变。
+
 ## 4.2.0 - 2026-12-25
 
 - 可选远端语义上下文：新增 `keel code search|status`、`keel index sync|watch` 和 `keel mem search --semantic`；`--no-sync` 直接查询缓存快照，远端请求默认超时为 60 秒。

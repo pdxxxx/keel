@@ -188,6 +188,12 @@ enum Code {
 
 #[derive(Subcommand)]
 enum Index {
+    Prune {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        all_missing: bool,
+    },
     Sync {
         #[arg(long, conflicts_with = "code_only")]
         mem_only: bool,
@@ -674,6 +680,7 @@ pub(crate) fn run() -> Result<()> {
         Action::Code(Code::Status) => cli.print(&context_client::status(root)?),
         Action::Index(Index::Sync { mem_only, code_only }) => cli.print_sync(&context_client::sync(root, *mem_only, *code_only)?),
         Action::Index(Index::Watch) => context_client::Watch::foreground(root),
+        Action::Index(Index::Prune { dry_run, all_missing }) => cli.print(&context_client::prune(root, *dry_run, *all_missing)?),
         Action::Init {
             force,
             reset_config,

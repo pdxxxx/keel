@@ -151,6 +151,47 @@ budgets smaller than the response metadata produce an explicit error. Human-read
 YAML formatting and MCP transport framing are not included. Missing or unsafe hits
 are skipped with warnings. No server-provided text is used as local source.
 
+## Worktree lifecycle and cleanup
+
+Sync requests include `isWorktree` and, for Git repositories, `commonRootHash`
+(SHA-256 of the canonical Git common directory). Main checkouts and linked
+worktrees have distinct workspace keys but share this family identifier.
+Non-Git Keel repositories send `isWorktree: false` without a family identifier.
+Linked worktree memory uploads use only their own artifacts and directly attributed
+sessions, with sibling expansion disabled. Main-checkout sync retains the existing
+project-only behavior; ordinary local memory-search worktree options are unchanged.
+
+After main-repository sync, Keel best-effort lists remote worktrees in the same
+Git family and removes stale siblings and their endpoint cache files. It requires
+a nonempty live Git worktree list containing the current root, rechecks that list
+before deletion, never removes the current workspace or main-checkout records,
+and skips unavailable/uncertain volumes. Successful deletions appear under
+`prunedWorktrees`. Older services returning 404 produce `pruneWarning`, not a failed
+sync. Nested Keel roots absent from Git's worktree list do not auto-prune.
+
+```text
+keel index prune --dry-run
+keel index prune
+keel index prune --all-missing --dry-run
+```
+
+Explicit pruning defaults to remote worktrees whose local repository no longer
+exists or has lost its repository marker. `--all-missing` also includes missing
+main repositories. `--dry-run` previews without server deletes, cache writes or
+cache deletes. JSON and text output list `dryRun`, `prunedWorkspaces`,
+`prunedLocalCaches`, `skippedUnmounted`, and warnings. Only the selected endpoint/key
+cache directory is scanned; orphan hash-named JSON files are removable, but the
+current workspace cache is always retained. Repository files are never removed.
+
+Windows checks the drive root; UNC paths and symbolic-link/reparse paths are
+retained. Unix sync records the filesystem device and mount root in the local
+cache, and pruning verifies they still match. Without that history, Unix pruning
+only trusts an existing immediate parent that also contains the current repository
+on the same filesystem. Other uncertain locations are reported in
+`skippedUnmounted`, not guessed missing. Reconnect volumes and sync before retrying.
+Incomplete, malformed or failed workspace listings never authorize orphan-cache
+cleanup. Successful server deletion precedes local cache removal.
+
 ## Verification
 
 `tests/context_client.rs` uses only an in-process loopback HTTP server, isolated

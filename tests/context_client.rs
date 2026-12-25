@@ -20,6 +20,8 @@ use tempfile::TempDir;
 
 #[path = "support/context_hub.rs"]
 mod hub;
+#[path = "support/worktree_lifecycle.rs"]
+mod worktree_lifecycle;
 
 const BIN: &str = env!("CARGO_BIN_EXE_keel");
 
@@ -122,6 +124,8 @@ struct Server {
     hits: Arc<Mutex<Vec<Value>>>,
     timings_ms: Arc<Mutex<Option<Value>>>,
     diff_responses: Arc<Mutex<VecDeque<(u16, Value)>>>,
+    workspaces: Arc<Mutex<Vec<Value>>>,
+    list_status: Arc<Mutex<u16>>,
     stop: Arc<AtomicBool>,
     job: Option<thread::JoinHandle<()>>,
 }
@@ -235,6 +239,10 @@ impl Server {
         let hits = Arc::new(Mutex::new(Vec::new()));
         let timings_ms = Arc::new(Mutex::new(None::<Value>));
         let diff_responses = Arc::new(Mutex::new(VecDeque::<(u16, Value)>::new()));
+        let workspaces = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let list_status = Arc::new(Mutex::new(200_u16));
+        let reply_workspaces = workspaces.clone();
+        let reply_list_status = list_status.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let captured = requests.clone();
         let reply_hits = hits.clone();
@@ -321,7 +329,13 @@ impl Server {
                     }
                     _ => json!({"status":"ready"}),
                 };
-                let (status, response) = if route == "/v1/sync/diff" {
+                let (status, response) = if route.starts_with("/v1/workspaces") && lower.starts_with("get ") {
+                    (*reply_list_status.lock().unwrap(), json!({"workspaces":reply_workspaces.lock().unwrap().clone()}))
+                } else if route.starts_with("/v1/workspaces/") && lower.starts_with("delete ") {
+                    let key = route.strip_prefix("/v1/workspaces/").unwrap();
+                    reply_workspaces.lock().unwrap().retain(|item| item["workspaceKey"] != key);
+                    (204, Value::Null)
+                } else if route == "/v1/sync/diff" {
                     reply_diff
                         .lock()
                         .unwrap()
@@ -340,6 +354,8 @@ impl Server {
             hits,
             timings_ms,
             diff_responses,
+            workspaces,
+            list_status,
             stop,
             job: Some(job),
         }

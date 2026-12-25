@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.3.0 - 2026-12-25
+
+- Include Git worktree identity (`isWorktree`, `commonRootHash`) in remote code and memory synchronization.
+- Automatically prune disappeared sibling worktrees after main-repository sync, protecting current workspaces, main checkouts, live Git roots and unavailable volumes.
+- Preview or clean missing remote workspaces with `keel index prune --dry-run`; use `--all-missing` to include missing main repositories. Clean orphan endpoint caches without removing repository files.
+- Keep linked-worktree memory uploads limited to directly attributed sessions and local artifacts, without expanding into main or sibling history. Existing main-checkout sync and local memory-search scope remain unchanged.
+
 ## 4.2.0 - 2026-12-25
 
 - Opt into remote semantic context with `keel code search|status`, `keel index sync|watch`, and `keel mem search --semantic`. Use `--no-sync` for immediate cached-snapshot queries; remote requests default to a 60-second timeout.

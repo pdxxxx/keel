@@ -1425,9 +1425,10 @@ pub(crate) fn remote_show(root: &Path, session: &str, turn: usize) -> Result<Det
 pub(crate) fn sync_sessions(
     root: &Path,
     keel_only: bool,
+    include_worktrees: bool,
     cursors: &mut std::collections::BTreeMap<String, SyncCursor>,
 ) -> Result<Vec<Value>> {
-    let scope = MemoryScope { restricted: true, include_worktrees: false, locked_root: Some(root) };
+    let scope = MemoryScope { restricted: true, include_worktrees, locked_root: Some(root) };
     let roots = attribution_roots(root, None, None, scope);
     let mut cache = aliases::Cache::new();
     let mut result = Vec::new();

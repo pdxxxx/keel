@@ -1,6 +1,6 @@
 [package]
 name = "keel"
-version = "4.2.0"
+version = "4.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Repository rules, task contracts, local session memory, and deterministic verification over CLI and MCP"

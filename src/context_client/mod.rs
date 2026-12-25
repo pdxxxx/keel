@@ -1,5 +1,7 @@
 pub(crate) mod settings;
 mod watch;
+mod lifecycle;
+pub(crate) use lifecycle::prune;
 pub(crate) use watch::{Watch, WatchPool};
 
 use crate::{git, linked, mem, paths, rules};
@@ -182,6 +184,7 @@ impl<'a> Client<'a> {
             (200..300).contains(&response.status()),
             "Remote context rejected redirect"
         );
+        if response.status() == 204 { return Ok(Value::Null); }
         let mut bytes = Vec::new();
         response
             .into_reader()
@@ -200,6 +203,10 @@ impl<'a> Client<'a> {
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
+    #[serde(default)]
+    root_path: Option<String>,
+    #[serde(default)]
+    volume: Option<lifecycle::Volume>,
     snapshot: Option<String>,
     files: BTreeMap<String, FileState>,
     sessions: BTreeMap<String, mem::SyncCursor>,
@@ -390,6 +397,10 @@ pub(crate) fn sync_cancellable(
     let client = Client::cancellable(&root, cancelled)?;
     let cache = state_path(&root, &key, &client)?;
     let mut state = load_state(&cache);
+    state.root_path = Some(paths::display(&root));
+    state.volume = lifecycle::Volume::capture(&root);
+    let identity = git::worktree_identity(&root);
+    let metadata = serde_json::to_value(&identity)?;
     let mut report = json!({"workspaceKey": key});
     if !mem_only {
         let files = scan(&root, &client.settings, &state.files, cancelled)?;
@@ -402,6 +413,7 @@ pub(crate) fn sync_cancellable(
             "workspaceKey": key, "displayName": root.file_name().unwrap_or_default().to_string_lossy(),
             "rootPath": paths::display(&root), "baseSnapshotId": state.snapshot, "files": manifest
         });
+        diff.as_object_mut().unwrap().extend(metadata.as_object().unwrap().clone());
         let response = match client.request("POST", "/v1/sync/diff", Some(&diff), false) {
             Err(error)
                 if state.snapshot.is_some()
@@ -470,6 +482,7 @@ pub(crate) fn sync_cancellable(
         let sessions = mem::sync_sessions(
             &root,
             client.settings.sync_mem == SyncMem::KeelOnly,
+            false,
             &mut cursors,
         )?;
         let mut accepted = 0_u64;
@@ -484,14 +497,16 @@ pub(crate) fn sync_cancellable(
                 let mut batch = session.clone();
                 batch["turns"] = json!(turns);
                 batch["fromTurn"] = turns[0]["turnNo"].clone();
+                let mut memory = json!({
+                    "workspaceKey": key,
+                    "displayName": root.file_name().unwrap_or_default().to_string_lossy(),
+                    "rootPath": paths::display(&root), "sessions": [batch]
+                });
+                memory.as_object_mut().unwrap().extend(metadata.as_object().unwrap().clone());
                 let response = client.request(
                     "POST",
                     "/v1/sync/mem",
-                    Some(&json!({
-                        "workspaceKey": key,
-                        "displayName": root.file_name().unwrap_or_default().to_string_lossy(),
-                        "rootPath": paths::display(&root), "sessions": [batch]
-                    })),
+                    Some(&memory),
                     true,
                 )?;
                 let count = response["acceptedTurns"]
@@ -510,6 +525,7 @@ pub(crate) fn sync_cancellable(
         state.sessions = cursors;
         save_state(&cache, &state)?;
     }
+    lifecycle::auto_prune(&root, &key, &client, &identity, &mut report);
     Ok(report)
 }
 

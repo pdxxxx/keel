@@ -1,6 +1,7 @@
 use crate::paths::{display, posix};
 use command_group::CommandGroup;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -100,6 +101,29 @@ pub(crate) fn prompt_changes(root: &Path, timeout_ms: u64) -> Option<Vec<String>
             })
             .collect(),
     )
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorktreeIdentity {
+    pub is_worktree: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub common_root_hash: Option<String>,
+}
+
+pub(crate) fn worktree_identity(root: &Path) -> WorktreeIdentity {
+    let detect = || -> Option<WorktreeIdentity> {
+        if git(root, &["rev-parse", "--is-inside-work-tree"])?.trim() != "true" { return None; }
+        let git_dir = git(root, &["rev-parse", "--git-dir"])?;
+        let common_dir = git(root, &["rev-parse", "--git-common-dir"])?;
+        let git_dir = crate::paths::canonicalize(root.join(git_dir.trim_end_matches(['\r', '\n']))).ok()?;
+        let common_dir = crate::paths::canonicalize(root.join(common_dir.trim_end_matches(['\r', '\n']))).ok()?;
+        Some(WorktreeIdentity {
+            is_worktree: git_dir != common_dir,
+            common_root_hash: Some(format!("{:x}", Sha256::digest(display(&common_dir).as_bytes()))),
+        })
+    };
+    detect().unwrap_or_default()
 }
 
 /// Non-bare, existing worktrees belonging to the repository containing root.
