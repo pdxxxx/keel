@@ -31,8 +31,12 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("repo");
-        let home = temp.path().join("home");
+        #[cfg(windows)]
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        #[cfg(not(windows))]
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("repo");
+        let home = base.join("home");
         fs::create_dir_all(root.join(".keel/rules")).unwrap();
         fs::create_dir_all(root.join(".keel/tasks")).unwrap();
         fs::create_dir_all(&home).unwrap();

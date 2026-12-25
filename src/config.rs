@@ -658,10 +658,12 @@ mod tests {
         fs::write(&other, "not YAML: : redacted").unwrap();
         std::os::unix::fs::symlink(&other, root.join(LOCAL_PATH)).unwrap();
         let errors = inspect(root).unwrap().1;
-        assert_eq!(errors.len(), 1);
+        assert_eq!(errors.len(), 2);
         assert!(errors[0].starts_with("config.local.yaml:"));
         assert!(errors[0].contains("not a link"));
         assert!(!errors[0].contains("redacted"));
+        assert!(errors[1].contains("symbolic links"));
+        assert!(!errors[1].contains("redacted"));
     }
 
     #[test]

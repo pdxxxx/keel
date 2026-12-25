@@ -58,6 +58,15 @@ pub(crate) struct ConfigSource {
 
 pub(crate) fn no_links(path: &Path) -> Result<()> {
     for ancestor in path.ancestors() {
+        #[cfg(target_os = "macos")]
+        if matches!(ancestor.to_str(), Some("/var" | "/tmp"))
+            && fs::read_link(ancestor).is_ok_and(|target| {
+                target == Path::new("private").join(ancestor.file_name().unwrap())
+                    || target == Path::new("/private").join(ancestor.file_name().unwrap())
+            })
+        {
+            continue;
+        }
         match fs::symlink_metadata(ancestor) {
             Ok(meta) => ensure!(
                 !paths::linked_entry(&meta),
