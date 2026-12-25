@@ -102,30 +102,6 @@ pub(crate) fn prompt_changes(root: &Path, timeout_ms: u64) -> Option<Vec<String>
     )
 }
 
-#[cfg(test)]
-mod prompt_tests {
-    use super::*;
-
-    #[test]
-    fn process_group_timeout_includes_a_descendant_holding_stdout() {
-        let mut slow = if cfg!(windows) {
-            let mut command = Command::new("cmd.exe");
-            command.args(["/D", "/C", "ping -n 6 127.0.0.1"]);
-            command
-        } else {
-            let mut command = Command::new("sh");
-            command.args(["-c", "sleep 5 & wait"]);
-            command
-        };
-        let start = Instant::now();
-        assert!(bounded_output(&mut slow, Duration::from_millis(80)).is_none());
-        assert!(start.elapsed() < Duration::from_secs(2));
-        assert!(
-            bounded_output(Command::new("git").arg("--version"), Duration::from_secs(2)).is_some()
-        );
-    }
-}
-
 /// Non-bare, existing worktrees belonging to the repository containing root.
 pub(crate) fn worktree_roots(root: &Path) -> Vec<PathBuf> {
     if !root
@@ -381,4 +357,28 @@ pub(crate) fn related_hotspots(
     });
     hits.truncate(limit);
     hits
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    #[test]
+    fn process_group_timeout_includes_a_descendant_holding_stdout() {
+        let mut slow = if cfg!(windows) {
+            let mut command = Command::new("cmd.exe");
+            command.args(["/D", "/C", "ping -n 6 127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 5 & wait"]);
+            command
+        };
+        let start = Instant::now();
+        assert!(bounded_output(&mut slow, Duration::from_millis(80)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            bounded_output(Command::new("git").arg("--version"), Duration::from_secs(2)).is_some()
+        );
+    }
 }
