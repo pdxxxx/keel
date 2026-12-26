@@ -92,7 +92,7 @@ keel migrate cleanup --dry-run   # preview safe removal (backed up; undo with `k
 
 ## Commands
 
-Global flags include `-C, --root <PATH>` and `--json`. Repository writes require a real `.keel/config.yaml` or `.git` marker except during `init`. Use `--global` explicitly for home hook settings. JSON includes `root` and `rootFallback`, with lists under `items`. `hook emit` uses the host's native JSON.
+Global flags include `-C, --root <PATH>` and `--json`. Repository writes require a real `.keel/config.yaml` or `.git` marker except during `init`. Use `--global` explicitly for home hook settings. Repository reports include `root` and `rootFallback`, with lists under `items`. `hook emit` uses native host JSON, `run` and `compact` use streams, and `output list --json` returns a path-free array.
 
 | Command | Description |
 | --- | --- |
@@ -100,6 +100,8 @@ Global flags include `-C, --root <PATH>` and `--json`. Repository writes require
 | `keel update` | Refreshes managed blocks and templates; use `--dry-run` to preview. |
 | `keel doctor` | Validates `.keel/config.yaml`, managed `AGENTS.md` and `CLAUDE.md` markers, repository hook settings, `git`, and stale rules. |
 | `keel hook` | `install`, `status`, `uninstall` and read-only `emit` for Claude, Codex, Gemini and Cursor. |
+| `keel run` / `compact` | [Run literal arguments once or reduce stdin](docs/compact-engine.md). For configured gates use [`keel verify --compact`](docs/compact-verify.md). |
+| `keel output` / `gain` | [List and recover local outputs, or summarize measured characters](docs/compact-storage.md). Only explicit `gain --sync` sends aggregates. |
 | `keel rules` | `list`, `match [paths...] [--body] [--git \| --staged \| --base <ref>]`, `show <id>`, `add <id>`, `check [--stale \| --strict]`. |
 | `keel task` | `create`, `list`, `show`, `link`, `unlink`, `done`, `reopen`, `archive`. Task IDs use today's date, replacing any date prefix in the slug; `done` suggests a gate or rule and can name relevant Git hotspots. |
 | `keel verify` | Preview with `--plan`; save evidence with `--task <id> --record`. Runs gates in `.keel/config.yaml` (`--gate`, `--git`, `--staged`, `--base <ref>`, `--jobs N\|auto`, `--fail-fast`) with timeout and output-cap protection. |
@@ -113,6 +115,10 @@ Global flags include `-C, --root <PATH>` and `--json`. Repository writes require
 `keel mem search` ranks CJK and Latin tokens, identifiers, and quoted phrases. By default it returns one match per session; adjust with `--per-session`, `--since`, and `--role`. `--scope all` retains the project boost. Use `--source keel` for `.keel/` tasks and rules; unknown sources are errors. Search skips command echoes and excludes active transcripts identified by `KEEL_MEM_EXCLUDE_SESSION`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`. Pass `--include-active` to ignore those environment variables, or repeat `--exclude-session <ID>` to exclude specific sessions. Use `keel mem show <ID>` to read the transcript.
 
 Start a new session with `keel context`. Gates can declare `env` and `os`; ignore `.keel/config.local.yaml` in Git and use it for machine-specific repo paths, jobs, and memory sources. Project memory includes sessions from sibling Git worktrees by default without rescanning their rules or tasks. Use `--no-worktrees` for this checkout only.
+
+For human-readable output in a capture host, use `keel run --compact -- cargo test --locked`. For a pipeline or exact output, use `keel run --full -- cargo test --locked`. Find saved IDs with `keel output list`, then `keel output show <id>` without rerunning. Compact saves eligible output locally as plain text by default, including secrets. Before sensitive commands, set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` to disable storage. Explicit `keel gain --sync` sends only aggregate counters.
+
+Codex requires an `allow` decision for transparent rewriting. Keel does not grant it; use the explicit command. Only Claude Bash supports a [separate opt-in rewrite](docs/compact-hooks.md), without permission decisions. Do not stack it with RTK.
 
 ## Intent and optional reminders
 

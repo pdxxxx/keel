@@ -57,6 +57,7 @@ fn tools(policy: &str) -> Value {
         tool("keel_task_show", "Read a task's metadata, spec.md, questions, acceptance criteria and handoff, optionally by repository-qualified ID.", json!({"id": {"type": "string"}, "includeLinked": include_linked, "repos": repos}), &["id"]),
         tool("keel_verify", "Run configured deterministic verification gates from .keel/config.yaml.", json!({
             "gates": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of gate names to run."},
+            "outputMode": {"type":"string","enum":["compact","full","failures-only"],"description":"Reduce output, show the configured uncompressed tail, or suppress routine success output. All modes keep gate results."},
             "plan":{"type":"boolean","description":"Preview the selection without running gates."},
             "record":{"type":"boolean","description":"Save a compact verification record for task."},
             "failFast": {"type": "boolean"},
@@ -470,6 +471,11 @@ fn call(
                 crate::plan::Request {
                     names: &strings(args, "gates"),
                     mode: verify_mode(args)?,
+                    output_mode: args
+                        .get("outputMode")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?,
                     jobs,
                     fail_fast: args["failFast"] == true,
                     preview: args["plan"] == true,

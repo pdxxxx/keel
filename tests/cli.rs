@@ -264,7 +264,7 @@ fn emit_with(mut command: Command, host: &str, payload: &str) -> Value {
 }
 
 const LOCAL_HOOK_REMINDER: &str = "Lead with your judgment in the user's language. Skip pleasantries and templates. Flag faulty premises. When unclear, check code and Keel context first, then ask only about unresolved choices with recommended defaults. Sketch complex flows, architecture or tradeoffs (terminal ASCII, document Mermaid). State actual checks, results, gaps and risks.";
-const REMOTE_HOOK_REMINDER: &str = "Remote semantic code search is enabled: for conceptual, cross-file, or unfamiliar code discovery, prefer keel_code_search (pass root when needed; lexical: true + noSync: true for fast exact symbol lookup) over blind multi-round grep/glob; use rg/file reads for exact literals, call sites, or full surrounding context.";
+const REMOTE_HOOK_REMINDER: &str = "Remote search enabled. For intent, cross-file or unfamiliar code, call keel_code_search (query, absolute root) before rg/grep/glob or bulk reads. No MCP? Use keel -C <repo> code search \"<query>\". Known symbol: lexical: true + noSync: true (--lexical --no-sync, still remote). Reserve rg for literals, regex, config, follow-up inspection or gaps when search is unavailable, disallowed or incomplete.";
 
 fn expected_hook(host: &str, event: &str, text: &str) -> Value {
     match host {

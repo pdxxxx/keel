@@ -1,4 +1,5 @@
 pub(crate) mod settings;
+pub(crate) mod usage;
 mod watch;
 mod lifecycle;
 pub(crate) use lifecycle::prune;

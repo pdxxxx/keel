@@ -1,0 +1,66 @@
+# Keel Compact: native text reducer
+
+`keel compact --format cargo-test` reads stdin and writes a human-readable view. It never runs a command. Supply `cargo-build` for build, check or Clippy (`cargo-check` and `cargo-clippy` are aliases), `git-status`, `git-diff`, `git-log`, `pytest`, `node-test`, `rg`, `json` or `log`. `generic` and unknown formats copy stdin. `json` is an explicit request for a **summary**, not another machine-readable document. A compact diff is for inspection, not `git apply`.
+
+```text
+keel run -- cargo test --locked
+keel run --compact -- cargo clippy --all-targets -- -D warnings
+keel run --full -- git diff
+keel compact --format pytest < saved-tests.txt
+```
+
+## Execution and hooks
+
+`run` requires the separator. Everything after it is literal native argv, including further `--`, `-C` or `--json` arguments. There is no shell parsing, command substitution, extra environment variable or second attempt. Windows batch files require an interpreter and are not accepted as native executables. Keel never changes the child's directory to a discovered repository root; even `keel -C ... run` targets Keel metadata, not the child's working directory.
+
+```text
+original argv
+    |
+    +-- --full, unknown, unsafe options, or redirected by default --> inherit once
+    |
+    +-- recognized human text --> spawn once, inherit stdin
+                                    |                   |
+                                stdout reader       stderr reader
+                                    |                   |
+                                stdout only         stderr only
+                                    +---------+---------+
+                                              |
+                                one completion + child status
+```
+
+* Without `--compact`, both outputs must be terminals to filter. Redirection, pipes, machine formats, unknown flags, interactive options and nested `keel` invocations are **not** an invitation to rewrite. `--full` forces inheritance before execution. The global Keel `--json` also disables `run` filtering.
+* A host that has explicitly opted into **human display** capture may generate `keel run --compact -- <literal argv...>` for one approved, simple command. The option allows captured output, not arbitrary commands or machine flags. Do not add it to a pipeline, redirect, substitution, compound command, assignment, already wrapped command, existing RTK invocation or command needing a terminal. Never infer a safe shell rewrite by splitting a string on whitespace. `Family::for_gate` only labels already configured gates; it does not validate shell syntax or execute anything.
+* The positive classifier recognizes Cargo test/build/check/Clippy, Git status/diff/log, pytest (including `python -m pytest`), `node --test` and `rg` with limited ordinary options. Terminal Git diff/log need `--no-pager`. Pagers, watch/debug sessions, user input, exact color or timing, or a tool that decides its behavior from a TTY need `--full` or no wrapper. Filters buffer output, not a pseudo-terminal. They preserve stream identity and order **within** each stream, not interleaving or timing across streams.
+* Inherited commands use Unix `exec` or native Windows inherited handles. Filtered Windows commands run in a kill-on-close job. Filtered Unix commands forward interrupt, hangup, quit and termination signals, retaining the foreground group when stdin is a terminal. A signalled child is reflected by the wrapper on Unix. Filter and storage failures never trigger another execution or turn a failing child into success.
+
+## What is measured
+
+The reducer recognizes positive routine records, not a successful test run. It never counts occurrences of `FAILED` to infer a total. A compiler error without a test summary is still a compiler error. A passing harness alone is **not** proof that a database test body executed. SKIP/EXECUTED, real totals, primary diagnostics, status/coverage warnings and surrounding text have separate bounded windows, with early and late records selected together. Diagnostic context includes up to two preceding and five following ordinary lines. Character counts refer to actual Unicode scalar values, not bytes, tokens, billing or estimated savings.
+
+* Cargo and test runners can omit routine progress and passing cases. Generic gates distinguish Rust success rows from execution evidence even for Unicode names. Ambiguous identifier characters such as combining marks keep a row in the ordinary text window instead of promoting `::skip::` or `::executed::` to proof. This does not make new commands eligible for `run` or hooks.
+* Git status shortens known change labels; diffs retain hunk headers, changed lines and adjacent context; logs omit repeated authors. Consecutive `rg` matches may inherit the previous path, keeping line/column numbers. `log` folds adjacent identical ordinary lines only.
+* Explicit JSON summaries sample long arrays, checking decoded nested fields and individual log lines for evidence. Source spans (`file:line:column`), tab-separated arrows and nested `locations`, `stack`, `context` and `diagnostics` retain their containing entries. A coordinate object with a nonempty `file` string and nonnegative integer `line` and `column` retains its entry under any parent, including zero-based positions. Malformed, oversized or duplicate-key JSON (including escaped spellings of the same key) passes through unchanged.
+* In non-JSON stdin filters and eligible native commands, an initial JSON object or array passes through byte-for-byte without a measurement or output ID. Keel checks each stream separately. Leading blank lines, indentation and an unfinished array prefix can span several blocks; Keel forwards undecided bytes unchanged. This is a prefix check, not validation of the whole document. Ordinary labels such as `[INFO]`, `[1/9]` and `[task 5]` still allow human log compaction. Use `--format json` to request a summary explicitly.
+* CLI filters process up to 256 KiB plus an 8 KiB read at a time, splitting at newlines. Once a stream has produced a human-readable block, a later block beginning with a brace or other JSON-like text is forwarded unchanged along with the remainder, without losing the original capture or its counts. Oversized records and large explicit JSON also use raw forwarding. NUL, invalid UTF-8, unsupported terminal escapes and possible prompts still bypass measurement. Earlier blocks are never replayed. Use inheritance for arbitrary mixed binary/text streams.
+* Verification uses one continuous reducer per stream, **before** any legacy tail cut. Per stream: a 256 KiB original prefix, a 4 KiB line prefix and 512-byte suffix for long lines, five 24 KiB head + 24 KiB tail windows including line metadata, and a small UTF-8 carry. Oversized lines or lost evidence have visible truncation markers. A zero or larger-than-64-Ki-character display limit uses the 64-Ki-character ceiling. Timeout/cancellation metadata and essential truncation notices can exceed a tiny requested content budget.
+* Recovery is independent of those display windows. Keel streams complete eligible text to disk, stdout then stderr, inserting a newline if needed. Large single lines and explicit JSON that are forwarded without display reduction can still be recovered. Input counts exclude the synthetic separator. CLI display counts come from text emitted to each stream; a combined verification view counts its separator and markers. Invalid byte input is represented lossily for verification and never advertised as a recoverable original.
+* On two terminals a successful save can print an ID on stderr. In a capture host or redirected filter, use [`keel output list`](./compact-storage.md) from the same repository. No recovery hint is inserted into either pipe. By default, complete eligible output is saved locally as plain text, including secrets, with ordinary OS permissions. Large logs consume disk space. Set `KEEL_COMPACT_STORAGE=counts` or `off` before sensitive work.
+
+## Integration
+
+Feed independent readers the original bytes. Drain both; call `finish` once using the actual status, not a parser-derived result:
+
+```rust
+use crate::compact::{Family, Outcome, Reducer, Summary, finish};
+
+fn example(stdout: &[u8], stderr: &[u8], exit_code: i32) -> Summary {
+    let family = Family::for_gate("cargo test --locked");
+    let mut out = Reducer::new(family);
+    let mut err = Reducer::new(family);
+    for bytes in stdout.chunks(8192) { out.push(bytes); }
+    for bytes in stderr.chunks(8192) { err.push(bytes); }
+    finish(out, err, Outcome { exit_code, timed_out_ms: None, cancelled: false }, 16_000)
+}
+```
+
+`Summary.output` is the display view. `run` returns the original exit status plus an optional `Completion`; `filter` returns an optional `Completion`. The CLI consumes a completion once in a real marked repository, before returning the child's status. [Verification](./compact-verify.md) records each measured gate once in its own repository. The engine itself has no storage, network, host registration, MCP execution or verification policy.

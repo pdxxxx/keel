@@ -7,10 +7,19 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum OutputMode {
+    Compact,
+    Full,
+    FailuresOnly,
+}
+
 #[derive(Default)]
 pub(crate) struct Request<'a> {
     pub names: &'a [&'a str],
     pub mode: Option<git::Changes<'a>>,
+    pub output_mode: Option<OutputMode>,
     pub jobs: Option<config::Jobs>,
     pub fail_fast: bool,
     pub preview: bool,

@@ -3,7 +3,7 @@
 全局选项（适用于所有命令）：
 
 - `-C, --root <PATH>`：指定目标仓库或其内部任意子目录
-- `--json`：输出机器可读 JSON
+- `--json`：报告以 JSON 输出；`run` 透传原始流，`compact` 仍是标准输入过滤器
 
 ## `keel init`
 
@@ -42,7 +42,24 @@ keel doctor
 - `keel verify --task <id>` 从本仓读取任务并带上任务记录的仓库。可以组合 `--linked`、重复的 `--repo` 和一个 Git 筛选条件。各仓使用自己的配置和 Git 工作树；多仓报告含 `repos`，必要时含 `skippedRepos`。fail-fast 或取消后不再启动后续仓库。单仓结果保留原字段并增加覆盖说明。
 - `mem search` 和 `mem sessions` 支持 `--scope linked` 及重复的 `--repo`。联动包括本仓；打开会话的目录不在选定仓库时，会话也可凭结构化操作证据归属到选中的仓库。普通全局检索默认值不变。
 
+## Compact 命令
+
+```sh
+keel run --compact -- cargo test --locked
+keel run --full -- cargo test --locked
+keel compact --format cargo-test < tests.log
+keel output list --json
+keel output show <id> --lines 1:20
+keel gain --project --daily --json
+```
+
+[`run`](../../compact-engine.md) 在当前目录按原参数执行一次，默认透传重定向输出。宿主捕获文本供人阅读时可显式加 `--compact`，管道请用 `--full`。`compact` 不执行命令。在有标记的仓库里，`output list` 按保存顺序倒序列出元数据，JSON 为不含路径的数组。`show --full` 读取已保存的完整输出，不重跑。
+
+[本地缓存](../../compact-storage.md)默认明文保存符合条件的完整输出，包含其中的敏感信息。文件沿用操作系统默认权限，大日志可能占满磁盘。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。只有显式执行 `gain --sync` 才发送当前工作区的聚合计数，不发送输出原文；加 `--dry-run` 只预览。
+
 ## `keel hook`
+
+下方注册的是提醒。另可用 `keel hook install --host claude --compact --dry-run` 预览 [Claude Bash 改写](../../compact-hooks.md)，去掉 `--dry-run` 才会开启。查询或卸载用 `status` 或 `uninstall`，保留 `--host claude --compact`。不要与 RTK 自动改写叠加。Codex 改写输入必须返回 `allow`，Keel 不代为授权，请显式调用 `keel run --compact -- cargo test`。
 
 `init` 与 `update` 都不会安装 Hook。可先运行 `keel hook install --target codex --dry-run --json` 预览，去掉 `--dry-run` 才会写入。宿主需要能通过 PATH 找到 `keel`。
 
@@ -139,8 +156,10 @@ keel task unlink <id> --repo <name|path> [--repo <name|path>]...
 ## `keel verify`
 
 ```sh
-keel verify [--plan | --record] [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>] [--linked] [--repo <name|path>]... [--task <id>]
+keel verify [--compact | --full | --failures-only] [--plan | --record] [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>] [--linked] [--repo <name|path>]... [--task <id>]
 ```
+
+指定[输出模式](../../compact-verify.md)后，每个已启动的门禁计量一次。`--full` 保留原有尾部限制，`--compact` 在截断前提取证据，`--failures-only` 还会省略常规成功信息。不指定时沿用原有输出，不写入 Compact。仅成功缓存的门禁返回 `outputId`。
 
 以有界并发运行已选门禁。命令行 `-j, --jobs <N|auto>` 优先于 `.keel/config.yaml` 中的 `verify.jobs`。默认 `auto` 取可用 CPU 数和选中门禁数的较小值；`--jobs 1` 恢复串行。
 

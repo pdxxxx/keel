@@ -1,5 +1,7 @@
 mod ablate;
 mod cli;
+pub mod compact;
+mod compact_store;
 mod config;
 mod context;
 mod context_client;
@@ -22,7 +24,26 @@ mod tasks;
 mod verify;
 
 use std::io;
-use std::process::ExitCode;
+use std::process::{ExitCode, ExitStatus};
+
+fn exit_with_child(status: ExitStatus) -> ! {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(number) = status.signal() {
+            unsafe extern "C" {
+                fn signal(number: i32, disposition: usize) -> usize;
+                fn raise(number: i32) -> i32;
+            }
+            unsafe {
+                signal(number, 0);
+                raise(number);
+            }
+            std::process::exit(128 + number);
+        }
+    }
+    std::process::exit(status.code().unwrap_or(1))
+}
 
 fn main() -> ExitCode {
     match cli::run() {

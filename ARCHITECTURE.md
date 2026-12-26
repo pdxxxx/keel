@@ -7,7 +7,7 @@ Keel is a single pure-Rust executable (`keel`) that serves both the CLI and the 
 Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity) already handles planning, code search, and sub-agent scheduling well. Keel stays strictly in the repository contract, local memory, and verification layer:
 
 - No custom sub-agent definitions or dispatch rules.
-- No `PreToolUse` interception, blocking hooks or automatic host registration. Only an explicit `keel hook install` opts into a reversible, script-free reminder. `emit` reads context at prompt or session start and always exits 0.
+- No blocking hooks, tool orchestration, blanket interception or automatic host registration. Only an explicit `keel hook install` opts into a reversible, script-free reminder. `emit` reads context at prompt or session start and always exits 0. The sole `PreToolUse` exception is a separately installed, fail-open shell input rewrite, never a permission decision.
 - No Python or Node.js runtime required to run `keel` (the npm package `@pdxxxx/keel` is a zero-dependency launcher that downloads the SHA-256 verified Rust binary from GitHub Releases).
 - No built-in LLM API calls.
 - Optional remote semantic context uses a synchronous HTTP client; see [remote context](docs/remote-context.md). The service returns pointers, and Keel hydrates local code and memory without introducing an LLM runtime.
@@ -66,7 +66,9 @@ Explain why this invariant exists.
 
 ### Optional host reminders
 
-The managed block and six skills work without hooks. An explicit install registers only `keel hook emit --host <host>`. Claude and Codex use `UserPromptSubmit`, Gemini uses `BeforeAgent` and Cursor uses `sessionStart`. Only `--global` selects settings in the home directory. See the [host settings and commands](./docs/guide/commands.md#keel-hook).
+The managed block and six skills work without hooks. An explicit reminder install registers only `keel hook emit --host <host>`. Claude and Codex use `UserPromptSubmit`, Gemini uses `BeforeAgent` and Cursor uses `sessionStart`. Only `--global` selects home settings for editing. See the [host settings and commands](./docs/guide/commands.md#keel-hook).
+
+Independently, `keel hook install --host claude --compact` opts into a [shell input rewrite](./docs/compact-hooks.md). The offline, read-only handler proposes `keel run --compact -- …` only for recognized simple Bash argv, never runs the command, returns no permission decision and exits 0 without changes on uncertainty. The host checks permissions on the updated input. No approval, policy change, other tool interception or scheduling is allowed. Hosts requiring a decision to rewrite (including Codex) are unsupported. Neither `init`, `update` nor a reminder install enables compaction.
 
 The following defaults apply in `.keel/config.yaml`. The local file overrides individual fields. These switches never install hooks.
 

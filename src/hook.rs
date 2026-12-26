@@ -1,4 +1,7 @@
 //! Explicit, reversible host registrations. The prompt path only reads context.
+pub(crate) mod compact;
+pub(crate) mod strict;
+
 use crate::{config, git, paths, rules, tasks};
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
@@ -96,42 +99,6 @@ impl Host {
         }
     }
 
-    fn matcher(self) -> &'static str {
-        if self == Self::Gemini { "*" } else { "" }
-    }
-
-    fn command(self) -> String {
-        format!("keel hook emit --host {}", self.name())
-    }
-
-    fn entry(self) -> Value {
-        let mut entry = json!({"command": self.command()});
-        if self != Self::Cursor {
-            entry["type"] = json!("command");
-        }
-        if self == Self::Gemini {
-            entry["name"] = json!("keel-reminder");
-        }
-        entry
-    }
-
-    fn status(self, root: &Path, installed: bool) -> Status {
-        let cursor = self == Self::Cursor;
-        Status {
-            host: self.name(),
-            path: paths::display(&root.join(self.file())),
-            event: self.event(),
-            command: self.command(),
-            installed,
-            granularity: if cursor {
-                "session-start"
-            } else {
-                "per-prompt"
-            },
-            scope_note: cursor.then_some("Cursor adds context at session start only."),
-        }
-    }
-
     fn payload(self, text: &str) -> Value {
         if text.is_empty() {
             return json!({});
@@ -146,10 +113,150 @@ impl Host {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    Reminder(Host),
+    Compact,
+}
+
+impl From<Host> for Registration {
+    fn from(host: Host) -> Self {
+        Self::Reminder(host)
+    }
+}
+
+impl Registration {
+    fn host(self) -> Host {
+        match self {
+            Self::Reminder(host) => host,
+            Self::Compact => Host::Claude,
+        }
+    }
+
+    fn event(self) -> &'static str {
+        match self {
+            Self::Reminder(host) => host.event(),
+            Self::Compact => compact::EVENT,
+        }
+    }
+
+    fn matcher(self) -> &'static str {
+        match self {
+            Self::Reminder(Host::Gemini) => "*",
+            Self::Reminder(_) => "",
+            Self::Compact => "^Bash$",
+        }
+    }
+
+    fn command(self) -> String {
+        match self {
+            Self::Reminder(host) => format!("keel hook emit --host {}", host.name()),
+            Self::Compact => compact::COMMAND.to_owned(),
+        }
+    }
+
+    fn entry(self) -> Value {
+        let mut entry = json!({"command": self.command()});
+        if self.host() != Host::Cursor {
+            entry["type"] = json!("command");
+        }
+        if self.host() == Host::Gemini {
+            entry["name"] = json!("keel-reminder");
+        }
+        entry
+    }
+
+    fn status(self, root: &Path, installed: bool) -> Status {
+        let host = self.host();
+        Status {
+            host: host.name(),
+            path: paths::display(&root.join(host.file())),
+            event: self.event(),
+            command: self.command(),
+            installed,
+            granularity: match self {
+                Self::Reminder(Host::Cursor) => "session-start",
+                Self::Reminder(_) => "per-prompt",
+                Self::Compact => "per-shell-command",
+            },
+            scope_note: (host == Host::Cursor)
+                .then_some("Cursor adds context at session start only."),
+        }
+    }
+
+    fn owns(self, entry: &Value) -> bool {
+        match self {
+            Self::Reminder(_) => reminder(entry),
+            Self::Compact => {
+                entry["command"] == compact::COMMAND
+                    && entry.get("type").is_none_or(|kind| kind == "command")
+                    && entry.get("args").is_none()
+            }
+        }
+    }
+
+    fn mentioned(self, value: &Value) -> bool {
+        match value {
+            Value::Object(map) => {
+                self.owns(value) || map.values().any(|value| self.mentioned(value))
+            }
+            Value::Array(items) => items.iter().any(|value| self.mentioned(value)),
+            _ => false,
+        }
+    }
+}
+
 fn home() -> Option<PathBuf> {
     paths::home_dir()
         .filter(|p| p.is_absolute())
         .and_then(|p| paths::canonicalize(p).ok())
+}
+
+fn resolved_directory(directory: &Path) -> Result<PathBuf> {
+    ensure!(
+        directory.is_absolute()
+            && !directory
+                .components()
+                .any(|part| part == std::path::Component::ParentDir),
+        "Cannot safely resolve Claude user settings"
+    );
+    for ancestor in directory.ancestors() {
+        if ancestor.try_exists()? {
+            return Ok(paths::canonicalize(ancestor)?.join(directory.strip_prefix(ancestor)?));
+        }
+    }
+    anyhow::bail!("Cannot locate Claude user settings")
+}
+
+pub(crate) fn user_settings(root: &Path, file: &str) -> Result<bool> {
+    if Host::ALL
+        .iter()
+        .any(|host| file.eq_ignore_ascii_case(host.file()))
+        && home().as_deref() == Some(root)
+    {
+        return Ok(true);
+    }
+    redirected_settings(root, file)
+}
+
+fn redirected_settings(root: &Path, file: &str) -> Result<bool> {
+    if !file
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("settings.json"))
+    {
+        return Ok(false);
+    }
+    let Some(directory) = std::env::var_os("CLAUDE_CONFIG_DIR") else {
+        return Ok(false);
+    };
+    let user = resolved_directory(Path::new(&directory))?.join("settings.json");
+    let target = root.join(file);
+    if cfg!(any(windows, target_os = "macos")) {
+        let key = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+        return Ok(key(&user) == key(&target));
+    }
+    Ok(user == target)
 }
 
 pub(crate) fn scope(
@@ -194,8 +301,15 @@ pub(crate) fn scope(
 // Match the command itself, never a quoted example, wrapper or shell pipeline.
 // A missing or outdated host can be repaired by installing again.
 pub(crate) fn managed(entry: &Value) -> bool {
+    reminder(entry) || Registration::Compact.owns(entry)
+}
+
+fn reminder(entry: &Value) -> bool {
+    if Registration::Compact.owns(entry) {
+        return false;
+    }
     if entry["name"] == "keel-reminder" && entry.get("hooks").is_none() {
-        return true;
+        return !compact::mentions_rtk(entry);
     }
     let Some(command) = entry["command"].as_str() else {
         return false;
@@ -210,20 +324,16 @@ pub(crate) fn managed(entry: &Value) -> bool {
     host.is_some_and(|name| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
-// Other extensions can use different shapes. Diagnose only registrations
-// that claim to be ours, including entries in the wrong event.
-fn mentions_keel(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => managed(value) || map.values().any(mentions_keel),
-        Value::Array(items) => items.iter().any(mentions_keel),
-        _ => false,
-    }
-}
-
 // Keep the first correctly placed entry in its original position. Never
 // change a shared matcher or prune an unrelated, already empty group.
-fn reconcile(host: Host, data: &mut Value, install: bool) -> Result<bool> {
-    if !install && !mentions_keel(&data["hooks"]) {
+fn reconcile(
+    registration: impl Into<Registration>,
+    data: &mut Value,
+    install: bool,
+) -> Result<bool> {
+    let registration = registration.into();
+    let host = registration.host();
+    if !install && !registration.mentioned(&data["hooks"]) {
         return Ok(false);
     }
     ensure!(data.is_object(), "Expected a JSON object");
@@ -245,9 +355,9 @@ fn reconcile(host: Host, data: &mut Value, install: bool) -> Result<bool> {
         .context("Expected hooks to be an object")?;
     let mut found = false;
     let mut placed = false;
-    let desired = host.entry();
+    let desired = registration.entry();
     let mut keep = |entry: &mut Value, correct: bool| {
-        if !managed(entry) {
+        if !registration.owns(entry) {
             return true;
         }
         found = true;
@@ -268,8 +378,8 @@ fn reconcile(host: Host, data: &mut Value, install: bool) -> Result<bool> {
         };
         let count = groups.len();
         groups.retain_mut(|group| {
-            let right_event = event == host.event();
-            let matcher = group["matcher"] == host.matcher();
+            let right_event = event == registration.event();
+            let matcher = group["matcher"] == registration.matcher();
             if let Some(entries) = group.get_mut("hooks").and_then(Value::as_array_mut) {
                 let before = entries.len();
                 entries.retain_mut(|entry| {
@@ -284,14 +394,14 @@ fn reconcile(host: Host, data: &mut Value, install: bool) -> Result<bool> {
     });
     if install && !placed {
         let groups = events
-            .entry(host.event())
+            .entry(registration.event())
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .context("Expected an array of hook groups")?;
         groups.push(if host == Host::Cursor {
             desired
         } else {
-            json!({"matcher":host.matcher(), "hooks":[desired]})
+            json!({"matcher":registration.matcher(), "hooks":[desired]})
         });
     }
     if found && events.is_empty() {
@@ -315,8 +425,8 @@ fn read(root: &Path, host: Host) -> Result<Option<(Vec<u8>, Value)>> {
     let Some(bytes) = read_bytes(root, host)? else {
         return Ok(None);
     };
-    let data = serde_json::from_slice(&bytes)
-        .with_context(|| format!("Invalid JSON in {}", host.file()))?;
+    let data =
+        strict::decode(&bytes).with_context(|| format!("Invalid JSON in {}", host.file()))?;
     Ok(Some((bytes, data)))
 }
 
@@ -336,21 +446,31 @@ pub(crate) fn ablate(root: &Path, plan: &mut crate::snapshot::Plan) -> Result<()
         return Ok(());
     }
     for host in Host::ALL {
-        if let Some((bytes, mut data)) = read(root, host)?
-            && reconcile(host, &mut data, false).with_context(|| host.file())?
-        {
-            plan.edit(host.file(), &bytes, encode(host, &data)?);
+        if user_settings(root, host.file())? {
+            continue;
+        }
+        if let Some((bytes, mut data)) = read(root, host)? {
+            let mut changed = reconcile(host, &mut data, false).with_context(|| host.file())?;
+            if host == Host::Claude {
+                changed |= reconcile(Registration::Compact, &mut data, false)
+                    .with_context(|| host.file())?;
+            }
+            if changed {
+                plan.edit(host.file(), &bytes, encode(host, &data)?);
+            }
         }
     }
     Ok(())
 }
 
-fn installed(host: Host, data: &Value) -> Result<bool> {
-    if !mentions_keel(&data["hooks"]) {
+fn installed(registration: impl Into<Registration>, data: &Value) -> Result<bool> {
+    let registration = registration.into();
+    let host = registration.host();
+    if !registration.mentioned(&data["hooks"]) {
         return Ok(false);
     }
     let mut normalized = data.clone();
-    let found = reconcile(host, &mut normalized, true)?;
+    let found = reconcile(registration, &mut normalized, true)?;
     ensure!(
         found && normalized == *data,
         "Malformed or duplicate Keel hook for {}. Check {}.",
@@ -380,7 +500,7 @@ pub(crate) fn diagnose(
                 continue;
             }
         };
-        let data = match serde_json::from_slice(&bytes) {
+        let data = match strict::decode(&bytes) {
             Ok(data) => data,
             Err(e) => {
                 // Other host tools may accept comments or extensions. Inspect
@@ -396,10 +516,15 @@ pub(crate) fn diagnose(
                 continue;
             }
         };
-        match installed(host, &data) {
-            Ok(true) => hooks.push(host.status(root, true)),
-            Ok(false) => {}
-            Err(e) => errors.push(format!("{file}: {e}")),
+        for registration in [Registration::Reminder(host), Registration::Compact] {
+            if registration.host() != host {
+                continue;
+            }
+            match installed(registration, &data) {
+                Ok(true) => hooks.push(registration.status(root, true)),
+                Ok(false) => {}
+                Err(e) => errors.push(format!("{file}: {e}")),
+            }
         }
     }
     hooks
@@ -411,6 +536,7 @@ pub(crate) fn configure(
     global: bool,
     mode: Mode,
     dry_run: bool,
+    compact_project: Option<&Path>,
 ) -> Result<Report> {
     let mut changes = Vec::new();
     let mut report = Report {
@@ -418,24 +544,47 @@ pub(crate) fn configure(
         dry_run,
         ..Report::default()
     };
-    for host in Host::ALL
-        .into_iter()
-        .filter(|h| target.0.is_none_or(|t| t == *h))
-    {
+    let registrations = if compact_project.is_some() {
+        vec![Registration::Compact]
+    } else {
+        Host::ALL
+            .into_iter()
+            .filter(|host| target.0.is_none_or(|selected| selected == *host))
+            .map(Registration::Reminder)
+            .collect()
+    };
+    for registration in registrations {
+        let host = registration.host();
         let file = host.file();
+        if global && host == Host::Claude {
+            if let Some(directory) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+                ensure!(
+                    Path::new(&directory) == root.path.join(".claude"),
+                    "Global Claude hooks are unsupported with a redirected CLAUDE_CONFIG_DIR"
+                );
+            }
+        } else if mode != Mode::Status {
+            ensure!(
+                !redirected_settings(&root.path, file)?,
+                "Refusing a project edit of user settings"
+            );
+        }
         let original = if root.fallback {
             None
         } else {
             read(&root.path, host)?
         };
+        if let Some(project) = compact_project {
+            compact::preflight(project, mode, &mut report.notes)?;
+        }
         let mut data = original
             .as_ref()
             .map_or_else(|| json!({}), |(_, value)| value.clone());
         let state = if mode == Mode::Status {
-            installed(host, &data).with_context(|| file)?
+            installed(registration, &data).with_context(|| file)?
         } else {
             let install = mode == Mode::Install;
-            let found = reconcile(host, &mut data, install).with_context(|| file)?;
+            let found = reconcile(registration, &mut data, install).with_context(|| file)?;
             if (!install && !found) || original.as_ref().is_some_and(|(_, v)| *v == data) {
                 report.skipped.push(file);
             } else {
@@ -451,7 +600,7 @@ pub(crate) fn configure(
             }
             if dry_run { found } else { install }
         };
-        let row = host.status(&root.path, state);
+        let row = registration.status(&root.path, state);
         if let Some(note) = row.scope_note {
             report.notes.push(note);
         }
@@ -480,7 +629,7 @@ pub(crate) fn configure(
 }
 
 const REMINDER: &str = "Lead with your judgment in the user's language. Skip pleasantries and templates. Flag faulty premises. When unclear, check code and Keel context first, then ask only about unresolved choices with recommended defaults. Sketch complex flows, architecture or tradeoffs (terminal ASCII, document Mermaid). State actual checks, results, gaps and risks.";
-const CODE_CONTEXT_REMINDER: &str = "Remote semantic code search is enabled: for conceptual, cross-file, or unfamiliar code discovery, prefer keel_code_search (pass root when needed; lexical: true + noSync: true for fast exact symbol lookup) over blind multi-round grep/glob; use rg/file reads for exact literals, call sites, or full surrounding context.";
+const CODE_CONTEXT_REMINDER: &str = "Remote search enabled. For intent, cross-file or unfamiliar code, call keel_code_search (query, absolute root) before rg/grep/glob or bulk reads. No MCP? Use keel -C <repo> code search \"<query>\". Known symbol: lexical: true + noSync: true (--lexical --no-sync, still remote). Reserve rg for literals, regex, config, follow-up inspection or gaps when search is unavailable, disallowed or incomplete.";
 
 fn code_context_enabled(root: &Path) -> bool {
     crate::context_client::settings::load(root).is_ok_and(|settings| settings.enabled)

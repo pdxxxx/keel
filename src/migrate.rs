@@ -335,13 +335,16 @@ pub(crate) fn scan(root: &Path) -> Result<Inventory> {
         }
     }
     for file in Host::ALL.map(Host::file) {
+        if hook::user_settings(root, file)? {
+            continue;
+        }
         let path = safe_path(root, file)?;
         if !path.is_file() {
             continue;
         }
         let raw = fs::read_to_string(path)?;
         let names = references(root, file, &hooks)?;
-        match serde_json::from_str(&raw) {
+        match hook::strict::decode(raw.as_bytes()) {
             Ok(mut data) => {
                 if clean_settings(&mut data, &names) {
                     inventory.add("trellis", "conflict", file);
@@ -465,7 +468,7 @@ pub(crate) fn cleanup(root: &Path, state: Option<&Path>, dry_run: bool) -> Resul
             }
         } else if Host::ALL.iter().any(|host| host.file() == file) {
             let bytes = fs::read(path)?;
-            let mut data: Value = serde_json::from_slice(&bytes)
+            let mut data = hook::strict::decode(&bytes)
                 .with_context(|| format!("Cannot safely edit {file}"))?;
             ensure!(
                 clean_settings(&mut data, &references(root, file, &hooks)?),

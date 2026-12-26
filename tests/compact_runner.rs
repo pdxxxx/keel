@@ -1,0 +1,458 @@
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_keel");
+const CASE: &str = "KEEL_SYNTHETIC_COMPACT_CHILD";
+
+fn emit(mode: &str) -> ! {
+    fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open("calls")
+        .unwrap()
+        .write_all(b"x")
+        .unwrap();
+    if mode == "wait" {
+        let mut lock = fs::OpenOptions::new();
+        lock.create_new(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            lock.share_mode(0);
+        }
+        let _guard = lock.open("held").unwrap();
+        fs::write("ready", b"ok").unwrap();
+        std::thread::sleep(Duration::from_secs(15));
+        std::process::exit(5);
+    }
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    if mode == "interior" {
+        stdout
+            .write_all(&fs::read("interior.log").unwrap())
+            .unwrap();
+        stderr.write_all("stderr 尾部 🦀\n".as_bytes()).unwrap();
+        std::process::exit(43);
+    }
+    if mode == "closed-output" {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !Path::new("closed").is_file() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stdout.write_all(b"test example ... ok\n").unwrap();
+        std::process::exit(101);
+    }
+    if mode == "binary" {
+        stdout.write_all(b"raw\x00\xfe\xff").unwrap();
+        stderr.write_all(b"other\xff").unwrap();
+        std::process::exit(7);
+    }
+    if mode == "split" {
+        stdout.write_all(b"warmup\ntoken ").unwrap();
+        stdout.flush().unwrap();
+        stderr.write_all(b"PrivacyProbe\nfinished\n").unwrap();
+        std::process::exit(7);
+    }
+    if matches!(mode, "split-field" | "prior-line" | "short-body") {
+        let (left, right) = match mode {
+            "prior-line" => (
+                "Authoriz\nordinary line\n",
+                "startup\nat\nion: PrivacyProbe\n",
+            ),
+            "short-body" => ("warmup\nsk-ab", "PrivacyProbe\n"),
+            _ => ("Authoriz", "ation: PrivacyProbe\n"),
+        };
+        stderr.write_all(left.as_bytes()).unwrap();
+        stderr.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        stdout.write_all(right.as_bytes()).unwrap();
+        if mode == "short-body" {
+            stdout
+                .write_all(&b"test routine ... ok\n".repeat(15_000))
+                .unwrap();
+        }
+        std::process::exit(7);
+    }
+    if matches!(mode, "reverse" | "reverse-clipped") {
+        stderr.write_all(b"Authorization: Bearer ").unwrap();
+        stderr.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        stdout.write_all(b"PrivacyProbe\nfinished\n").unwrap();
+        if mode == "reverse-clipped" {
+            stdout
+                .write_all(&b"test routine ... ok\n".repeat(15_000))
+                .unwrap();
+        }
+        std::process::exit(7);
+    }
+    if matches!(mode, "one" | "balanced") {
+        let (rows, errors) = if mode == "one" {
+            (10_800, 1)
+        } else {
+            (6_800, 6_800)
+        };
+        stdout
+            .write_all(&b"test tests::alpha ... ok\n".repeat(rows))
+            .unwrap();
+        stderr
+            .write_all(&b"    Checking small v1.0.0\n".repeat(errors))
+            .unwrap();
+        std::process::exit(101);
+    }
+    stderr
+        .write_all(b"error[E0123]: first failure\n  --> src/location.rs:19:7\n")
+        .unwrap();
+    for index in 0..12_000 {
+        writeln!(stdout, "test passes::{index} ... ok").unwrap();
+        writeln!(stderr, "    Checking dependency{index} v1.0.2").unwrap();
+    }
+    writeln!(
+        stdout,
+        "EXECUTED PostgreSQL integration\ntest result: ok. 12000 passed; 0 failed; 0 ignored"
+    )
+    .unwrap();
+    writeln!(stderr, "warning: last diagnostic").unwrap();
+    std::process::exit(mode.parse().unwrap());
+}
+
+fn client(dir: &Path) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .current_dir(dir)
+        .envs(
+            [
+                "HOME",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "XDG_CACHE_HOME",
+                "XDG_STATE_HOME",
+            ]
+            .map(|name| (name, dir)),
+        )
+        .env("KEEL_CEILING_DIRS", dir)
+        .env_remove("KEEL_CONTEXT_URL")
+        .env_remove("KEEL_CONTEXT_KEY")
+        .env_remove("KEEL_CONTEXT_CONFIG")
+        .env_remove("KEEL_COMPACT_STORAGE");
+    command
+}
+
+fn wrapper(dir: &Path, cargo: &Path, mode: &str, flags: &[&str]) -> Command {
+    let mut command = client(dir);
+    command
+        .env(CASE, mode)
+        .arg("run")
+        .args(flags)
+        .arg("--")
+        .arg(cargo)
+        .arg("test")
+        .stdin(Stdio::null());
+    command
+}
+
+#[test]
+fn machine_json_on_either_native_stream_bypasses_measurement() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let cargo = dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    let source = dir.join("child.rs");
+    fs::write(
+        &source,
+        r#"
+use std::{fs, io::{self, Write}};
+fn main() {
+    assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), ["test", "--locked"]);
+    fs::OpenOptions::new().append(true).create(true).open("calls").unwrap().write_all(b"x").unwrap();
+    io::stdout().write_all(&fs::read("out").unwrap()).unwrap();
+    io::stdout().flush().unwrap();
+    io::stderr().write_all(&fs::read("err").unwrap()).unwrap();
+    std::process::exit(43);
+}
+"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("rustc")
+            .current_dir(dir)
+            .arg(&source)
+            .arg("-o")
+            .arg(&cargo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let items = "{\"event\":\"task\"},\r\n".repeat(18_000) + "{\"event\":\"last\"}]\r\n";
+    let tail = "{\"event\":\"task\",\"ok\":true}\r\n";
+    let cases = [
+        format!("[ {items}"),
+        format!(" [{items}"),
+        format!("{}{tail}", " ".repeat(278_528)),
+        format!("{}\r\n{}{tail}", " ".repeat(262_142), " ".repeat(16_384)),
+    ];
+    let other = "ordinary diagnostic 🐳\r\n";
+    for input in &cases {
+        for (stdout, stderr) in [(input.as_str(), other), (other, input.as_str())] {
+            fs::write(repo.join("out"), stdout).unwrap();
+            fs::write(repo.join("err"), stderr).unwrap();
+            let result = client(dir)
+                .current_dir(&repo)
+                .args(["run", "--compact", "--"])
+                .arg(&cargo)
+                .args(["test", "--locked"])
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(43));
+            assert!(result.stdout == stdout.as_bytes() && result.stderr == stderr.as_bytes());
+        }
+    }
+    assert_eq!(fs::read(repo.join("calls")).unwrap(), b"xxxxxxxx");
+    let metadata = |args: &[&str]| {
+        let result = client(dir)
+            .current_dir(&repo)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(result.status.success() && result.stderr.is_empty());
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    assert_eq!(metadata(&["gain", "--project"])["totals"]["runs"], 0);
+    assert_eq!(metadata(&["output", "list"]), serde_json::json!([]));
+}
+
+#[test]
+fn cargo_test_streams_are_independent_even_on_cancel_and_failure() {
+    if let Ok(mode) = std::env::var(CASE) {
+        emit(&mode);
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let cargo = dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(std::env::current_exe().unwrap(), &cargo).unwrap();
+    let raw = wrapper(dir, &cargo, "7", &[]).output().unwrap();
+    assert_eq!(raw.status.code(), Some(7), "{raw:?}");
+    assert!(raw.stdout.len() > 260_000 && raw.stderr.len() > 260_000);
+    let full = wrapper(dir, &cargo, "7", &["--full"]).output().unwrap();
+    assert_eq!(full.stdout, raw.stdout);
+    assert_eq!(full.stderr, raw.stderr);
+    let machine = wrapper(dir, &cargo, "7", &["--compact"])
+        .arg("--")
+        .arg("--message-format=json")
+        .output()
+        .unwrap();
+    assert_eq!(machine.status.code(), Some(7));
+    assert_eq!(machine.stdout, raw.stdout);
+    assert_eq!(machine.stderr, raw.stderr);
+    for code in [0, 1, 7, 101] {
+        let output = wrapper(dir, &cargo, &code.to_string(), &["--compact"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stdout.len() < 2048 && stderr.len() < 2048);
+        assert!(stdout.contains("12000 passed") && stdout.contains("EXECUTED PostgreSQL"));
+        assert!(
+            stderr.contains("src/location.rs:19:7") && stderr.contains("warning: last diagnostic")
+        );
+        assert!(!stdout.contains("first failure") && !stderr.contains("EXECUTED"));
+    }
+    let binary = wrapper(dir, &cargo, "binary", &["--compact"])
+        .output()
+        .unwrap();
+    assert_eq!(binary.status.code(), Some(7));
+    assert!(binary.stdout.ends_with(b"raw\x00\xfe\xff"));
+    assert_eq!(binary.stderr, b"other\xff");
+    assert_eq!(fs::read(dir.join("calls")).unwrap(), b"xxxxxxxx");
+
+    let mut closed = wrapper(dir, &cargo, "closed-output", &["--compact"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(closed.stdout.take());
+    fs::write(dir.join("closed"), b"ok").unwrap();
+    let result = closed.wait_with_output().unwrap();
+    assert_eq!(result.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("command was not retried"));
+    assert_eq!(fs::read(dir.join("calls")).unwrap(), b"xxxxxxxxx");
+
+    let mut child = wrapper(dir, &cargo, "wait", &["--compact"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dir.join("ready").is_file() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    #[cfg(windows)]
+    {
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        while fs::File::open(dir.join("held")).is_err() {
+            assert!(Instant::now() < deadline, "cancelled child still owns lock");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let signal = Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status()
+            .unwrap();
+        assert!(signal.success());
+        assert_eq!(child.wait().unwrap().signal(), Some(15));
+    }
+    assert_eq!(fs::read(dir.join("calls")).unwrap(), b"xxxxxxxxxx");
+
+    let repo = dir.join("marked");
+    let nested = repo.join("nested");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir(&nested).unwrap();
+    let metadata = |args: &[&str]| -> serde_json::Value {
+        let result = client(dir)
+            .current_dir(&repo)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    assert_eq!(metadata(&["gain"])["totals"]["runs"], 0);
+    let (header, _) = std::str::from_utf8(&raw.stdout)
+        .unwrap()
+        .split_once("test passes::0")
+        .unwrap();
+    for (index, mode) in ["one", "balanced"].into_iter().enumerate() {
+        let result = wrapper(dir, &cargo, mode, &["--compact"])
+            .current_dir(&nested)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(101));
+        assert!(result.stdout.len() < 1024 && result.stderr.len() < 1024);
+        let listing = metadata(&["output", "list"]);
+        assert_eq!(listing.as_array().unwrap().len(), index + 1);
+        let latest = &listing[0];
+        assert_eq!(latest.as_object().unwrap().len(), 5);
+        assert_eq!(latest["family"], "cargo-test");
+        assert_eq!(latest["partial"], false);
+        assert_eq!(latest["redacted"], false);
+        assert!(latest["createdAtUnix"].is_i64());
+        let id = latest["outputId"].as_str().unwrap();
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(id));
+        let gain = metadata(&["gain", "--project", "--daily"]);
+        assert_eq!(gain["totals"]["runs"], index + 1);
+        assert_eq!(gain["totals"]["recoveredRuns"], index);
+        for _ in 0..2 {
+            let output = metadata(&["output", "show", id, "--full"]);
+            assert_eq!(output["partial"], false);
+            let text = output["text"].as_str().unwrap();
+            let (rows, errors) = if mode == "one" {
+                (10_800, 1)
+            } else {
+                (6_800, 6_800)
+            };
+            let out = "test tests::alpha ... ok\n".repeat(rows);
+            let err = "    Checking small v1.0.0\n".repeat(errors);
+            assert_eq!(text, format!("{header}{out}{err}"));
+        }
+    }
+    assert_eq!(metadata(&["gain"])["totals"]["recoveredRuns"], 2);
+    assert_eq!(fs::read(nested.join("calls")).unwrap(), b"xx");
+    let repeated = "test routine ... ok\n".repeat(15_000);
+    for (mode, original) in [
+        (
+            "split",
+            "warmup\ntoken \nPrivacyProbe\nfinished\n".to_owned(),
+        ),
+        (
+            "reverse",
+            "PrivacyProbe\nfinished\nAuthorization: Bearer ".to_owned(),
+        ),
+        (
+            "reverse-clipped",
+            format!("PrivacyProbe\nfinished\n{repeated}Authorization: Bearer "),
+        ),
+        ("split-field", "ation: PrivacyProbe\nAuthoriz".to_owned()),
+        (
+            "prior-line",
+            "startup\nat\nion: PrivacyProbe\nAuthoriz\nordinary line\n".to_owned(),
+        ),
+        (
+            "short-body",
+            format!("PrivacyProbe\n{repeated}warmup\nsk-ab"),
+        ),
+    ] {
+        let result = wrapper(dir, &cargo, mode, &["--compact"])
+            .current_dir(&nested)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(7));
+        let list = metadata(&["output", "list"]);
+        assert!(!list.to_string().contains("PrivacyProbe"));
+        let id = list[0]["outputId"].as_str().unwrap();
+        let original = format!("{header}{original}");
+        for _ in 0..2 {
+            let saved = metadata(&["output", "show", id, "--full"]);
+            assert_eq!(saved["text"], original);
+            assert_eq!(saved["partial"], false);
+            assert_eq!(saved["redacted"], false);
+        }
+    }
+    assert_eq!(fs::read(nested.join("calls")).unwrap(), b"xxxxxxxx");
+    let gain = metadata(&["gain", "--project"]);
+    assert_eq!(gain["totals"]["runs"], 8);
+    assert_eq!(gain["totals"]["recoveredRuns"], 8);
+    let mut inputs = gain["totals"]["inputChars"].as_u64().unwrap();
+    let mut outputs = gain["totals"]["outputChars"].as_u64().unwrap();
+    for offset in [262_143, 262_144, 262_145] {
+        for length in [15, 280_000] {
+            let row = "test cases::ordinary ... ok\r\n";
+            let mut source = row.repeat((offset - header.len() - 2) / row.len());
+            source.push_str(&".".repeat(offset - header.len() - source.len() - 2));
+            source.push_str("\r\n");
+            let tail = format!("{{worker 17}} {} 🦀\r\nerror: final\n", "x".repeat(length));
+            source.push_str(&tail);
+            fs::write(nested.join("interior.log"), &source).unwrap();
+            let result = wrapper(dir, &cargo, "interior", &["--compact"])
+                .current_dir(&nested)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(43));
+            assert!(result.stdout.ends_with(tail.as_bytes()));
+            let stderr = "stderr 尾部 🦀\n";
+            assert_eq!(result.stderr, stderr.as_bytes());
+            let original = format!("{header}{source}{stderr}");
+            inputs += original.chars().count() as u64;
+            outputs += (std::str::from_utf8(&result.stdout).unwrap().chars().count()
+                + stderr.chars().count()) as u64;
+            let list = metadata(&["output", "list"]);
+            let id = list[0]["outputId"].as_str().unwrap();
+            let saved = metadata(&["output", "show", id, "--full"]);
+            assert!(saved["text"] == original && saved["partial"] == false);
+        }
+    }
+    let totals = &metadata(&["gain", "--project"])["totals"];
+    assert_eq!(totals["runs"], 14);
+    assert_eq!(totals["recoveredRuns"], 14);
+    assert_eq!(totals["inputChars"], inputs);
+    assert_eq!(totals["outputChars"], outputs);
+    assert_eq!(fs::read(nested.join("calls")).unwrap(), b"xxxxxxxxxxxxxx");
+    #[cfg(target_os = "macos")]
+    let dir = dir.join("Library/Application Support");
+    let bytes = fs::read(dir.join("keel-compact-v1/ledger")).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("PrivacyProbe"));
+}

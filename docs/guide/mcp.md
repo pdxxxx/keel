@@ -16,6 +16,8 @@ Discovery recognizes `.keel/config.yaml` or `.git`, stops at HOME, filesystem ro
 
 Use `plan: true` on `keel_verify` for a preview or `record: true` with `task` to save the result of a real run. Reads and pings can finish during verification; mutations and further verifications queue. Match replies by JSON-RPC ID. Supply `gates`, `paths` and `repos` as arrays of nonblank strings; bad inputs are errors rather than broader selections.
 
+Set [`outputMode`](../compact-verify.md) to `compact`, `full` or `failures-only` for measured gates. Omit it for the default tail without Compact recording. All three explicit modes can store original output locally as plain text, including secrets. Set `KEEL_COMPACT_STORAGE=counts` or `off` in the MCP server environment before sensitive work. Only saved output has an `outputId`; read it with `keel output show <id>` in that gate's repository. MCP runs configured gates only, not arbitrary commands.
+
 The tool's JSON text payload retains `root` and `rootFallback`; former arrays are in `items`. The outer MCP tool result exposes those fields only inside its standard `_meta` object (for example, `"_meta": {"root": "/path/to/project", "rootFallback": false}`). If root resolution fails, the tool error returns `"_meta": {"root": null}`. Cancel verification with `notifications/cancelled`; only the gate process trees started for that verification are stopped.
 
 ## Exposed tools (15)
@@ -31,7 +33,7 @@ The tool's JSON text payload retains `root` and `rootFallback`; former arrays ar
 | `keel_task_create` | `{ title, slug?, repos?, root? }` | Create task directory with `meta.json` and `spec.md` |
 | `keel_task_show` | `{ id, includeLinked?, repos?, root? }` | Read task metadata and full `spec.md`, including optional `openQuestions` |
 | `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive"\|"link"\|"unlink", repos?, root? }` | Update or archive a task; `done` returns `distillHint` and optional `openQuestionsHint` |
-| `keel_verify` | `{ gates?, git?, staged?, base?, plan?, record?, failFast?, jobs?, linked?, repos?, task?, root? }` | Run configured gates with timeout and output-cap protection |
+| `keel_verify` | `{ gates?, git?, staged?, base?, plan?, record?, outputMode?, failFast?, jobs?, linked?, repos?, task?, root? }` | Run configured gates with timeout and output-cap protection |
 | `keel_context` | `{ git?, paths?, task?, includeLinked?, repos?, includeBody?, sessionLimit?, hotspotLimit?, root? }` | Read an agent's startup summary, including `task.openQuestions` when available |
 | `keel_hotspots` | `{ commits?, limit?, root? }` | Rank existing files by recent bugfix churn |
 | `keel_mem_search` | `{ query, intent?, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, includeWorktrees?, root? }` | Find the best match per session across 7 local sources |

@@ -336,6 +336,10 @@ pub(crate) fn apply(
     );
     let mut entries = Vec::new();
     for (name, change) in &plan.files {
+        ensure!(
+            !crate::hook::user_settings(root, name)?,
+            "Refusing to snapshot user settings: {name}"
+        );
         let path = safe_path(root, name)?;
         let hash = file_hash(&path)?;
         ensure!(
@@ -509,6 +513,10 @@ pub(crate) fn restore(
     for entry in &manifest.entries {
         let name = &entry.relative_path;
         let target = safe_path(root, name)?;
+        ensure!(
+            !crate::hook::user_settings(root, name)?,
+            "Refusing to restore over user settings: {name}"
+        );
         ensure!(
             names.insert(path_key(&target)),
             "Duplicate snapshot path: {name}"

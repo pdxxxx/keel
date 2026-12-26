@@ -7,7 +7,7 @@ Keel 是一个单文件纯 Rust 可执行程序（`keel`），CLI 与 提供 15 
 Keel 假设你正在使用的编码工具（Claude Code、Codex、Cursor、OpenCode、Antigravity）本身擅长规划、代码搜索和原生子 Agent 调度，因此刻意不做以下事情：
 
 - 不定义自定义子 Agent 角色或派发规则。
-- 不自动安装 Hook，不拦截 `PreToolUse`。[可选提醒](./commands.md#keel-hook)直接调用同一二进制程序，只读上下文，退出码始终为 0。
+- 不自动安装 Hook，不做权限决策。[可选提醒](./commands.md#keel-hook)只读上下文，退出码始终为 0。`PreToolUse` 的唯一例外是[单独开启的 Claude Bash 输入改写](../../compact-hooks.md)，仍由宿主审批。
 - 核心运行不依赖 Python 或 Node.js（npm 上的 `@pdxxxx/keel` 是零依赖极薄启动器，安装时从 GitHub Releases 下载并校验 SHA-256）。
 - 不内置任何大模型 API 密钥依赖。
 - 不强制为小改动创建任务目录。

@@ -1,0 +1,210 @@
+# Compact output and local gain
+
+**Compact saves eligible output locally as plain text by default.** A command
+that prints a password, token or private data can put it in the cache.
+Keel does not detect or hide secrets in this text. Choose the storage mode
+in the Keel process environment **before running sensitive commands**:
+
+| `KEEL_COMPACT_STORAGE` | Behavior |
+| --- | --- |
+| Unset or `full` | Keep measurements and complete eligible output as plain text. |
+| `counts` | Keep measurements without storing new transcripts. Existing IDs remain readable. |
+| `off` or an unknown value | Disable recording, reading and uploading. |
+
+Changing modes does not delete existing records or hide displayed output.
+Only explicit `keel gain --sync` sends usage counters, never transcripts.
+Keel imposes no output size quota. Large logs can fill the disk. New files
+use ordinary OS permissions, so anyone with access to them can read them.
+
+## Recover an output
+
+```sh
+keel output list --json
+keel output show <id>
+keel output show <id> --full
+keel output show <id> --lines 4:12 --json
+```
+
+Use the same marked repository (or `-C` pointing into it). Keel resolves the
+real root, not a user label, Git remote or linked project. HOME, the user
+configuration directory, discovery ceilings and unmarked directories are
+not Compact workspaces. An ID is 32 lowercase hex characters, never a
+filename. A foreign, invalid, missing or expired ID cannot be recovered.
+Keel does **not** run the original command again.
+
+`output list` shows unexpired entries for this repository only, newest
+save first. Its JSON is a bare array of `outputId`, `family`,
+`createdAtUnix` (UTC seconds), `partial` and `redacted`. It contains no
+paths, commands or previews, and does not count as recovery or sweep the
+cache. Compare IDs before and after a captured command: not every run
+gets an ID, and concurrent writers can add entries. For a linked verify
+gate use its own `outputId` and `-C` pointing to that repository.
+
+The default preview stops at 80 lines or 8,192 Unicode scalar values.
+`--full` means all **retained** text. `--lines A:B` uses inclusive 1-based
+line numbers; a start past the end is an error and an end past the last
+line is clipped. Text goes to stdout without an extra newline. Notices go
+to stderr; JSON provides `text`, `partial`, `redacted`, `preview` and
+`clipped` instead. Successful JSON responses also use Keel's local root
+envelope. Do not confuse it with the upload payload.
+
+## Local measurements
+
+```sh
+keel gain
+keel gain --daily --project --json
+keel gain --sync --dry-run --json
+keel gain --sync
+```
+
+`gain` summarizes this user's local projects over today and the previous
+89 UTC days. `--project` restricts it to the selected root; `--daily` adds
+UTC dates. Families are always included. The recorder receives measured
+input/output character counts, **not** bytes or preview lengths.
+`expansionChars` sums positive per-run overhead; `netSavedChars` and
+`netOverheadChars` express the two directions of the aggregate difference.
+`estimatedTokensSaved` is `(inputChars - outputChars) / 4`, possibly
+negative. This is not a tokenizer, cost or billable usage. Search savings
+are unavailable. Recovery rate is distinct recovered records divided by
+runs (null with no runs). The first successful `output show` for an ID
+counts once in the original run's UTC bucket, whether it prints a preview,
+a range or the full text. Keel waits for the requested output to finish
+writing and flushing. Opening an ID, an in-flight read, a failed write or
+a broken pipe does not count, even if the shell treats a broken pipe as
+success. Repeat and concurrent successful reads do not add more credit.
+
+If saving the count fails **after** delivery, Keel reports that separately
+on stderr and does not print the output again. You can read the same ID
+again without rerunning the command or double-counting. Existing recovery
+counts are not recalculated. Only explicit sync sends updated totals.
+
+## What is stored
+
+| OS | Local directory |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\keel-compact-v1` on a local drive |
+| macOS | `$HOME/Library/Application Support/keel-compact-v1` |
+| Other Unix | `$XDG_STATE_HOME/keel-compact-v1`, or `$HOME/.local/state/keel-compact-v1` if unset |
+
+There is no cwd fallback or per-command storage path option. Keep these
+directories on trusted local filesystems outside repositories, custom
+indexing directories, shared folders and backups. Keel checks canonical
+boundaries and repository markers, rejects symlink/reparse traversal and
+multi-link data/lock files. Windows uses inherited permissions. On Unix,
+normal file and directory creation respects the process umask. Compact
+does not set a custom ACL, require a particular owner or permission mode,
+or change permissions on existing files. Storage is not encrypted.
+
+One per-user file lock serializes threads and processes with a five-second
+wait bound. The versioned ledger is checksummed for corruption detection,
+not authenticated against a malicious local writer. New transcripts are
+separate files, not embedded in the ledger. Keel streams into temporary
+files, publishes the synced output without overwriting another file, then
+atomically replaces the index. It verifies length and checksum before
+showing text. A failed or unsafe read does not reset the ledger. If a
+save fails there may be no ID; the original command is never retried.
+
+The directory name stays `keel-compact-v1`. On a successful write the
+ledger uses format 5. Version 4 IDs keep their original text and flags until
+expiry. Keel cannot restore missing parts of an older capture. `redacted`
+is historical metadata only; new records always report `false`. Version
+1–3 IDs retired by version 4 remain unavailable. Keel checks older ledgers'
+integrity and keeps counters, prior recoveries, destinations, revisions and
+acknowledgements. Listing, reporting and dry runs leave old files unchanged.
+Clients limited to format 4 cannot read the new index.
+
+Outputs expire after 24 hours. Expired outputs and out-of-window old
+buckets (including unsent ones) are removed lazily on recording, first
+recovery or attempted recovery of an expired owned ID. A read-only report
+or preview does not sweep files. Expiration prevents retrieval; it is not
+secure erasure. Without subsequent writes bytes can remain, and a process
+crash can leave staging or unindexed files. Keel never scans the directory
+deleting files that merely look like entries.
+
+### What recovery preserves
+
+Compact records original output, not the reduced display. It does not
+collect argv or the process environment, but anything a command prints
+can be saved. It keeps stdout first, then stderr, inserting one LF between
+nonempty streams if stdout lacks a final LF. It does not reconstruct their
+timing. Processing both streams may temporarily need additional disk space.
+
+Display and preview limits do not shorten the saved output. `--full`
+streams the complete stored text, including long lines and original CRLF.
+`partial` can indicate that an older client only saved a prefix.
+Empty output, binary or
+invalid UTF-8 data, replacement characters, control characters other than
+tabs and LF/CRLF, and common bidi overrides or isolates are not eligible
+for recovery. This includes ANSI escape sequences. These are text and
+terminal safety checks, not protection against sensitive content.
+
+## Explicit sync
+
+Only `gain --sync` publishes counters. No background submission, automatic
+retry, code/memory sync or workspace creation is performed. It always
+selects one marked root; the service must already recognize its workspace
+for the authenticated tenant/device and grant access. The context settings
+must be enabled with a device key and HTTPS (plain HTTP only for literal
+loopback IPs). A repository-local URL cannot borrow a user/environment
+key. Redirects are not followed. Context settings are resolved locally
+when recording to bind the bucket to a fingerprint of the endpoint and
+key. Neither value is saved verbatim in the ledger.
+
+Unconfigured runs stay local only. Changing the URL or device key starts a
+distinct stream, never a transfer of old counts. Restore the original
+settings to retry that scope. `--sync --dry-run` shows current-project
+totals, eligible pending **absolute** counts, excluded buckets and the
+batch limit without POSTs or state writes. The outer project totals may
+include local-only and other-destination counts. Neither preview nor
+ordinary gain can establish that the remote workspace exists.
+
+```mermaid
+sequenceDiagram
+    participant C as Explicit gain sync
+    participant L as Locked local ledger
+    participant S as Context service
+    C->>L: Read current pending snapshots
+    L-->>C: Release lock
+    C->>S: POST one absolute bucket, bearer auth
+    S-->>C: 200 applied or unchanged, exact revision
+    C->>L: Reopen and mark only acknowledged revisions
+    L-->>C: Newer increments still pending
+```
+
+The only route is `POST /v1/compact/usage` with plain `application/json`.
+Each object contains exactly `workspaceKey`, `sourceId`, `day`, `family`,
+`revision`, `runs`, `inputChars`, `outputChars`, `recoveredRuns`. No
+transcript, command, path, output ID, environment, query, label, device ID
+or tenant claim is sent. The workspace key is the existing context hash.
+The 128-bit random source is per workspace/destination counter stream,
+not a machine ID. Families are `cargo-test`, `cargo-build`, `git-status`,
+`git-diff`, `git-log`, `pytest`, `node-test`, `rg`, `json`, `log` and
+`generic` (including unknown input families).
+
+Each new run or distinct recovery increases the revision. Counters are
+nonnegative integers at most `9007199254740991`. Retries send the same
+revision unless counts changed. Each invocation attempts at most 16
+snapshots, oldest first, stops starting requests after 30 seconds, and
+caps each request at 10 seconds or the shorter context timeout. Check
+`remainingBuckets` even on success. HTTP failures (including older
+services), dropped responses, malformed or mismatched acknowledgements
+and `stale` are not accepted. Failures report sanitized reasons, not
+response bodies. Retry explicitly after checking the configuration. For
+stale/conflicting revisions, reconcile the stream with the service
+operator; the client does not guess remote counters or advance revisions
+to defeat a conflict. Do not copy or roll back a live ledger across
+machines. Starting from empty state generates fresh source IDs.
+
+## Engine and verification integration
+
+Call `crate::compact_store::record(root, family, input_chars, output_chars,
+retained)` **once** at completion per eligible run, stdin
+compaction or verification gate, not once per stream. Use the absolute
+marked root, measured Unicode scalar counts and an optional streamed
+transcript of original text before display compaction. Supply `None` when
+unsafe or unavailable. Preserve
+original exit status, cancellation, failure diagnostics, proof and default
+verification semantics independently. `Ok(Some(id))` permits an optional
+recovery hint on an appropriate human-facing channel. `Ok(None)` and
+errors must not trigger retries, alter execution outcomes, contaminate
+pipes/JSON or fabricate recovery hints. The recorder does not run commands.

@@ -10,9 +10,14 @@ use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
 use std::{
     env,
-    io::{self, BufReader, BufWriter, Write},
+    io::{self, BufReader, BufWriter, IsTerminal, Write},
     path::PathBuf,
 };
+
+const COMPACT_STORAGE_HELP: &str = "Compact saves complete eligible output locally as plain text by default, including secrets. \
+Files use ordinary OS permissions. Large logs can fill the disk. \
+Set KEEL_COMPACT_STORAGE=counts to record only measurements or KEEL_COMPACT_STORAGE=off to disable storage. \
+Only explicit `keel gain --sync` sends aggregate counters, never transcripts.";
 
 #[derive(Parser)]
 #[command(
@@ -39,6 +44,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(about = "Run literal argv once; keep redirected or unsupported output unchanged", after_help = COMPACT_STORAGE_HELP)]
+    Run {
+        #[arg(
+            long,
+            conflicts_with = "compact",
+            help = "Inherit all streams without filtering"
+        )]
+        full: bool,
+        #[arg(
+            long,
+            help = "Also reduce recognized human text when output is redirected"
+        )]
+        compact: bool,
+        #[arg(last = true, required = true, num_args = 1.., value_name = "COMMAND")]
+        argv: Vec<std::ffi::OsString>,
+    },
+    #[command(about = "Reduce stdin as text without executing anything", after_help = COMPACT_STORAGE_HELP)]
+    Compact {
+        #[arg(
+            long,
+            help = "cargo-test, cargo-build, git-status, git-diff, git-log, pytest, node-test, rg, json, log or generic"
+        )]
+        format: String,
+    },
     #[command(about = "Initialize Keel without replacing user configuration")]
     Init {
         #[arg(short, long)]
@@ -66,15 +95,33 @@ enum Action {
     Doctor,
     #[command(
         subcommand,
-        about = "Manage optional read-only prompt and session reminders"
+        about = "Manage optional reminders and separately enabled shell compaction"
     )]
     Hook(Hook),
     #[command(subcommand, about = "List, match, author and check engineering rules")]
     Rules(Rules),
     #[command(subcommand, about = "Create and maintain task contracts")]
     Task(Task),
-    #[command(about = "Run deterministic verification gates")]
+    #[command(about = "Run deterministic verification gates", after_help = COMPACT_STORAGE_HELP)]
     Verify {
+        #[arg(
+            long,
+            group = "output_mode",
+            help = "Reduce gate output while reading both streams"
+        )]
+        compact: bool,
+        #[arg(
+            long,
+            group = "output_mode",
+            help = "Show uncompressed output up to each gate's configured tail limit"
+        )]
+        full: bool,
+        #[arg(
+            long,
+            group = "output_mode",
+            help = "Suppress routine success output, keeping evidence and all gate results"
+        )]
+        failures_only: bool,
         #[arg(long, help = "Explain which gates would run without executing them")]
         plan: bool,
         #[arg(
@@ -131,6 +178,19 @@ enum Action {
     Code(Code),
     #[command(subcommand, about = "Synchronize opt-in remote context")]
     Index(Index),
+    #[command(subcommand, about = "Recover local plain-text Compact output without rerunning", after_help = COMPACT_STORAGE_HELP)]
+    Output(Output),
+    #[command(about = "Summarize local Compact usage; only --sync sends counters")]
+    Gain {
+        #[arg(long, help = "Include UTC daily summaries")]
+        daily: bool,
+        #[arg(long, help = "Restrict to the selected repository")]
+        project: bool,
+        #[arg(long, help = "Send pending aggregates for this registered workspace only")]
+        sync: bool,
+        #[arg(long, requires = "sync", help = "Preview scope and counters without sending")]
+        dry_run: bool,
+    },
     #[command(
         subcommand,
         about = "Inspect and safely retire conflicting workflow files"
@@ -164,6 +224,20 @@ struct LinkedArgs {
         help = "Add a repository by configured name or path; repeatable"
     )]
     repos: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum Output {
+    #[command(about = "List retained IDs for this repository, newest first, without reading output")]
+    List,
+    #[command(about = "Read a retained plain-text transcript for this repository", after_help = COMPACT_STORAGE_HELP)]
+    Show {
+        id: String,
+        #[arg(long, conflicts_with = "lines", help = "Show all retained text")]
+        full: bool,
+        #[arg(long, value_name = "A:B", help = "Show inclusive lines, numbered from 1")]
+        lines: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -273,8 +347,14 @@ enum Rules {
 }
 #[derive(Args)]
 struct HookEdit {
-    #[arg(long, value_name = "claude|codex|gemini|cursor|all")]
+    #[arg(
+        long,
+        visible_alias = "host",
+        value_name = "claude|codex|gemini|cursor|all"
+    )]
     target: hook::Target,
+    #[arg(long, help = "Manage the independent shell rewrite (Claude only)")]
+    compact: bool,
     #[arg(long, help = "Use host settings in your home directory")]
     global: bool,
     #[arg(long)]
@@ -285,23 +365,28 @@ struct HookEdit {
 enum Hook {
     /// Register a command in the selected host settings
     Install(HookEdit),
-    /// Remove only Keel reminders
+    /// Remove only the selected Keel registration
     Uninstall(HookEdit),
     /// Check registrations without changing settings
     Status {
         #[arg(
             long,
+            visible_alias = "host",
             default_value = "all",
             value_name = "claude|codex|gemini|cursor|all"
         )]
         target: hook::Target,
+        #[arg(long, help = "Check shell compaction instead of reminders")]
+        compact: bool,
         #[arg(long)]
         global: bool,
     },
-    /// Return advisory context in the host's native JSON format
+    /// Return native reminder or shell rewrite JSON without executing a command
     Emit {
         #[arg(long)]
         host: hook::Host,
+        #[arg(long)]
+        compact: bool,
     },
 }
 
@@ -474,6 +559,25 @@ fn refs(names: &[String]) -> Vec<&str> {
 }
 
 impl Cli {
+    fn record_completion(&self, completion: Option<crate::compact::Completion>) {
+        let Some(selection) = self.resolved.as_ref().filter(|root| !root.fallback) else {
+            return;
+        };
+        let Some(result) = completion else {
+            return;
+        };
+        if let Ok(Some(id)) = crate::compact_store::record(
+            &selection.path,
+            result.family,
+            result.input_chars,
+            result.output_chars,
+            result.retained,
+        ) && !self.json && io::stdout().is_terminal() && io::stderr().is_terminal()
+        {
+            let _ = writeln!(io::stderr().lock(), "keel: recover with keel output show {id}");
+        }
+    }
+
     fn print_search(&self, result: &serde_json::Value) -> Result<()> {
         if self.json { return self.print(result); }
         let mut output = io::stdout().lock();
@@ -578,8 +682,12 @@ pub(crate) fn run() -> Result<()> {
         ),
     };
     // The wire response must bypass normal root errors and CLI output envelopes.
-    if let Action::Hook(Hook::Emit { host }) = &cli.command {
-        hook::emit(*host, cli.root.as_deref());
+    if let Action::Hook(Hook::Emit { host, compact }) = &cli.command {
+        if *compact {
+            hook::compact::emit(*host);
+        } else {
+            hook::emit(*host, cli.root.as_deref());
+        }
         return Ok(());
     }
     let cwd = env::current_dir()?;
@@ -605,26 +713,49 @@ pub(crate) fn run() -> Result<()> {
         .as_ref()
         .map_or_else(|| cwd.clone(), |path| cwd.join(path));
     if let Action::Hook(action) = &cli.command {
-        let (target, global, mode, dry_run) = match action {
-            Hook::Install(opts) => (opts.target, opts.global, hook::Mode::Install, opts.dry_run),
-            Hook::Uninstall(opts) => (
-                opts.target,
-                opts.global,
-                hook::Mode::Uninstall,
-                opts.dry_run,
-            ),
-            Hook::Status { target, global } => (*target, *global, hook::Mode::Status, false),
+        let (target, global, mode, dry_run, compact) = match action {
+            Hook::Install(opts) | Hook::Uninstall(opts) => {
+                let mode = if matches!(action, Hook::Install(_)) {
+                    hook::Mode::Install
+                } else {
+                    hook::Mode::Uninstall
+                };
+                (opts.target, opts.global, mode, opts.dry_run, opts.compact)
+            }
+            Hook::Status {
+                target,
+                global,
+                compact,
+            } => (*target, *global, hook::Mode::Status, false, *compact),
             Hook::Emit { .. } => unreachable!(),
         };
+        if compact {
+            hook::compact::validate_target(target, mode)?;
+        }
         let selection = hook::scope(
             &base,
             cli.root.is_some(),
             global,
             mode != hook::Mode::Status,
         )?;
-        let report = hook::configure(&selection, target, global, mode, dry_run)?;
+        let project = if compact && global && mode != hook::Mode::Uninstall {
+            Some(paths::select_root(&base, cli.root.is_some(), false)?)
+        } else {
+            None
+        };
+        let report = hook::configure(
+            &selection,
+            target,
+            global,
+            mode,
+            dry_run,
+            compact.then_some(project.as_ref().unwrap_or(&selection).path.as_path()),
+        )?;
         cli.resolved = Some(selection);
         return cli.print(&report);
+    }
+    if matches!(cli.command, Action::Output(_) | Action::Gain { .. }) {
+        ensure!(base.is_dir(), "Invalid Compact root directory");
     }
     ensure!(
         base.is_dir(),
@@ -634,6 +765,8 @@ pub(crate) fn run() -> Result<()> {
     let writing = matches!(
         cli.command,
         Action::Update { .. }
+            | Action::Output(_)
+            | Action::Gain { .. }
             | Action::Verify { .. }
             | Action::Rules(Rules::Add { .. })
             | Action::Task(
@@ -672,8 +805,39 @@ pub(crate) fn run() -> Result<()> {
     } else {
         paths::select_root(&base, cli.root.is_some(), writing)?
     });
-    let root = &cli.resolved.as_ref().expect("root was just selected").path;
+    let selection = cli.resolved.as_ref().expect("root was just selected");
+    let root = &selection.path;
+    let capture_root = (!selection.fallback).then_some(root.as_path());
     match &cli.command {
+        Action::Run { full, compact, argv } => {
+            let (status, completion) =
+                crate::compact::run(argv, *full || cli.json, *compact, capture_root)?;
+            cli.record_completion(completion);
+            crate::exit_with_child(status)
+        }
+        Action::Compact { format } => {
+            let family = crate::compact::Family::named(format);
+            cli.record_completion(crate::compact::filter(family, capture_root)?);
+            Ok(())
+        }
+        Action::Output(Output::List) => {
+            let entries = crate::compact_store::list(root)?;
+            cli.resolved = None;
+            cli.print(&entries)
+        }
+        Action::Output(Output::Show { id, full, lines }) => {
+            let result = crate::compact_store::show(root, id, *full, lines.as_deref())?;
+            result.print(cli.json.then_some(selection))
+        }
+        Action::Gain { daily, project, sync, dry_run } => {
+            let result = crate::compact_store::gain(root, *daily, *project, *sync, *dry_run)?;
+            let status = result.check();
+            if status.is_err() {
+                cli.resolved = None;
+            }
+            cli.print(&result)?;
+            status
+        }
         Action::Code(Code::Search { query, limit, max_chars, linked, paths, lexical, no_sync }) => cli.print_search(&context_client::search(root, linked.options(), context_client::Search {
             query, scope: "code", limit: *limit, max_chars: *max_chars, paths, lexical: *lexical, catch_up: !*no_sync,
         })?),
@@ -803,6 +967,9 @@ pub(crate) fn run() -> Result<()> {
             Task::Archive { id } => cli.print(&tasks::update(root, id, "archive")?),
         },
         Action::Verify {
+            compact,
+            full,
+            failures_only,
             gates,
             selection,
             fail_fast,
@@ -812,6 +979,16 @@ pub(crate) fn run() -> Result<()> {
             plan,
             record,
         } => {
+            use crate::plan::OutputMode;
+            let output_mode = if *compact {
+                Some(OutputMode::Compact)
+            } else if *full {
+                Some(OutputMode::Full)
+            } else if *failures_only {
+                Some(OutputMode::FailuresOnly)
+            } else {
+                None
+            };
             let _interrupt = verify::install_interrupt_handler()?;
             let result = verify::check(
                 root,
@@ -819,6 +996,7 @@ pub(crate) fn run() -> Result<()> {
                 crate::plan::Request {
                     names: &refs(gates),
                     mode: selection.mode(),
+                    output_mode,
                     jobs: *jobs,
                     fail_fast: *fail_fast,
                     preview: *plan,

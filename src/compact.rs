@@ -1,0 +1,84 @@
+mod formats;
+mod reducer;
+mod runner;
+
+pub use formats::Family;
+pub use reducer::{Outcome, Reducer, Summary, finish};
+pub use runner::{Completion, filter, run};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn successful_names_must_not_crowd_out_execution_or_totals() {
+        let family = Family::for_gate("cargo test --locked");
+        let probe = |name: &str, marker: &str| {
+            let mut stdout = Reducer::new(family);
+            for index in 0..4000 {
+                if index == 2000 {
+                    stdout.push(marker.as_bytes());
+                }
+                stdout.push(format!("test tests::{name}_{index} ... ok\n").as_bytes());
+            }
+            stdout.push(
+                b"test result: ok. 4000 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            );
+            finish(stdout, Reducer::new(family), Outcome::default(), 16_000)
+        };
+        for name in [
+            "ordinary",
+            "timeout_case",
+            "skips_duplicate",
+            "failed_assertion",
+            "panic_on_error",
+        ] {
+            let skipped = probe(name, "SKIP PostgreSQL integration: DATABASE_URL is unset\n");
+            let executed = probe(name, "EXECUTED PostgreSQL integration: body ran\n");
+            assert!(skipped.output.contains("SKIP PostgreSQL"), "{name}");
+            assert!(executed.output.contains("EXECUTED PostgreSQL"), "{name}");
+            assert_ne!(skipped.output, executed.output);
+            for summary in [skipped, executed] {
+                assert!(summary.output.contains("4000 passed; 0 failed; 0 ignored"));
+                assert!(summary.output_chars < 300);
+            }
+        }
+    }
+
+    #[test]
+    fn independent_byte_streams_survive_a_long_gate() {
+        let family = Family::for_gate("cargo test --locked");
+        let start = "\x1b[31merror[E0425]\x1b[0m: 变量 🦀\r\n   --> src/early.rs:4:2\r\n";
+        let noise = "test successful_case ... ok\r\n";
+        let signal = "EXECUTED PostgreSQL\n";
+        let total = "test result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+        let mut out = Reducer::new(family);
+        let mut err = Reducer::new(family);
+        for byte in start.bytes() {
+            err.push(&[byte]);
+        }
+        out.push(signal.as_bytes());
+        for _ in 0..20_000 {
+            out.push(noise.as_bytes());
+        }
+        out.push(total.as_bytes());
+        let outcome = Outcome {
+            exit_code: 101,
+            ..Outcome::default()
+        };
+        let summary: Summary = finish(out, err, outcome, 16_000);
+        assert_eq!(summary.family, "cargo-test");
+        assert_eq!(summary.outcome, outcome);
+        assert!(summary.retained.is_none());
+        assert!(summary.output.contains("变量 🦀"));
+        assert!(summary.output.contains("src/early.rs:4:2"));
+        assert!(summary.output.contains(signal));
+        assert!(summary.output.contains(total));
+        assert_eq!(
+            summary.input_chars,
+            (start.chars().count() + signal.len() + noise.len() * 20_000 + total.len()) as u64
+        );
+        assert_eq!(summary.output_chars, summary.output.chars().count() as u64);
+        assert!(summary.output_chars < 16_000);
+    }
+}

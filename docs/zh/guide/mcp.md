@@ -16,6 +16,8 @@
 
 `keel_verify` 支持 `plan: true` 预览，或 `task` 配合 `record: true` 留存结果。验证期间仍响应读取和 ping；另一次验证及写操作排队，客户端按 JSON-RPC ID 关联结果。`gates`、`paths` 和 `repos` 要传字符串数组，元素不能为空白；类型错误不会当成全选。
 
+[`outputMode`](../../compact-verify.md) 可选 `compact`、`full` 或 `failures-only`。省略时保留原有尾部输出，不写入 Compact。显式选择上述任一模式都可能在本地明文保存原始输出，包含其中的敏感信息。敏感操作前请在 MCP 服务进程环境中设置 `KEEL_COMPACT_STORAGE=counts` 或 `off`。仅成功缓存的门禁返回 `outputId`，在该门禁所属仓库用 `keel output show <id>` 读取。MCP 仅运行已配置的门禁，不提供任意命令执行工具。
+
 工具的 JSON 文本正文继续返回 `root` 和 `rootFallback`；原数组仍在 `items` 中。外层 MCP 工具结果只在标准 `_meta` 对象里携带这些字段，例如 `"_meta": {"root": "/path/to/project", "rootFallback": false}`。根解析失败时，工具错误返回 `"_meta": {"root": null}`。取消验证请发送 `notifications/cancelled`，只终止该请求启动的门禁进程树。
 
 ## 暴露的 15 个工具
@@ -31,7 +33,7 @@
 | `keel_task_create` | `{ title, slug?, repos?, root? }` | 创建任务目录、`meta.json` 与 `spec.md` |
 | `keel_task_show` | `{ id, includeLinked?, repos?, root? }` | 读取任务元数据与完整 `spec.md`，有问题时附 `openQuestions` |
 | `keel_task_update` | `{ id, action: "done"\|"reopen"\|"archive"\|"link"\|"unlink", repos?, root? }` | 更新任务状态或归档；`done` 返回 `distillHint`，有未决问题时附 `openQuestionsHint` |
-| `keel_verify` | `{ gates?, git?, staged?, base?, plan?, record?, failFast?, jobs?, linked?, repos?, task?, root? }` | 运行门禁（自带超时强杀与末尾日志截断） |
+| `keel_verify` | `{ gates?, git?, staged?, base?, plan?, record?, outputMode?, failFast?, jobs?, linked?, repos?, task?, root? }` | 运行已配置的门禁，支持超时终止和输出限制 |
 | `keel_context` | `{ git?, paths?, task?, includeLinked?, repos?, includeBody?, sessionLimit?, hotspotLimit?, root? }` | 只读聚合开局摘要，指定任务时可返回 `task.openQuestions` |
 | `keel_hotspots` | `{ commits?, limit?, root? }` | 按近期 bugfix 频次对现存文件排序 |
 | `keel_mem_search` | `{ query, intent?, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, includeWorktrees?, root? }` | 检索 7 类本地记忆源，每个会话返回最佳命中 |

@@ -3,7 +3,7 @@
 Global flags available on every command:
 
 - `-C, --root <PATH>` — target repository or any directory inside it
-- `--json` — print machine-readable JSON
+- `--json` — print machine-readable reports; `run` inherits streams and `compact` remains a stdin filter
 
 ## `keel init`
 
@@ -42,7 +42,24 @@ The current repository stays the base. Use repeated `--repo <name|path>` to add 
 - `keel verify --task <id>` reads the task in the base repository and adds the repositories from its metadata. Combine it with `--linked`, repeated `--repo`, and one Git filter. Every repository uses its own config and Git worktree. A multi-repo report includes `repos` and may include `skippedRepos`. Fail-fast and cancellation prevent later repositories from starting. Single-repo reports retain the original fields and add coverage information.
 - `mem search` and `mem sessions` support `--scope linked` and repeated `--repo`. Linked selection includes the base; a session that opened elsewhere can still match through structured evidence of work in a selected repository. This does not change the default all-scope search.
 
+## Compact commands
+
+```sh
+keel run --compact -- cargo test --locked
+keel run --full -- cargo test --locked
+keel compact --format cargo-test < tests.log
+keel output list --json
+keel output show <id> --lines 1:20
+keel gain --project --daily --json
+```
+
+[Run](../compact-engine.md) passes literal arguments once in the current directory. Bare `run` inherits redirected streams. Use `--compact` for captured human-readable text, not pipelines, and `--full` to bypass filtering. `compact` never executes a command. In a marked repository, `output list` returns only retained metadata (a path-free JSON array), newest first. `show --full` reads the saved transcript, not a replay.
+
+The [local cache](../compact-storage.md) saves complete eligible output as plain text by default, including secrets. Files use ordinary OS permissions. Large logs can fill the disk. Set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` to disable storage before sensitive work. Only explicit `gain --sync` sends aggregate counters for the selected workspace, never transcripts. Add `--dry-run` to preview without sending.
+
 ## `keel hook`
+
+The registrations below are reminders. Separately, preview a [Claude Bash rewrite](../compact-hooks.md) with `keel hook install --host claude --compact --dry-run`. Remove `--dry-run` to opt in. Use `status` or `uninstall` with the same `--host claude --compact` selector. Do not stack automatic rewrites with RTK. Codex requires `allow` for an input change, which Keel never grants. Use `keel run --compact -- cargo test` explicitly in Codex.
 
 `init` and `update` leave host settings alone. Preview a reminder with `keel hook install --target codex --dry-run --json`. Remove `--dry-run` to register it. The host needs `keel` on its PATH.
 
@@ -139,8 +156,10 @@ Waiting for a Windows test machine.
 ## `keel verify`
 
 ```sh
-keel verify [--plan | --record] [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>] [--linked] [--repo <name|path>]... [--task <id>]
+keel verify [--compact | --full | --failures-only] [--plan | --record] [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>] [--linked] [--repo <name|path>]... [--task <id>]
 ```
+
+[Output modes](../compact-verify.md) measure each started gate once. `--full` keeps the usual tail; `--compact` selects evidence before tail trimming; `--failures-only` also suppresses routine successes. Without a mode the default tail is unchanged and nothing is recorded in Compact. Only retained gates have `outputId`.
 
 Runs configured gates with bounded parallelism. Choose `-j, --jobs <N|auto>` on the CLI, or `verify.jobs` in `.keel/config.yaml`. The CLI overrides configuration. The default `auto` uses at most the number of available CPUs and selected gates; `--jobs 1` runs serially.
 

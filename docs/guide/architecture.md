@@ -7,7 +7,7 @@ Keel is a single pure-Rust executable (`keel`) serving both the CLI and the 15-t
 Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity) already handles planning, code search, and sub-agent execution well. Keel deliberately avoids:
 
 - Custom sub-agent definitions or dispatch rules.
-- Automatic hook installation and `PreToolUse` interception. [Optional reminders](./commands.md#keel-hook) run the same binary in read-only mode and always exit 0.
+- Automatic hook installation and permission decisions. [Optional reminders](./commands.md#keel-hook) are read-only and always exit 0. The only `PreToolUse` exception is a [separate opt-in Claude Bash input rewrite](../compact-hooks.md) that leaves approval to the host.
 - Python or Node.js runtimes for core execution (`@pdxxxx/keel` on npm is a zero-dependency launcher that downloads and SHA-256 verifies the prebuilt Rust binary).
 - Built-in LLM API calls.
 - Requiring a task directory for small changes.

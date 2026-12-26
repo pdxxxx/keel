@@ -1,0 +1,657 @@
+use super::formats::{JsonPrefix, TerminalText};
+use super::reducer::BLOCK_BYTES;
+use super::{Family, Reducer};
+use crate::compact_store::{Stream, Transcript, chunks};
+use command_group::CommandGroup;
+use std::ffi::OsString;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+
+#[derive(Debug)]
+pub struct Completion {
+    pub family: &'static str,
+    pub input_chars: u64,
+    pub output_chars: u64,
+    pub(crate) retained: Option<Transcript>,
+}
+
+#[derive(Default)]
+struct Meter {
+    input: u64,
+    output: u64,
+    original: Stream,
+}
+
+impl Meter {
+    fn add(&mut self, original: &str, display: &str) {
+        self.input += original.chars().count() as u64;
+        self.output += display.chars().count() as u64;
+        self.original.push(original);
+    }
+
+    fn finish(self, other: Self, family: Family) -> Completion {
+        Completion {
+            family: family.id(),
+            input_chars: self.input + other.input,
+            output_chars: self.output + other.output,
+            retained: self.original.finish(other.original),
+        }
+    }
+}
+
+fn passthrough(
+    buffered: &[u8],
+    mut source: impl Read,
+    mut target: impl Write,
+) -> io::Result<Option<Meter>> {
+    target.write_all(buffered)?;
+    target.flush()?;
+    io::copy(&mut source, &mut target)?;
+    Ok(None)
+}
+
+struct Echo<'a, Input, Output>(&'a mut Input, &'a mut Output);
+
+impl<Input: Read, Output: Write> Read for Echo<'_, Input, Output> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.0.read(buffer)?;
+        self.1.write_all(&buffer[..count])?;
+        Ok(count)
+    }
+}
+
+fn forward(
+    buffered: &[u8],
+    source: impl Read,
+    mut target: impl Write,
+    mut meter: Meter,
+) -> io::Result<Option<Meter>> {
+    let mut remaining = buffered.chain(source);
+    let mut terminal = TerminalText::default();
+    let result = chunks(Echo(&mut remaining, &mut target), |text| {
+        if !terminal.accept(text) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        meter.add(text, text);
+        Ok(())
+    });
+    if result
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::InvalidData)
+    {
+        return passthrough(&[], remaining, target);
+    }
+    result?;
+    target.flush()?;
+    Ok(terminal.complete().then_some(meter))
+}
+
+fn transfer(
+    mut source: impl Read,
+    mut target: impl Write,
+    family: Family,
+    interactive: bool,
+    original: Stream,
+) -> io::Result<Option<Meter>> {
+    if family == Family::Generic {
+        return passthrough(&[], source, target);
+    }
+    let mut meter = Meter {
+        original,
+        ..Meter::default()
+    };
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    let mut prefix = if family == Family::Json {
+        JsonPrefix::Human
+    } else {
+        JsonPrefix::Leading
+    };
+    loop {
+        let size = match source.read(&mut chunk) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        let bytes = &chunk[..size];
+        buffer.extend_from_slice(bytes);
+        if bytes.contains(&0)
+            || (interactive && size != 0 && size < chunk.len() && !bytes.ends_with(b"\n"))
+        {
+            return passthrough(&buffer, source, target);
+        }
+        if size != 0 && buffer.len() <= BLOCK_BYTES {
+            continue;
+        }
+        let boundary = if size == 0 {
+            Some(buffer.len())
+        } else if family != Family::Json {
+            buffer[..BLOCK_BYTES]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map(|index| index + 1)
+        } else {
+            None
+        };
+        if boundary.is_none() && interactive {
+            return passthrough(&buffer, source, target);
+        }
+        let text = match std::str::from_utf8(&buffer[..boundary.unwrap_or(buffer.len())]) {
+            Ok(text) => text,
+            Err(error) if boundary.is_none() && error.error_len().is_none() => {
+                std::str::from_utf8(&buffer[..error.valid_up_to()]).unwrap()
+            }
+            Err(_) => return passthrough(&buffer, source, target),
+        };
+        let initial = prefix;
+        if prefix != JsonPrefix::Human {
+            prefix = prefix.advance(text);
+            if prefix == JsonPrefix::Machine || (size == 0 && prefix.machine_or_incomplete()) {
+                drop(meter);
+                return passthrough(&buffer, source, target);
+            }
+        } else if family.machine_like(text) {
+            if interactive {
+                return passthrough(&buffer, source, target);
+            }
+            return forward(&buffer, source, target, meter);
+        }
+        if prefix == JsonPrefix::Human && (boundary.is_none() || initial.machine_or_incomplete()) {
+            return forward(&buffer, source, target, meter);
+        }
+        let mut terminal = TerminalText::default();
+        if !terminal.accept(text) || !terminal.complete() {
+            return passthrough(&buffer, source, target);
+        }
+        let unchanged = if prefix != JsonPrefix::Human {
+            text.len()
+        } else if initial == JsonPrefix::Leading {
+            text[..text.len() - text.trim_start().len()]
+                .rfind('\n')
+                .map_or(0, |index| index + 1)
+        } else {
+            0
+        };
+        let (raw, body) = text.split_at(unchanged);
+        if !raw.is_empty() {
+            target.write_all(raw.as_bytes())?;
+            meter.add(raw, raw);
+        }
+        if !body.is_empty() {
+            let display = Reducer::block(family, body);
+            target.write_all(display.as_bytes())?;
+            meter.add(body, &display);
+        }
+        target.flush()?;
+        if size == 0 {
+            return Ok(Some(meter));
+        }
+        buffer.drain(..text.len());
+    }
+}
+
+pub fn filter(family: Family, root: Option<&Path>) -> io::Result<Option<Completion>> {
+    let stream = transfer(
+        io::stdin().lock(),
+        io::stdout().lock(),
+        family,
+        false,
+        Stream::new(root),
+    )?;
+    Ok(stream.map(|meter| meter.finish(Meter::default(), family)))
+}
+
+#[cfg(unix)]
+fn inherit(command: &mut Command) -> io::Result<ExitStatus> {
+    use std::os::unix::process::CommandExt;
+    Err(command.exec())
+}
+
+#[cfg(windows)]
+fn inherit(command: &mut Command) -> io::Result<ExitStatus> {
+    command.status()
+}
+
+pub fn run(
+    argv: &[OsString],
+    full: bool,
+    compact: bool,
+    root: Option<&Path>,
+) -> io::Result<(ExitStatus, Option<Completion>)> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing executable",
+        ));
+    };
+    #[cfg(windows)]
+    if std::path::Path::new(program)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "run requires a native executable, not a batch script",
+        ));
+    }
+    let mut command = Command::new(program);
+    command.args(args);
+    let terminal = io::stdout().is_terminal() && io::stderr().is_terminal();
+    let family = Family::from_argv(argv);
+    if full || (!compact && !terminal) || !family.can_filter(argv, terminal) {
+        return inherit(&mut command).map(|status| (status, None));
+    }
+
+    let interactive = io::stdin().is_terminal();
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    let mut group = command.group().kill_on_drop(true).spawn()?;
+    #[cfg(windows)]
+    let child = group.inner();
+    #[cfg(unix)]
+    let _signals = signals::Guard::install()?;
+    #[cfg(unix)]
+    let mut process = if interactive {
+        command_group::stdlib::ErasedChild::Ungrouped(command.spawn()?)
+    } else {
+        command_group::stdlib::ErasedChild::Grouped(command.group_spawn()?)
+    };
+    #[cfg(unix)]
+    let child = match &mut process {
+        command_group::stdlib::ErasedChild::Grouped(group) => group.inner(),
+        command_group::stdlib::ErasedChild::Ungrouped(child) => child,
+    };
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let out_stream = Stream::new(root);
+    let err_stream = Stream::new(root);
+    let out = thread::spawn(move || {
+        transfer(stdout, io::stdout().lock(), family, interactive, out_stream)
+    });
+    let err = thread::spawn(move || {
+        transfer(stderr, io::stderr().lock(), family, interactive, err_stream)
+    });
+    #[cfg(windows)]
+    let status = child.wait()?;
+    #[cfg(windows)]
+    drop(group);
+    #[cfg(unix)]
+    let status = signals::wait(&mut process, || out.is_finished() && err.is_finished())?;
+    let completion = match (out.join(), err.join()) {
+        (Ok(Ok(stdout)), Ok(Ok(stderr))) => stdout
+            .zip(stderr)
+            .map(|(stdout, stderr)| stdout.finish(stderr, family)),
+        _ => {
+            let _ = writeln!(
+                io::stderr(),
+                "keel: incomplete stream; command was not retried"
+            );
+            None
+        }
+    };
+    Ok((status, completion))
+}
+
+#[cfg(unix)]
+mod signals {
+    use command_group::{Signal, stdlib::ErasedChild};
+    use std::io;
+    use std::process::ExitStatus;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::time::Duration;
+
+    static PENDING: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "C" {
+        fn signal(number: i32, disposition: usize) -> usize;
+    }
+
+    extern "C" fn notify(number: i32) {
+        PENDING.store(number, Ordering::Relaxed);
+    }
+
+    pub(super) struct Guard(Vec<(i32, usize)>);
+
+    impl Guard {
+        pub fn install() -> io::Result<Self> {
+            let mut guard = Self(Vec::new());
+            for sig in [
+                Signal::SIGINT,
+                Signal::SIGTERM,
+                Signal::SIGHUP,
+                Signal::SIGQUIT,
+            ] {
+                let number = sig as i32;
+                let previous = unsafe { signal(number, notify as *const () as usize) };
+                if previous == usize::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                guard.0.push((number, previous));
+            }
+            Ok(guard)
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            for &(number, previous) in &self.0 {
+                unsafe { signal(number, previous) };
+            }
+        }
+    }
+
+    pub(super) fn wait(
+        child: &mut ErasedChild,
+        drained: impl Fn() -> bool,
+    ) -> io::Result<ExitStatus> {
+        loop {
+            if drained()
+                && let Some(status) = child.try_wait()?
+            {
+                return Ok(status);
+            }
+            if let Ok(sig) = Signal::try_from(PENDING.swap(0, Ordering::Relaxed)) {
+                let _ = child.signal(sig);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ShortReads<'a> {
+        input: &'a [u8],
+        sizes: &'a [usize],
+        index: usize,
+    }
+
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.sizes[self.index % self.sizes.len()].min(buffer.len());
+            self.index += 1;
+            self.input.read(&mut buffer[..count])
+        }
+    }
+
+    #[test]
+    fn machine_prefixes_survive_short_reads_and_blank_blocks() {
+        let check = |input: &str, sizes: &[usize]| {
+            let mut display = Vec::new();
+            let reader = ShortReads {
+                input: input.as_bytes(),
+                sizes,
+                index: 0,
+            };
+            let result = transfer(reader, &mut display, Family::Log, false, Stream::fixture());
+            assert!(result.unwrap().is_none(), "measured {} bytes", input.len());
+            assert!(display == input.as_bytes(), "changed {} bytes", input.len());
+        };
+        for suffix in [
+            "]",
+            "null]",
+            "true]",
+            "false]",
+            "-1.2e+3]",
+            "0]",
+            "\"🐳\"]",
+            "[2]]",
+            "{}]",
+            "",
+            "tr",
+            "nu",
+            "fa",
+            "-1.0e-",
+        ] {
+            check(&format!(" \t\r\n[ \r\n\t{suffix}"), &[1]);
+        }
+        let mut split = [8192; 33];
+        split[0] = 1;
+        for token in ["false", "null", "true", "-2.3e-4", "0.12E+14"] {
+            for cut in 1..=token.len() {
+                let padding = " ".repeat(BLOCK_BYTES - cut);
+                let input = format!("[{padding}{token} \r\n , \"🐳\"]\n");
+                check(&input, &split);
+            }
+        }
+        let blanks = " \t\r\n".repeat(BLOCK_BYTES / 2 + 3);
+        for suffix in ["{\"task\":17}\r\n", "[\t[1,2],3]\r\n", "[ \t\r\n"] {
+            check(&format!("{blanks}{suffix}"), &[2, 1, 4093, 8191]);
+        }
+        let digits = "3".repeat(2 * BLOCK_BYTES);
+        check(&format!("[ -{digits}.0e1 ,2]"), &[8191, 3]);
+    }
+
+    #[test]
+    fn bracketed_human_text_still_compacts_and_recovers() {
+        for label in ["[INFO]", "[1/9]", "[2026-12-26 00:00]", "[task 5]", "[42]"] {
+            let lines = format!("{label} 编译 🐳\r\n").repeat(400);
+            for prefix in [String::new(), "\r\n".repeat(BLOCK_BYTES / 2 + 13)] {
+                let text = format!("{prefix}{lines}");
+                let reader = ShortReads {
+                    input: text.as_bytes(),
+                    sizes: &[1, 2, 3, 8191],
+                    index: 0,
+                };
+                let mut display = Vec::new();
+                let meter = transfer(reader, &mut display, Family::Log, false, Stream::fixture())
+                    .unwrap()
+                    .unwrap();
+                let display = String::from_utf8(display).unwrap();
+                assert!(display.starts_with(&prefix) && display.len() < text.len());
+                assert_eq!(meter.input, text.chars().count() as u64);
+                assert_eq!(meter.output, display.chars().count() as u64);
+                let saved = meter
+                    .finish(Meter::default(), Family::Log)
+                    .retained
+                    .unwrap();
+                assert!(saved.text() == text);
+            }
+        }
+        let padding = " ".repeat(BLOCK_BYTES + 8192 - 2);
+        for header in ["[task 5]", "[1/9]", "[2026-12-26 00:00]"] {
+            let text = format!("{padding}{header} 🐳\r\n{}", "again\n".repeat(500));
+            let mut display = Vec::new();
+            let meter = transfer(
+                text.as_bytes(),
+                &mut display,
+                Family::Log,
+                false,
+                Stream::fixture(),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(display == text.as_bytes());
+            assert_eq!(meter.input, text.chars().count() as u64);
+            assert_eq!(meter.input, meter.output);
+            let completion = meter.finish(Meter::default(), Family::Log);
+            assert!(completion.retained.unwrap().text() == text);
+        }
+    }
+
+    #[test]
+    fn an_interior_brace_line_keeps_the_original_and_meter() {
+        for family in [Family::Log, Family::CargoTest] {
+            for offset in [BLOCK_BYTES - 1, BLOCK_BYTES, BLOCK_BYTES + 1] {
+                let row = "test cases::ordinary ... ok\r\n";
+                let mut prefix = row.repeat((offset - 2) / row.len());
+                prefix.push_str(&".".repeat(offset - prefix.len() - 2));
+                prefix.push_str("\r\n");
+                for size in [15, BLOCK_BYTES + 23] {
+                    let tail = format!(
+                        "{{worker 17}} 🦀 {}\r\nerror: late 位置\n",
+                        "x".repeat(size)
+                    );
+                    let input = format!("{prefix}{tail}");
+                    let mut display = Vec::new();
+                    let measured = transfer(
+                        input.as_bytes(),
+                        &mut display,
+                        family,
+                        false,
+                        Stream::fixture(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let display = String::from_utf8(display).unwrap();
+                    assert!(display.ends_with(&tail));
+                    assert_eq!(measured.input, input.chars().count() as u64);
+                    assert_eq!(measured.output, display.chars().count() as u64);
+                    let completion = measured.finish(Meter::default(), family);
+                    assert_eq!(completion.retained.unwrap().text(), input);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_forwarding_still_rejects_invalid_unsupported_or_initial_machine_data() {
+        for machine in ["{\"result\":1}\n", "[{\"value\":true}]\n", "{ambiguous}\n"] {
+            let input = machine.repeat(BLOCK_BYTES / machine.len() + 2);
+            let mut display = Vec::new();
+            let result = transfer(
+                input.as_bytes(),
+                &mut display,
+                Family::Log,
+                false,
+                Stream::fixture(),
+            );
+            assert!(result.unwrap().is_none());
+            assert_eq!(display, input.as_bytes());
+        }
+        let prefix = "ok\n".repeat(BLOCK_BYTES / 4) + &".".repeat(BLOCK_BYTES / 4 - 1) + "\n";
+        assert_eq!(prefix.len(), BLOCK_BYTES);
+        for bad in [&b"\xff"[..], b"\0", b"\x1b[2J", b"\x07", b"\x1b["] {
+            let mut input = prefix.as_bytes().to_vec();
+            let mut tail = b"{worker 17} ".to_vec();
+            tail.extend(vec![b'x'; BLOCK_BYTES + 12000]);
+            tail.extend_from_slice(bad);
+            input.extend_from_slice(&tail);
+            let mut display = Vec::new();
+            let result = transfer(
+                input.as_slice(),
+                &mut display,
+                Family::Log,
+                false,
+                Stream::fixture(),
+            );
+            assert!(result.unwrap().is_none());
+            assert!(display.ends_with(&tail));
+        }
+    }
+
+    #[test]
+    fn one_completion_counts_actual_characters_and_retains_only_original_text() {
+        let family = Family::CargoTest;
+        let stdout = "test cases::中文 ... ok\r\n".repeat(100);
+        let stderr = "warning: 警告 🦀\r\n";
+        let mut displayed = Vec::new();
+        let out = transfer(
+            stdout.as_bytes(),
+            &mut displayed,
+            family,
+            false,
+            Stream::fixture(),
+        )
+        .unwrap()
+        .unwrap();
+        let err = transfer(
+            stderr.as_bytes(),
+            &mut displayed,
+            family,
+            false,
+            Stream::fixture(),
+        )
+        .unwrap()
+        .unwrap();
+        let completion = out.finish(err, family);
+        assert_eq!(completion.family, "cargo-test");
+        assert_eq!(
+            completion.retained.unwrap().text(),
+            format!("{stdout}{stderr}")
+        );
+        assert_eq!(
+            completion.input_chars,
+            (stdout.chars().count() + stderr.chars().count()) as u64
+        );
+        assert_eq!(
+            completion.output_chars,
+            String::from_utf8(displayed).unwrap().chars().count() as u64
+        );
+        assert!(completion.output_chars < completion.input_chars);
+    }
+
+    #[test]
+    fn oversized_text_has_one_complete_streamed_record() {
+        let family = Family::Log;
+        let original = "🦀 heartbeat\n".repeat(100_000);
+        let mut display = Vec::new();
+        let meter = transfer(
+            original.as_bytes(),
+            &mut display,
+            family,
+            false,
+            Stream::fixture(),
+        )
+        .unwrap()
+        .unwrap();
+        let completion = meter.finish(Meter::default(), family);
+        assert_eq!(completion.retained.unwrap().text(), original);
+        assert_eq!(completion.input_chars, original.chars().count() as u64);
+        assert_eq!(
+            completion.output_chars,
+            String::from_utf8(display).unwrap().chars().count() as u64
+        );
+    }
+
+    #[test]
+    fn terminal_prompts_and_machine_options_are_not_filtered() {
+        let raw = format!("{}Password: ", "test case ... ok\n".repeat(40));
+        let mut display = Vec::new();
+        assert!(
+            transfer(
+                raw.as_bytes(),
+                &mut display,
+                Family::CargoTest,
+                true,
+                Stream::default()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(display, raw.into_bytes());
+        for command in [
+            "node --test --watch",
+            "node --test --test-reporter=json",
+            "pytest --pdb",
+            "git status --porcelain=v2",
+            "git diff --binary",
+            "git log --pretty=format:%H",
+            "cargo test --message-format=json",
+            "cargo test -- --format=json",
+            "rg -0 path",
+            "rg --json path",
+            "keel run -- cargo test",
+            "cargo test && cargo build",
+        ] {
+            assert_eq!(Family::for_gate(command), Family::Generic, "{command}");
+        }
+        for (command, family) in [
+            ("cargo clippy --all-targets -- -D warnings", "cargo-build"),
+            ("cargo check --locked", "cargo-build"),
+            ("cargo build", "cargo-build"),
+            ("cargo test --locked", "cargo-test"),
+            ("node --test npm/test.mjs", "node-test"),
+            ("python -m pytest -v", "pytest"),
+            ("git status", "git-status"),
+            ("git --no-pager log", "git-log"),
+            ("git diff --cached", "git-diff"),
+            ("rg -n text src", "rg"),
+        ] {
+            assert_eq!(Family::for_gate(command).id(), family);
+        }
+    }
+}

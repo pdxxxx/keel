@@ -305,8 +305,8 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
         &["repos", "root", "slug", "title"],
         &["id", "includeLinked", "repos", "root"],
         &[
-            "base", "failFast", "gates", "git", "jobs", "linked", "plan", "record", "repos",
-            "root", "staged", "task",
+            "base", "failFast", "gates", "git", "jobs", "linked", "outputMode", "plan", "record",
+            "repos", "root", "staged", "task",
         ],
         &[
             "excludeSession",
@@ -381,6 +381,9 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
         tools[3]["inputSchema"]["properties"]["status"]["enum"],
         json!(["open", "done"])
     );
+    let output = &tools[6]["inputSchema"]["properties"]["outputMode"];
+    assert_eq!(output["type"], "string");
+    assert_eq!(output["enum"], json!(["compact", "full", "failures-only"]));
     for tool in &tools[7..9] {
         let properties = &tool["inputSchema"]["properties"];
         assert_eq!(

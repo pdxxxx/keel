@@ -1,6 +1,8 @@
+use crate::compact::{Family, Outcome, Reducer, Summary, finish};
+use crate::compact_store::{Stream, Transcript};
 use crate::config;
 use crate::paths::js_whitespace;
-use crate::plan::{Obligations, Request};
+use crate::plan::{Obligations, OutputMode, Request};
 use crate::{linked, plan, tasks};
 use anyhow::Result;
 use command_group::CommandGroup;
@@ -27,6 +29,8 @@ pub(crate) struct GateResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     cancelled: Option<bool>,
     output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     timed_out: Option<bool>,
 }
@@ -89,6 +93,7 @@ struct Capture {
     leading: Tail,
     body: Tail,
     trailing: Tail,
+    reducer: Option<Reducer>,
 }
 
 impl Capture {
@@ -111,8 +116,17 @@ impl Capture {
     }
 }
 
-fn capture(mut stream: impl Read, limit: usize) -> io::Result<Capture> {
-    let mut result = Capture::default();
+fn capture(
+    mut stream: impl Read,
+    limit: usize,
+    mode: Option<(Family, OutputMode)>,
+    original: Stream,
+) -> io::Result<Capture> {
+    let mut result = Capture {
+        reducer: mode.map(|(family, _)| Reducer::with_stream(family, original)),
+        ..Default::default()
+    };
+    let keep_tail = matches!(mode, None | Some((_, OutputMode::Full)));
     let mut buffer = [0u8; 8192];
     let mut pending = 0;
     loop {
@@ -124,6 +138,12 @@ fn capture(mut stream: impl Read, limit: usize) -> io::Result<Capture> {
             return Ok(result);
         }
         let end = size + pending;
+        if let Some(reducer) = &mut result.reducer {
+            reducer.push(&buffer[pending..end]);
+        }
+        if !keep_tail {
+            continue;
+        }
         let mut offset = 0;
         while offset < end {
             match std::str::from_utf8(&buffer[offset..end]) {
@@ -235,13 +255,64 @@ fn cancelled(local: &AtomicBool, external: Option<&AtomicBool>) -> bool {
         || external.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
+type Save<'a> =
+    dyn Fn(&Path, &str, u64, u64, Option<Transcript>) -> Result<Option<String>> + Sync + 'a;
+
+struct Recorder<'a> {
+    start: fn(&Path) -> Stream,
+    save: &'a Save<'a>,
+}
+
+enum Execution {
+    Plain(Outcome, String),
+    Measured(Summary),
+}
+
+impl Execution {
+    fn outcome(&self) -> Outcome {
+        match self {
+            Self::Plain(outcome, _) => *outcome,
+            Self::Measured(summary) => summary.outcome,
+        }
+    }
+
+    fn into_output(self, root: &Path, record: Option<&Recorder<'_>>) -> (String, Option<String>) {
+        match self {
+            Self::Plain(_, output) => (output, None),
+            Self::Measured(summary) => {
+                let id = record.and_then(|record| {
+                    (record.save)(
+                        root,
+                        summary.family,
+                        summary.input_chars,
+                        summary.output_chars,
+                        summary.retained,
+                    )
+                    .ok()
+                    .flatten()
+                });
+                (summary.output, id)
+            }
+        }
+    }
+}
+
 fn execute(
     gate: &config::Gate,
     cwd: &Path,
+    start_stream: impl Fn() -> Stream,
+    output_mode: Option<OutputMode>,
     stopped: impl Fn() -> bool,
-) -> Result<(i32, String, bool, bool)> {
+) -> Result<Execution> {
     if stopped() {
-        return Ok((130, String::new(), false, true));
+        return Ok(Execution::Plain(
+            Outcome {
+                exit_code: 130,
+                cancelled: true,
+                ..Default::default()
+            },
+            output_mode.map_or_else(String::new, |_| "[cancelled]".into()),
+        ));
     }
     let limit = gate.max_output_chars;
     let mut command = shell(&gate.command);
@@ -258,22 +329,26 @@ fn execute(
     let mut group = match child {
         Ok(group) => group,
         Err(err) => {
-            return Ok((
-                1,
+            return Ok(Execution::Plain(
+                Outcome {
+                    exit_code: 1,
+                    ..Default::default()
+                },
                 format!(
                     "Cannot start gate `{}` in {}: {err}",
                     gate.name,
                     crate::paths::display(cwd)
                 ),
-                false,
-                false,
             ));
         }
     };
     let out = group.inner().stdout.take().unwrap();
     let err = group.inner().stderr.take().unwrap();
-    let stdout = thread::spawn(move || capture(out, limit));
-    let stderr = thread::spawn(move || capture(err, limit));
+    let mode = output_mode.map(|mode| (Family::for_gate(&gate.command), mode));
+    let out_stream = start_stream();
+    let err_stream = start_stream();
+    let stdout = thread::spawn(move || capture(out, limit, mode, out_stream));
+    let stderr = thread::spawn(move || capture(err, limit, mode, err_stream));
     let start = Instant::now();
     let status = (|| loop {
         if let Some(status) = group.inner().try_wait()?
@@ -300,12 +375,96 @@ fn execute(
         let _ = group.inner().wait();
     }
     let (code, timed_out, was_cancelled) = status?;
-    let out = stdout
+    let mut out = stdout
         .join()
         .map_err(|_| anyhow::anyhow!("gate stdout reader failed"))??;
-    let err = stderr
+    let mut err = stderr
         .join()
         .map_err(|_| anyhow::anyhow!("gate stderr reader failed"))??;
+    let outcome = Outcome {
+        exit_code: code,
+        timed_out_ms: timed_out.then_some(gate.timeout_ms),
+        cancelled: was_cancelled,
+    };
+    let Some(mode) = output_mode else {
+        return Ok(Execution::Plain(
+            outcome,
+            tail_output(out, err, limit, outcome.timed_out_ms, false),
+        ));
+    };
+    let mut summary = finish(
+        out.reducer.take().unwrap(),
+        err.reducer.take().unwrap(),
+        outcome,
+        limit,
+    );
+    match mode {
+        OutputMode::Full => {
+            summary.output = tail_output(out, err, limit, outcome.timed_out_ms, was_cancelled);
+        }
+        OutputMode::FailuresOnly if code == 0 && !was_cancelled && !timed_out => {
+            summary.output = success_evidence(&summary.output);
+        }
+        _ => return Ok(Execution::Measured(summary)),
+    }
+    summary.output_chars = summary.output.chars().count() as u64;
+    Ok(Execution::Measured(summary))
+}
+
+fn success_evidence(output: &str) -> String {
+    let mut keep_context = false;
+    output
+        .split_inclusive('\n')
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            let text = lower.trim();
+            let node_pass = text.starts_with("✔ ") && text.ends_with("ms)");
+            keep_context = (keep_context && line.starts_with([' ', '\t']))
+                || (text.starts_with("# ") && text.ends_with(|ch: char| ch.is_ascii_digit()))
+                || text.starts_with("ℹ ")
+                || line.contains("SKIP")
+                || (!node_pass && (text.contains("skip") || text.contains("error")))
+                || [
+                    "execut",
+                    "ignor",
+                    "not run",
+                    "disabled",
+                    "todo",
+                    "truncat",
+                    "incomplete",
+                    "coverage",
+                    "gap",
+                    "cancel",
+                    "timeout",
+                    "timed out",
+                    "warn",
+                    "fail",
+                    "fatal",
+                    "panic",
+                    "assert",
+                    "traceback",
+                    "exception",
+                    "not ok",
+                    "--> ",
+                    "test result:",
+                    "tests:",
+                    " passed",
+                    "tests run",
+                ]
+                .iter()
+                .any(|word| text.contains(word));
+            keep_context
+        })
+        .collect()
+}
+
+fn tail_output(
+    out: Capture,
+    err: Capture,
+    limit: usize,
+    timed_out_ms: Option<u64>,
+    was_cancelled: bool,
+) -> String {
     let mut tail = out.body;
     if err.body.count != 0 {
         if tail.count != 0 {
@@ -322,13 +481,16 @@ fn execute(
         format!("[truncated: omitted {omitted} chars]\n")
     };
     output.extend(tail.chars);
-    if timed_out {
+    if let Some(marker) = timed_out_ms
+        .map(|ms| format!("[timed out after {ms}ms]"))
+        .or_else(|| was_cancelled.then(|| "[cancelled]".to_owned()))
+    {
         if !output.is_empty() {
             output.push('\n');
         }
-        output.push_str(&format!("[timed out after {}ms]", gate.timeout_ms));
+        output.push_str(&marker);
     }
-    Ok((code, output, timed_out, was_cancelled))
+    output
 }
 
 fn run(
@@ -336,6 +498,7 @@ fn run(
     request: &Request<'_>,
     obligations: &Obligations,
     cancellation: Option<&AtomicBool>,
+    record_output: Option<&Recorder<'_>>,
 ) -> Result<Report> {
     let plan::Prepared {
         gates: selected,
@@ -397,22 +560,37 @@ fn run(
                         .as_ref()
                         .map_or_else(|| root.to_path_buf(), |dir| root.join(dir));
                     let began = Instant::now();
-                    let result = execute(gate, &cwd, || cancelled(stop, cancellation)).map(
-                        |(exit_code, output, timed_out, was_cancelled)| GateResult {
+                    let stream = || {
+                        request
+                            .output_mode
+                            .and(record_output)
+                            .map_or_else(Stream::default, |recorder| (recorder.start)(root))
+                    };
+                    let result = execute(gate, &cwd, stream, request.output_mode, || {
+                        cancelled(stop, cancellation)
+                    })
+                    .map(|execution| {
+                        let duration_ms = began.elapsed().as_millis();
+                        let outcome = execution.outcome();
+                        let passed = outcome.exit_code == 0 && !outcome.cancelled;
+                        if fail_fast && !passed {
+                            stop.store(true, Ordering::Release);
+                        }
+                        let (output, output_id) = execution.into_output(root, record_output);
+                        GateResult {
                             name: gate.name.clone(),
                             command: gate.command.clone(),
-                            passed: exit_code == 0 && !was_cancelled,
-                            exit_code,
-                            duration_ms: began.elapsed().as_millis(),
+                            passed,
+                            exit_code: outcome.exit_code,
+                            duration_ms,
                             started_at_ms: began.duration_since(start).as_millis(),
                             output,
-                            timed_out: timed_out.then_some(true),
-                            cancelled: was_cancelled.then_some(true),
-                        },
-                    );
-                    if result.as_ref().is_err()
-                        || (fail_fast && result.as_ref().is_ok_and(|gate| !gate.passed))
-                    {
+                            output_id,
+                            timed_out: outcome.timed_out_ms.map(|_| true),
+                            cancelled: outcome.cancelled.then_some(true),
+                        }
+                    });
+                    if result.is_err() {
                         stop.store(true, Ordering::Release);
                     }
                     let _ = send.send((index, result));
@@ -498,6 +676,7 @@ fn run_many(
     request: &Request<'_>,
     obligations: &Obligations,
     cancellation: Option<&AtomicBool>,
+    record_output: Option<&Recorder<'_>>,
 ) -> Result<MultiReport> {
     let mut gaps: Vec<_> = skipped_repos.iter().map(|name| json!({
         "repository":name, "reason":"not_checked_out","required":obligations.missing.contains(name)
@@ -513,7 +692,13 @@ fn run_many(
             continue;
         }
         let began = Instant::now();
-        let (report, error) = match run(&repo.root, request, obligations, cancellation) {
+        let (report, error) = match run(
+            &repo.root,
+            request,
+            obligations,
+            cancellation,
+            record_output,
+        ) {
             Ok(report) => (report, None),
             Err(error) => (
                 Report {
@@ -590,6 +775,10 @@ pub(crate) fn check(
         .task
         .map(|id| tasks::acceptance(root, id, request.record))
         .transpose()?;
+    let record_output = Some(&Recorder {
+        start: |root| Stream::new(Some(root)),
+        save: &crate::compact_store::record,
+    });
     let (mut value, success) = if multi {
         let report = run_many(
             &selection.targets,
@@ -597,10 +786,17 @@ pub(crate) fn check(
             &request,
             &obligations,
             cancellation,
+            record_output,
         )?;
         (json!(report), report.passed)
     } else {
-        let report = run(&obligations.primary, &request, &obligations, cancellation)?;
+        let report = run(
+            &obligations.primary,
+            &request,
+            &obligations,
+            cancellation,
+            record_output,
+        )?;
         (json!(report), report.passed)
     };
     if !obligations.triggers.is_empty() {
@@ -637,12 +833,46 @@ mod tests {
     #[test]
     fn capture_decodes_chunk_boundaries_and_keeps_only_the_unicode_tail() {
         let input = format!(" {}🚀文 \t", "x".repeat(8190));
-        let captured = capture(input.as_bytes(), 3).unwrap();
+        let captured = capture(input.as_bytes(), 3, None, Stream::default()).unwrap();
         assert_eq!(captured.body.count, 8192);
         assert_eq!(captured.body.chars.into_iter().collect::<String>(), "x🚀文");
         assert_eq!(captured.leading.count, 1);
         assert_eq!(captured.trailing.count, 2);
     }
+
+    #[test]
+    fn reducers_receive_only_new_bytes_including_untrimmed_split_unicode() {
+        let input = format!(" {}🚀文 \t", "x".repeat(8190));
+        for mode in [
+            OutputMode::Compact,
+            OutputMode::Full,
+            OutputMode::FailuresOnly,
+        ] {
+            let captured = capture(
+                input.as_bytes(),
+                0,
+                Some((Family::Generic, mode)),
+                Stream::fixture(),
+            )
+            .unwrap();
+            if mode == OutputMode::Full {
+                assert_eq!(captured.body.count, 8192);
+            } else {
+                assert_eq!(captured.body.count, 0);
+                assert_eq!(captured.leading.count + captured.trailing.count, 0);
+            }
+            let summary = finish(
+                captured.reducer.unwrap(),
+                Reducer::new(Family::Generic),
+                Outcome::default(),
+                0,
+            );
+            assert_eq!(summary.input_chars, input.chars().count() as u64);
+            assert_eq!(summary.retained.unwrap().text(), input);
+            assert_eq!(summary.output, input);
+        }
+    }
+
     fn test_repo(config: &str) -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();
         std::fs::create_dir(repo.path().join(".keel")).unwrap();
@@ -683,6 +913,7 @@ mod tests {
             &Request::default(),
             &Obligations::default(),
             None,
+            None,
         )
         .unwrap();
         assert!(parallel.passed);
@@ -712,6 +943,7 @@ mod tests {
             },
             &Obligations::default(),
             None,
+            None,
         )
         .unwrap();
         assert!(serial.passed);
@@ -735,6 +967,7 @@ mod tests {
             repo.path(),
             &Request::default(),
             &Obligations::default(),
+            None,
             None,
         )
         .unwrap();
@@ -764,6 +997,7 @@ mod tests {
             },
             &Obligations::default(),
             None,
+            None,
         )
         .unwrap();
         assert!(!report.passed);
@@ -783,6 +1017,155 @@ mod tests {
     }
 
     #[test]
+    fn completion_counts_the_chosen_display_even_when_the_retained_capture_is_complete() {
+        let repo = test_repo(
+            "verify:\n  gates: [{name: tiny, command: node tiny.cjs, maxOutputChars: 3}]\n",
+        );
+        std::fs::write(
+            repo.path().join("tiny.cjs"),
+            "process.stdout.write('  data🚀文!\\n');",
+        )
+        .unwrap();
+        let raw = "  data🚀文!\n";
+        for mode in [OutputMode::Full, OutputMode::Compact] {
+            let lengths = std::sync::Mutex::new(Vec::new());
+            let report = run(
+                repo.path(),
+                &Request {
+                    output_mode: Some(mode),
+                    ..Default::default()
+                },
+                &Obligations::default(),
+                None,
+                Some(&Recorder {
+                    start: |_| Stream::fixture(),
+                    save: &|root, family, input, output, retained| {
+                        assert_eq!(root, repo.path());
+                        assert_eq!(family, "generic");
+                        assert_eq!(input, raw.chars().count() as u64);
+                        assert_eq!(retained.unwrap().text(), raw);
+                        lengths.lock().unwrap().push(output);
+                        Ok(None)
+                    },
+                }),
+            )
+            .unwrap();
+            assert!(report.passed);
+            let text = &report.gates[0].output;
+            assert!(text.contains("[truncated"));
+            if mode == OutputMode::Full {
+                assert_eq!(text, "[truncated: omitted 4 chars]\n🚀文!");
+            }
+            assert_eq!(*lengths.lock().unwrap(), [text.chars().count() as u64]);
+        }
+    }
+
+    #[test]
+    fn completion_measures_each_spawn_once_in_its_own_repository_even_on_store_failure() {
+        let primary = test_repo(
+            "verify:\n  gates:\n  - {name: success, cwd: sub, command: node gate.cjs}\n  - {name: absent, cwd: absent, command: echo missing}\n  - {name: skipped, os: [], command: echo skipped}\n",
+        );
+        let linked = test_repo("verify:\n  gates: [{name: broken, command: node gate.cjs}]\n");
+        let sub = primary.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let count = "require('node:fs').appendFileSync('runs','x');";
+        std::fs::write(
+            sub.join("gate.cjs"),
+            format!(
+                "{count}process.stdout.write('private🦀');process.stderr.write('warning: 变量\\n');"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            linked.path().join("gate.cjs"),
+            format!("{count}process.stdout.write('z'.repeat(300000)+'\\nerror: bad\\n');process.exitCode=7;"),
+        )
+        .unwrap();
+        let repos = [target("primary", &primary), target("linked", &linked)];
+        let calls = std::sync::Mutex::new(Vec::new());
+        let observe =
+            |root: &Path, family: &str, input: u64, output: u64, retained: Option<Transcript>| {
+                calls.lock().unwrap().push((
+                    root.to_owned(),
+                    family.to_owned(),
+                    input,
+                    output,
+                    retained.map(Transcript::text),
+                ));
+                anyhow::bail!("synthetic storage failure")
+            };
+        let run_observed = |request: &Request<'_>| {
+            run_many(
+                &repos,
+                &[],
+                request,
+                &Obligations::default(),
+                None,
+                Some(&Recorder {
+                    start: |_| Stream::fixture(),
+                    save: &observe,
+                }),
+            )
+            .unwrap()
+        };
+        let mut request = Request {
+            output_mode: Some(OutputMode::FailuresOnly),
+            preview: true,
+            ..Default::default()
+        };
+        assert_eq!(run_observed(&request).executed, 0);
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!sub.join("runs").exists());
+        request.preview = false;
+        let report = run_observed(&request);
+        assert!(!report.passed);
+        let first = &report.repos[0].report.gates;
+        assert!(first[0].passed);
+        assert_eq!(first[0].output, "warning: 变量\n");
+        assert!(first[1].output.contains("Cannot start gate"));
+        let broken = &report.repos[1].report.gates[0];
+        assert_eq!(broken.exit_code, 7);
+        assert!(broken.output.contains("error: bad"));
+        assert!(broken.output.contains("[truncated"));
+        let serialized = json!(report).to_string();
+        for hidden in [
+            "private🦀",
+            "retained",
+            "outputId",
+            "synthetic storage failure",
+        ] {
+            assert!(!serialized.contains(hidden));
+        }
+        for dir in [sub.as_path(), linked.path()] {
+            assert_eq!(std::fs::read(dir.join("runs")).unwrap(), b"x");
+        }
+        let observed = calls.lock().unwrap();
+        assert_eq!(observed.len(), 2);
+        assert_eq!(
+            observed[0],
+            (
+                primary.path().to_owned(),
+                "generic".into(),
+                "private🦀warning: 变量\n".chars().count() as u64,
+                "warning: 变量\n".chars().count() as u64,
+                Some("private🦀\nwarning: 变量\n".into())
+            )
+        );
+        let (root, family, input, output, retained) = &observed[1];
+        assert_eq!(root, linked.path());
+        assert_eq!(family, "generic");
+        assert_eq!(*input, 300_000 + "\nerror: bad\n".len() as u64);
+        assert_eq!(*output, broken.output.chars().count() as u64);
+        assert_eq!(
+            retained.as_deref().unwrap(),
+            format!("{}\nerror: bad\n", "z".repeat(300_000))
+        );
+        drop(observed);
+        run_observed(&Request::default());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
     fn multi_repository_failure_policy_reports_deterministic_order() {
         let fail = if cfg!(windows) { "exit /b 9" } else { "exit 9" };
         let a = test_repo(&format!(
@@ -799,6 +1182,7 @@ mod tests {
             },
             &Obligations::default(),
             None,
+            None,
         )
         .unwrap();
         assert!(!result.passed);
@@ -811,6 +1195,7 @@ mod tests {
             &[],
             &Request::default(),
             &Obligations::default(),
+            None,
             None,
         )
         .unwrap();
@@ -846,6 +1231,7 @@ mod tests {
                 &Request::default(),
                 &Obligations::default(),
                 Some(&cancellation),
+                None,
             )
             .unwrap()
         });
@@ -889,6 +1275,7 @@ mod tests {
             },
             &Obligations::default(),
             None,
+            None,
         )
         .unwrap();
         assert!(result.passed);
@@ -915,6 +1302,7 @@ mod tests {
                 &Request::default(),
                 &Obligations::default(),
                 Some(&cancellation),
+                None,
             )
             .unwrap()
         });
