@@ -6,6 +6,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "support/compact_temp.rs"]
+mod compact_temp;
+
 struct Fixture {
     temp: TempDir,
     root: PathBuf,
@@ -18,7 +21,7 @@ fn put(path: &Path, data: impl AsRef<[u8]>) {
 
 impl Fixture {
     fn new(config: Value) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = compact_temp::tempdir();
         let root = temp.path().join("repo 文");
         put(&root.join(".keel/config.yaml"), config.to_string());
         fs::create_dir(temp.path().join("home")).unwrap();

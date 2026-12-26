@@ -4,6 +4,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "support/compact_temp.rs"]
+mod compact_temp;
+
 const BIN: &str = env!("CARGO_BIN_EXE_keel");
 const CASE: &str = "KEEL_SYNTHETIC_COMPACT_CHILD";
 
@@ -157,7 +160,7 @@ fn wrapper(dir: &Path, cargo: &Path, mode: &str, flags: &[&str]) -> Command {
 
 #[test]
 fn machine_json_on_either_native_stream_bypasses_measurement() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = compact_temp::tempdir();
     let dir = temp.path();
     let repo = dir.join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
@@ -233,7 +236,7 @@ fn cargo_test_streams_are_independent_even_on_cancel_and_failure() {
     if let Ok(mode) = std::env::var(CASE) {
         emit(&mode);
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = compact_temp::tempdir();
     let dir = temp.path();
     let cargo = dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
     fs::copy(std::env::current_exe().unwrap(), &cargo).unwrap();

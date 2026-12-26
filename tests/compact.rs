@@ -4,6 +4,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+#[path = "support/compact_temp.rs"]
+mod compact_temp;
+
 const BIN: &str = env!("CARGO_BIN_EXE_keel");
 
 fn keel(dir: &Path) -> Command {
@@ -380,7 +383,7 @@ fn invalid_unknown_short_and_machine_inputs_round_trip_without_execution() {
 
 #[test]
 fn only_explicit_json_summarizes_and_records_machine_stdin() {
-    let home = tempfile::tempdir().unwrap();
+    let home = compact_temp::tempdir();
     let dir = home.path();
     let repo = dir.join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
@@ -394,7 +397,11 @@ fn only_explicit_json_summarizes_and_records_machine_stdin() {
     };
     let metadata = |args: &[&str]| {
         let result = command().args(args).arg("--json").output().unwrap();
-        assert!(result.status.success() && result.stderr.is_empty());
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
         serde_json::from_slice::<Value>(&result.stdout).unwrap()
     };
     let items = "{\"event\":\"task\"},\r\n".repeat(18_000) + "{\"event\":\"last\"}]\r\n";
