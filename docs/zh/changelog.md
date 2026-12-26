@@ -1,5 +1,13 @@
 # 更新日志
 
+## 4.4.0 - 2026-12-26
+
+- 使用 `keel run --compact -- …` 精简命令输出，或用 `keel compact --format …` 处理标准输入。`keel verify` 支持 `--compact` 和 `--failures-only`，MCP 工具 `keel_verify` 可通过 `outputMode` 选择输出模式。
+- 用 `keel output list` 查找记录，用 `keel output show <id> --full` 查看完整输出，无需重新执行命令。`keel gain` 展示本地节省量，只有显式执行 `keel gain --sync` 才会上传汇总统计，不上传输出原文。
+- **本地存储：** 符合条件的输出默认以未脱敏的明文保存，使用系统默认文件权限，不设容量上限。运行敏感命令前可设置 `KEEL_COMPACT_STORAGE=counts` 或 `off`。
+- Claude Code 的 Bash 命令可单独启用 Compact，不影响提醒 Hook。Codex 请显式使用 `keel run --compact`。
+- 测试使用解析后的临时目录，CI 和正式发布共用打包流程，分别构建、验证 Apple Silicon 和 Intel 原生二进制文件。
+
 ## 4.3.1 - 2026-12-25
 
 - 本地配置启用远端上下文时，已选用的 Hook 提醒会补充语义代码搜索指引；保持只读、零网络访问、失败不阻塞，纯本地输出和关闭提醒行为不变。

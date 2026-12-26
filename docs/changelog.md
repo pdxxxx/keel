@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.4.0 - 2026-12-26
+
+- Summarize noisy command output with `keel run --compact -- …` or filter stdin with `keel compact --format …`. Use `--compact` or `--failures-only` with `keel verify`, or set `outputMode` on the `keel_verify` MCP tool.
+- Find saved output with `keel output list` and recover it with `keel output show <id> --full` without rerunning the command. `keel gain` reports local savings. Only `keel gain --sync` sends aggregate usage, never transcripts.
+- **Storage:** Eligible output is saved locally as unredacted plain text with ordinary filesystem permissions and no size quota. Set `KEEL_COMPACT_STORAGE=counts` or `off` before sensitive commands.
+- Opt into Compact for Claude Code Bash separately from reminder hooks. Use the explicit runner in Codex.
+- Resolve temporary directory aliases in test fixtures and verify native Apple Silicon and Intel binaries with the same packaging workflow in CI and releases.
+
 ## 4.1.0 - 2026-12-18
 
 - Use `keel-align` to clarify ambiguous requests before editing. The six bundled skills and managed guidance work without hooks.
