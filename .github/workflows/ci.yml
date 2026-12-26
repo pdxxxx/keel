@@ -9,11 +9,14 @@ permissions:
   contents: read
 
 jobs:
+  macos:
+    uses: ./.github/workflows/macos.yml
+
   verify:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       RUSTUP_TOOLCHAIN: stable
@@ -24,6 +27,15 @@ jobs:
           node-version: 22
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo test --locked
+      - name: Exercise Compact with a symlinked system temp directory
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          base="$(mktemp -d "$RUNNER_TEMP/keel.XXXXXXXX")"
+          mkdir "$base/physical"
+          ln -s "$base/physical" "$base/alias"
+          TMPDIR="$base/alias" cargo test --locked --test compact --test compact_runner \
+            --test compact_verify --test compact_hooks --test compact_store
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo build --release --locked
       - name: Check this repository with the release binary

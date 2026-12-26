@@ -1,0 +1,65 @@
+name: macOS binaries
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Existing release tag; omit to verify the CI commit without uploading.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-latest, arch: arm64, target: aarch64-apple-darwin}
+          - {os: macos-26-intel, arch: x86_64, target: x86_64-apple-darwin}
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - if: inputs.tag != ''
+        run: node .github/check-release.mjs
+        env:
+          TAG: ${{ inputs.tag }}
+      - name: Use a physical temp root for all build and test processes
+        shell: bash
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          base="$(mktemp -d /private/tmp/keel.XXXXXXXX)"
+          test "$(cd "$base" && pwd -P)" = "$base"
+          printf 'TMPDIR=%s\nTMP=%s\nTEMP=%s\n' "$base" "$base" "$base" >> "$GITHUB_ENV"
+      - run: rustup toolchain install stable --profile minimal --component clippy --target "$TARGET"
+      - run: cargo test --locked --target "$TARGET"
+      - run: cargo clippy --locked --target "$TARGET" --all-targets -- -D warnings
+      - run: node --test npm/test.mjs
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Check the packaged binary and its Mach-O architecture
+        shell: bash
+        run: |
+          mkdir release-assets
+          asset="release-assets/keel-macos-$ARCH"
+          cp "target/$TARGET/release/keel" "$asset"
+          test "$(lipo -archs "$asset")" = "$ARCH"
+          "$asset" doctor
+          "$asset" rules check --strict
+          shasum -a 256 "$asset"
+      - uses: actions/upload-artifact@v4
+        if: inputs.tag != ''
+        with:
+          name: keel-macos-${{ matrix.arch }}
+          path: release-assets/keel-macos-${{ matrix.arch }}
+          if-no-files-found: error

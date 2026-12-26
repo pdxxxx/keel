@@ -18,6 +18,11 @@ env:
   RUSTUP_TOOLCHAIN: stable
 
 jobs:
+  macos:
+    uses: ./.github/workflows/macos.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+
   build-binaries:
     strategy:
       fail-fast: false
@@ -25,8 +30,6 @@ jobs:
         include:
           - {os: ubuntu-latest, target: x86_64-unknown-linux-gnu, asset: keel-linux-x86_64, bin: keel}
           - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, asset: keel-linux-aarch64, bin: keel}
-          - {os: macos-latest, target: aarch64-apple-darwin, asset: keel-macos-arm64, bin: keel}
-          - {os: macos-latest, target: x86_64-apple-darwin, asset: keel-macos-x86_64, bin: keel}
           - {os: windows-latest, target: x86_64-pc-windows-msvc, asset: keel-windows-x86_64.exe, bin: keel.exe}
     runs-on: ${{ matrix.os }}
     steps:
@@ -38,9 +41,6 @@ jobs:
           node-version: 22
       - run: node .github/check-release.mjs
       - run: rustup target add ${{ matrix.target }} --toolchain stable
-      - name: Enable x86_64 execution on Apple Silicon
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
       - run: cargo test --locked --target ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - shell: bash
@@ -57,7 +57,7 @@ jobs:
           if-no-files-found: error
 
   github-release:
-    needs: [build-binaries]
+    needs: [build-binaries, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
