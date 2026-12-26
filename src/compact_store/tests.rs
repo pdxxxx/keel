@@ -581,6 +581,30 @@ fn hardlinks_corruption_and_foreign_files_are_refused() {
 }
 
 #[test]
+fn lock_precedes_ledger_validation() {
+    isolated("lock_precedes_ledger_validation", |root| {
+        let directory = state();
+        let index = directory.join("ledger");
+        let lock = directory.join("lock");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&index, b"orphan").unwrap();
+        for create in [false, true] {
+            assert!(private::Locked::open(root, create).is_err());
+            assert!(!lock.exists());
+        }
+        fs::write(lock, b"").unwrap();
+        fs::rename(&index, directory.join("original")).unwrap();
+        fs::create_dir(&index).unwrap();
+        for create in [false, true] {
+            let guard = private::Locked::open(root, create).unwrap().unwrap();
+            assert!(guard.read().is_err());
+            drop(guard);
+            assert!(Ledger::open(root, create).is_err());
+        }
+    });
+}
+
+#[test]
 fn concurrent_process_and_thread_updates() {
     isolated("concurrent_process_and_thread_updates", |root| {
         if let Ok(id) = env::var("KEEL_LEDGER_RACE_ID") {

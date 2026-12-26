@@ -164,10 +164,8 @@ impl Locked {
         };
         let path = directory.join("ledger");
         let lock_path = directory.join("lock");
-        if inspect(&path, false)? {
-            ensure!(inspect(&lock_path, false)?, DENIED);
-        }
-        let Some(lock) = checked_file(&lock_path, true, create)? else {
+        let create_lock = create && !inspect(&lock_path, false)? && !inspect(&path, false)?;
+        let Some(lock) = checked_file(&lock_path, true, create_lock)? else {
             ensure!(!inspect(&path, false)?, DENIED);
             return Ok(None);
         };
