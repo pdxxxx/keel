@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.6.0 - 2026-12-27
+
+- Expand opt-in Codex Compact to more Git, search, build, test and lint commands. Supported forms include quoted filters, relative paths with spaces and Windows path separators.
+- Add selected Docker, Compose, Podman, Kubernetes, Helm, systemd, CI and infrastructure checks. Log queries require explicit line limits. Follow mode, deployment commands, credential reads and machine-output flags are not automatically wrapped.
+- Shorten aligned tables without dropping rows and fold adjacent repeated service messages while keeping the first and last timestamps. Recognized failures, warnings and skip markers remain visible.
+- Recognized operations views record counts by default, not plaintext transcripts. Set `KEEL_COMPACT_STORAGE=full` to retain eligible originals or `off` to disable recording. This does not redact displayed output.
+
 ## 4.5.0 - 2026-12-27
 
 - Search while indexing. CLI and MCP combine remote results with local edits, check moved symbols against current files, and drop deleted or excluded paths. Temporary outages return labeled local matches; authorization failures remain errors.

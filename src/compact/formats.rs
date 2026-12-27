@@ -116,6 +116,8 @@ pub enum Family {
     Json,
     Log,
     Developer,
+    OpsTable,
+    OpsLog,
     #[default]
     Generic,
 }
@@ -143,7 +145,7 @@ impl Family {
             Self::NodeTest => "node-test",
             Self::Rg => "rg",
             Self::Json => "json",
-            Self::Log | Self::Developer => "log",
+            Self::Log | Self::Developer | Self::OpsTable | Self::OpsLog => "log",
             Self::Generic => "generic",
         }
     }
@@ -165,6 +167,9 @@ impl Family {
     }
 
     pub fn for_gate(command: &str) -> Self {
+        if let Some(family) = super::developer::shell_family(command) {
+            return family;
+        }
         if command.contains(['|', '&', ';', '<', '>', '`', '$', '\r', '\n']) {
             return Self::Generic;
         }
@@ -180,29 +185,31 @@ impl Family {
         }
     }
 
+    fn program(argv: &[OsString]) -> Option<(&str, &[OsString])> {
+        let (program, args) = argv.split_first()?;
+        let name = Path::new(program).file_name()?.to_str()?;
+        Some((name.strip_suffix(".exe").unwrap_or(name), args))
+    }
+
+    fn validated(argv: &[OsString]) -> Option<Self> {
+        let (name, args) = Self::program(argv)?;
+        let mut words = Vec::with_capacity(argv.len());
+        words.push(name);
+        for arg in args {
+            words.push(arg.to_str()?);
+        }
+        super::developer::family(&words)
+    }
+
     pub fn from_argv(argv: &[OsString]) -> Self {
-        let Some((program, args)) = argv.split_first() else {
+        let Some((name, args)) = Self::program(argv) else {
             return Self::Generic;
         };
-        let Some(name) = Path::new(program)
-            .file_name()
-            .and_then(|value| value.to_str())
-        else {
-            return Self::Generic;
-        };
-        let name = name.strip_suffix(".exe").unwrap_or(name);
         let first = args.first().and_then(|arg| arg.to_str());
-        match name {
+        let family = match name {
             "cargo" => match first {
                 Some("test" | "t") => Self::CargoTest,
                 Some("build" | "b" | "check" | "c" | "clippy") => Self::CargoBuild,
-                Some("fmt")
-                    if matches!(args.len(), 2 | 3)
-                        && args.last().is_some_and(|arg| arg == "--check")
-                        && (args.len() == 2 || args[1] == "--all") =>
-                {
-                    Self::Developer
-                }
                 _ => Self::Generic,
             },
             "git" => {
@@ -227,22 +234,11 @@ impl Family {
             }
             "node" if first == Some("--test") => Self::NodeTest,
             "rg" => Self::Rg,
-            "go" | "dotnet" | "python" | "python3" | "ruff" | "mypy" | "npm" | "pnpm" | "yarn"
-            | "bun" | "deno" => {
-                let mut words = vec![name];
-                for arg in args {
-                    let Some(word) = arg.to_str() else {
-                        return Self::Generic;
-                    };
-                    words.push(word);
-                }
-                if super::developer::developer_log(&words) {
-                    Self::Developer
-                } else {
-                    Self::Generic
-                }
-            }
             _ => Self::Generic,
+        };
+        match family {
+            Self::Generic => Self::validated(argv).unwrap_or(Self::Generic),
+            _ => family,
         }
     }
 
@@ -253,9 +249,17 @@ impl Family {
         if self == Self::Developer {
             return true;
         }
+        if matches!(self, Self::OpsTable | Self::OpsLog) {
+            return !terminal;
+        }
+        let pager_index = if argv.get(1).is_some_and(|arg| arg == "-C") {
+            3
+        } else {
+            1
+        };
         if matches!(self, Self::GitDiff | Self::GitLog)
             && terminal
-            && argv.get(1).is_none_or(|arg| arg != "--no-pager")
+            && argv.get(pager_index).is_none_or(|arg| arg != "--no-pager")
         {
             return false;
         }
@@ -344,7 +348,7 @@ impl Family {
                 ),
                 _ => false,
             }
-        })
+        }) || Self::validated(argv) == Some(self)
     }
 
     pub(super) fn human_text(self, text: &str) -> bool {
@@ -385,10 +389,19 @@ impl Family {
     fn routine(self, line: &str) -> bool {
         match self {
             Self::Developer => {
+                static PROGRESS: LazyLock<regex::Regex> = LazyLock::new(|| {
+                    regex::Regex::new(concat!(
+                        r"^(?:\[ *(?:[0-9]{1,3}%|[0-9]+/[0-9]+)\] Building (?:C|CXX|ASM|CUDA) object [^ \t]+",
+                        r"|[0-9]+/[0-9]+ Test +#[0-9]+: .+ \.{2,} +Passed +[0-9]+(?:\.[0-9]+)? sec",
+                        r"|> Task :[a-zA-Z0-9:_-]+ UP-TO-DATE",
+                        r"|✓ .+ \([0-9]+ tests?\) [0-9]+ms)$"
+                    )).expect("valid developer progress patterns")
+                });
                 line.starts_with("--- PASS: ") && line.ends_with("s)")
                     || line.starts_with("(pass) ") && line.ends_with("ms]")
                     || line.starts_with("test") && line.contains(" (") && line.ends_with(") ... ok")
                     || line.starts_with("Passed ") && line.ends_with(" ms]")
+                    || PROGRESS.is_match(line)
             }
             Self::CargoTest | Self::CargoBuild => {
                 let mut words = line.split_ascii_whitespace();
@@ -446,6 +459,13 @@ impl Family {
             return Kind::Ordinary;
         }
         let lower = line.to_ascii_lowercase();
+        if matches!(self, Self::OpsTable | Self::OpsLog)
+            && ["错误", "异常", "失败", "警告", "告警", "超时", "拒绝"]
+                .iter()
+                .any(|needle| line.contains(needle))
+        {
+            return Kind::Diagnostic;
+        }
         if lower.starts_with("[truncated")
             || lower.starts_with("[timed out")
             || lower.starts_with("[cancelled")
@@ -459,6 +479,23 @@ impl Family {
             || lower.starts_with("e   ");
         for word in lower.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
             match word {
+                "err" | "crit" | "critical" | "alert" | "emerg" | "crashloopbackoff"
+                | "imagepullbackoff" | "errimagepull" | "oomkilled" | "evicted" | "unhealthy"
+                | "denied" | "unavailable"
+                    if matches!(self, Self::OpsTable | Self::OpsLog) =>
+                {
+                    diagnostic = true
+                }
+                _ if self == Self::OpsLog
+                    && matches!(word.as_bytes(), [b'4' | b'5', b'0'..=b'9', b'0'..=b'9']) =>
+                {
+                    diagnostic = true
+                }
+                "warn" | "degraded" | "pending" | "restarting" | "blocked" | "notready"
+                    if matches!(self, Self::OpsTable | Self::OpsLog) =>
+                {
+                    signal = true
+                }
                 "skip" | "executed" => return Kind::Proof,
                 "skipped" if lower.starts_with("skipped ") => return Kind::Proof,
                 "skipped" | "ignored" | "truncated" | "truncation" | "coverage" | "gap"
@@ -470,6 +507,7 @@ impl Family {
             }
         }
         if lower.starts_with("test result:")
+            || self == Self::Developer && lower.contains("% tests passed,")
             || lower.starts_with("finished ")
             || lower.starts_with("tests:")
             || lower.contains(" passed in ")
@@ -492,6 +530,8 @@ impl Family {
 
     pub(super) fn structured(self, raw: &str) -> Option<String> {
         match self {
+            Self::OpsTable => super::operations::table(raw),
+            Self::OpsLog => super::operations::logs(raw),
             Self::GitStatus
                 if raw.lines().any(|line| {
                     matches!(

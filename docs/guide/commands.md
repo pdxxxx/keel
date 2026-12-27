@@ -61,6 +61,8 @@ The [local cache](../compact-storage.md) saves complete eligible output as plain
 
 The registrations below are reminders. Separately, preview a [shell rewrite](../compact-hooks.md) with `keel hook install --host codex --compact --dry-run` or substitute `claude`. Remove `--dry-run` to opt in. Use `status` or `uninstall` with the same host and `--compact`. For Codex, review hook trust and the wrapped command's rules: Keel pairs `PreToolUse` `allow` with an allowlisted input change only, never `PermissionRequest`. Do not stack rewrites with RTK.
 
+Codex can also compact [operations and CI](../compact-hooks.md#operations-and-ci) such as `docker compose ps`, `kubectl get pods -A`, `journalctl -u api -n 50 --no-pager` and `gh run list --limit 10`. Only recognized finite requests are rewritten. These views default to counts without saved output.
+
 `init` and `update` leave host settings alone. Preview a reminder with `keel hook install --target codex --dry-run --json`. Remove `--dry-run` to register it. The host needs `keel` on its PATH.
 
 ```sh

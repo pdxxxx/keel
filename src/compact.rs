@@ -1,5 +1,6 @@
 mod developer;
 mod formats;
+mod operations;
 mod reducer;
 mod runner;
 
@@ -7,6 +8,20 @@ pub(crate) use developer::codex_command;
 pub use formats::Family;
 pub use reducer::{Outcome, Reducer, Summary, finish};
 pub use runner::{Completion, filter, run};
+
+impl Family {
+    fn transcript_stream(
+        self,
+        stream: crate::compact_store::Stream,
+    ) -> crate::compact_store::Stream {
+        if matches!(self, Self::OpsTable | Self::OpsLog)
+            && std::env::var("KEEL_COMPACT_STORAGE").as_deref() != Ok("full")
+        {
+            return crate::compact_store::Stream::default();
+        }
+        stream
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -19,6 +34,24 @@ mod tests {
             ("python -m unittest -v", "test_run (example.TestRun) ... ok"),
             ("dotnet test", "Passed example.TestRun [15 ms]"),
             ("bun test", "(pass) handles ordinary inputs [0.17ms]"),
+            (
+                "cmake --build build --parallel 4",
+                "[ 42%] Building CXX object src/main.cpp.o",
+            ),
+            ("ninja -C build -j4", "[1/9] Building C object src/main.c.o"),
+            (
+                "ctest --test-dir build",
+                "1/5 Test #1: auth ........   Passed    0.01 sec",
+            ),
+            (
+                "node node_modules/vitest/vitest.mjs run",
+                "✓ auth.test.ts (3 tests) 18ms",
+            ),
+            #[cfg(not(windows))]
+            (
+                "gradle test --no-daemon",
+                "> Task :app:compileJava UP-TO-DATE",
+            ),
         ] {
             assert!(codex_command(command));
             let family = Family::for_gate(command);

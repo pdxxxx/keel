@@ -64,7 +64,9 @@ flowchart LR
   failure cannot change the verdict or cause the gate to run again.
 - All three explicit modes measure once per started gate, including failures.
   Use `keel -C <gate-repo> output show <id> --full` for the saved transcript,
-  not a replay. By default the [local cache](./compact-storage.md) stores
+  not a replay. Recognized [operations and CI](./compact-hooks.md#operations-and-ci)
+  gates record only measurements unless `KEEL_COMPACT_STORAGE=full` is explicit.
+  For other gates the default [local cache](./compact-storage.md) stores
   eligible gate output as plain text, including secrets, even if the display
   omits that output. It is separate from task receipts. Set
   `KEEL_COMPACT_STORAGE=counts` to exclude new transcripts or `off` to

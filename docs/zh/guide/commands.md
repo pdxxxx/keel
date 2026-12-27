@@ -61,6 +61,23 @@ keel gain --project --daily --json
 
 下方注册的是提醒。用 `keel hook install --host codex --compact --dry-run` 预览[命令改写](../../compact-hooks.md)，也可以把 `codex` 换成 `claude`。去掉 `--dry-run` 才会安装。查询或卸载用 `status` 或 `uninstall`，保留相同的 `--host` 和 `--compact`。Codex 仅在命中白名单时收到配对的 `PreToolUse` `allow` 和新输入，Keel 不处理 `PermissionRequest`。请检查宿主信任和包装命令权限，不要与 RTK 自动改写叠加。
 
+Codex 支持带参数的单条开发命令，例如 `rg -n -C2 --type rust "pub fn" src`、`git -C crates/api status -sb`、`uv run --no-sync pytest -q`、`node --test --test-concurrency=2` 和 `ctest --test-dir build --output-on-failure`。搜索词、过滤条件或带空格的相对路径可整体加引号；Windows 支持 `.\src\compact` 这类路径。不会自动包装 Windows 的 `.cmd`、`.ps1` 启动脚本、管道、重定向或机器输出。仅在可信项目中开启。
+
+**常见运维和 CI 查询**也能使用 Codex 自动压缩。按子命令及参数匹配，不按工具名整体放行。[完整示例与边界](../../compact-hooks.md#operations-and-ci)。
+
+| 场景 | 支持的示例 |
+| --- | --- |
+| 容器 | `docker compose ps`、`docker stats --no-stream`、`podman logs --tail 100 api` |
+| 集群 | `kubectl get pods -A -o wide`、`kubectl top nodes`、`kubectl logs deployment/api --tail=100`、`helm list -A` |
+| 服务与日志 | `systemctl --no-pager status api.service`、`journalctl -u api -n 80 --no-pager`、`tail -n 100 app.log` |
+| 主机资源 | `df -h /`、`du -sh build`、`free -h`、`tasklist /svc` |
+| 流水线 | `gh run list --limit 10`、`gh pr checks 42`、`glab ci list`、`aws codebuild list-builds --output table --no-cli-pager` |
+| 基础设施 | `terraform validate`、`tofu fmt -check`、`ansible-playbook --syntax-check site.yml`、`shellcheck scripts/build.sh` |
+
+表格保留每行，缩短列间空白；连续重复的普通日志保留首尾和省略数量。容器日志、`kubectl logs`、`journalctl`、`head` 和 `tail` 要求明确指定 1–10,000 行。持续追踪、部署、删除、重启、凭据读取及 JSON/YAML 输出不自动改写，不等于禁止宿主执行。
+
+匹配到的运维命令和清单表格默认只记统计，不生成原文恢复 ID。显式设置 `KEEL_COMPACT_STORAGE=full` 才会明文保留原文，`off` 禁用记录。屏幕和 Agent 仍能看到输出，请勿把含有敏感信息的日志交给 Agent。
+
 `init` 与 `update` 都不会安装 Hook。可先运行 `keel hook install --target codex --dry-run --json` 预览，去掉 `--dry-run` 才会写入。宿主需要能通过 PATH 找到 `keel`。
 
 ```sh

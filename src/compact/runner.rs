@@ -99,7 +99,7 @@ fn transfer(
         return passthrough(&[], source, target);
     }
     let mut meter = Meter {
-        original,
+        original: family.transcript_stream(original),
         ..Meter::default()
     };
     let mut buffer = Vec::new();

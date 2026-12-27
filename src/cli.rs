@@ -15,6 +15,7 @@ use std::{
 };
 
 const COMPACT_STORAGE_HELP: &str = "Compact saves complete eligible output locally as plain text by default, including secrets. \
+Recognized operations tables and service logs keep counts only unless KEEL_COMPACT_STORAGE=full. \
 Files use ordinary OS permissions. Large logs can fill the disk. \
 Set KEEL_COMPACT_STORAGE=counts to record only measurements or KEEL_COMPACT_STORAGE=off to disable storage. \
 Only explicit `keel gain --sync` sends aggregate counters, never transcripts.";

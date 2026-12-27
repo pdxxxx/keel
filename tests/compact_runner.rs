@@ -158,20 +158,16 @@ fn wrapper(dir: &Path, cargo: &Path, mode: &str, flags: &[&str]) -> Command {
     command
 }
 
-#[test]
-fn machine_json_on_either_native_stream_bypasses_measurement() {
-    let temp = compact_temp::tempdir();
-    let dir = temp.path();
-    let repo = dir.join("repo");
-    fs::create_dir_all(repo.join(".git")).unwrap();
-    let cargo = dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+fn native_fixture(dir: &Path, name: &str) -> std::path::PathBuf {
+    let binary = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     let source = dir.join("child.rs");
     fs::write(
         &source,
         r#"
 use std::{fs, io::{self, Write}};
 fn main() {
-    assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), ["test", "--locked"]);
+    let expected=fs::read_to_string("expected").unwrap();
+    assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), expected.lines().collect::<Vec<_>>());
     fs::OpenOptions::new().append(true).create(true).open("calls").unwrap().write_all(b"x").unwrap();
     io::stdout().write_all(&fs::read("out").unwrap()).unwrap();
     io::stdout().flush().unwrap();
@@ -186,11 +182,22 @@ fn main() {
             .current_dir(dir)
             .arg(&source)
             .arg("-o")
-            .arg(&cargo)
+            .arg(&binary)
             .status()
             .unwrap()
             .success()
     );
+    binary
+}
+
+#[test]
+fn machine_json_on_either_native_stream_bypasses_measurement() {
+    let temp = compact_temp::tempdir();
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let cargo = native_fixture(dir, "cargo");
+    fs::write(repo.join("expected"), "test\n--locked").unwrap();
     let items = "{\"event\":\"task\"},\r\n".repeat(18_000) + "{\"event\":\"last\"}]\r\n";
     let tail = "{\"event\":\"task\",\"ok\":true}\r\n";
     let cases = [
@@ -229,6 +236,110 @@ fn main() {
     };
     assert_eq!(metadata(&["gain", "--project"])["totals"]["runs"], 0);
     assert_eq!(metadata(&["output", "list"]), serde_json::json!([]));
+}
+
+#[test]
+fn operations_run_once_preserve_evidence_and_only_retain_with_explicit_full_storage() {
+    let temp = compact_temp::tempdir();
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    fs::create_dir_all(repo.join(".keel")).unwrap();
+    let docker = native_fixture(dir, "docker");
+    let kubectl = dir.join(format!("kubectl{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(&docker, &kubectl).unwrap();
+    fs::write(repo.join(".keel/config.yaml"),"version: 1\nverify:\n  gates:\n    - name: events\n      command: docker logs --tail 80 api\n").unwrap();
+    let run = |tool: &Path, args: &[&str], mode: Option<&str>, raw: &str| {
+        fs::write(repo.join("expected"), args.join("\n")).unwrap();
+        fs::write(repo.join("out"), raw).unwrap();
+        fs::write(repo.join("err"), "warning: check pod\n").unwrap();
+        let mut command = client(dir);
+        if let Some(mode) = mode {
+            command.env("KEEL_COMPACT_STORAGE", mode);
+        }
+        let before = fs::read(repo.join("calls")).unwrap_or_default().len();
+        let result = command
+            .current_dir(&repo)
+            .args(["run", "--compact", "--"])
+            .arg(tool)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(43), "{result:?}");
+        assert_eq!(fs::read(repo.join("calls")).unwrap().len(), before + 1);
+        assert_eq!(result.stderr, b"warning: check pod\n");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let metadata = |args: &[&str]| {
+        let result = client(dir)
+            .current_dir(&repo)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let table = "NAME         READY         STATUS\napi-1        1/1           Running\napi-2        0/1           CrashLoopBackOff\n";
+    let condensed = run(
+        &kubectl,
+        &["get", "pods", "-n", "dev", "-o", "wide"],
+        None,
+        table,
+    );
+    assert!(condensed.len() < table.len());
+    assert!(condensed.contains("api-1  1/1  Running"));
+    assert!(condensed.contains("api-2        0/1           CrashLoopBackOff"));
+    let machine = "{\"items\":[\"api       pod\"]}\r\n";
+    assert_eq!(run(&kubectl, &["get", "pods"], None, machine), machine);
+    assert_eq!(
+        run(&kubectl, &["get", "pods", "-o", "json"], None, table),
+        table
+    );
+    let logs = (0..50)
+        .map(|second| format!("api | 2026-12-27T12:00:{second:02}Z INFO request completed\n"))
+        .collect::<String>()
+        + "api | ERROR database down\n";
+    let args = ["logs", "--tail", "80", "api"];
+    let condensed = run(&docker, &args, None, &logs);
+    assert!(condensed.contains("48 repeated lines omitted"));
+    assert!(condensed.contains("12:00:00Z") && condensed.contains("12:00:49Z"));
+    assert!(condensed.contains("ERROR database down"));
+    assert_eq!(run(&docker, &args, Some("off"), &logs), condensed);
+    assert_eq!(run(&docker, &args, Some("counts"), &logs), condensed);
+    assert_eq!(metadata(&["gain", "--project"])["totals"]["runs"], 3);
+    assert_eq!(metadata(&["output", "list"]), serde_json::json!([]));
+    #[cfg(windows)]
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    #[cfg(not(windows))]
+    let system = std::path::PathBuf::from("/bin");
+    let search = std::env::join_paths([dir, &system]).unwrap();
+    let gate = client(dir)
+        .current_dir(&repo)
+        .env("PATH", search)
+        .args(["verify", "--compact", "--json"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&gate.stdout).unwrap();
+    assert_eq!(report["gates"][0]["exitCode"], 43, "{report}");
+    assert!(
+        report["gates"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("48 repeated lines omitted")
+    );
+    assert!(report["gates"][0]["outputId"].is_null());
+    assert_eq!(metadata(&["output", "list"]), serde_json::json!([]));
+    assert_eq!(run(&docker, &args, Some("full"), &logs), condensed);
+    let saved = metadata(&["output", "list"]);
+    assert_eq!(saved.as_array().unwrap().len(), 1);
+    let original = metadata(&[
+        "output",
+        "show",
+        saved[0]["outputId"].as_str().unwrap(),
+        "--full",
+    ]);
+    assert_eq!(original["text"], logs + "warning: check pod\n");
 }
 
 #[test]

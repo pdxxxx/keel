@@ -62,14 +62,23 @@ Codex additionally validates command-specific arguments. Examples, not unrestric
 
 | Area | Accepted examples |
 | --- | --- |
-| Git | `git diff --cached -- src`, `git --no-pager log -n 12`, `git show HEAD`, `git grep -n needle src` |
-| Rust | `cargo test --locked -p api --test login -- --test-threads=1`, `cargo check --workspace -j 2`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all --check` |
-| Python | `python -m pytest -q tests/test_api.py::test_ok`, `pytest -vv -k token`, `python -m unittest discover -v`, `ruff check src`, `ruff format --check src`, `mypy src` |
-| JavaScript | `node --test npm/test.mjs`, `bun test`, `deno test`; on Unix only, `npm`, `pnpm` and `yarn` with `test` or `run build`, `run lint`, `run test`, `run typecheck` |
-| Go and .NET | `go test -v ./...`, `go vet ./...`, `go build ./...`, `dotnet build App.sln --no-restore`, `dotnet test -c Release --no-build` |
-| Search | `rg -n token src`, `rg -n 'read\|write' -g '*.rs' src` |
+| Git | `git -C crates/api status -sb`, `git diff -U0 HEAD~1 -- "src/file name.rs"`, `git --no-pager log --graph --oneline -12`, `git show --stat HEAD` |
+| Search | `rg -n -C2 --type rust 'pub fn' src`, `rg -n --glob '*.rs' -e read -e write src`, `git grep -n -E 'fn (read\|write)' -- src` |
+| Rust | `cargo test --package=api --test login -- --skip slow --test-threads=1`, `cargo check --workspace --exclude demo -j4`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check` |
+| Python | `python -m pytest --tb=short -k 'auth and not slow'`, `python -m unittest discover -s tests -p 'test_*.py'`, `uv run --no-sync pytest -q`, `python -m ruff check src`, `mypy --strict src` |
+| JavaScript | `node --test --test-concurrency=2 npm/test.mjs`, `bun test -t 'read file'`, `bun run typecheck`, `deno lint src`, `deno fmt --check src` |
+| Local Node tools | `node node_modules/typescript/bin/tsc --noEmit -p tsconfig.json`, `node node_modules/eslint/bin/eslint.js src`, `node node_modules/vitest/vitest.mjs run` |
+| Go and .NET | `go test ./... -run '^TestLogin' -count=2 -timeout=30s`, `go vet ./...`, `go build ./...`, `dotnet test -c Release --no-build -v minimal` |
+| Native builds | `cmake --build build --config Release --parallel 4`, `ctest --test-dir build --output-on-failure`, `ninja -C build -j4`, `make test`, `swift test --filter ParserTests` |
+| Unix only | `mvn -B verify`, `gradle test --no-daemon`, `npm run build`, `pnpm typecheck`, `yarn run test:unit` |
+| More tests and checks | `cargo nextest run --workspace`, `rustfmt --check src/lib.rs`, `python -m black --check src`, `flake8 src`, `zig build test`, `bazel test //app:unit`, `meson test -C build`, `php -l src/app.php`, `ruby -c app.rb` |
+| JS checks | `node node_modules/jest/bin/jest.js --ci --runInBand`, `node node_modules/prettier/bin/prettier.cjs --check src`; Unix also supports direct `tsc --noEmit`, `eslint src`, `vitest run`, `jest --ci` and `prettier --check src` |
+| Dependencies and history | `git branch -vv`, `git worktree list`, `git stash list`, `cargo tree --locked`, `uv pip list`, `python -m pip check`, `poetry check --lock`, `go list -m all`, `dotnet list package` |
+| More Unix tools | `grep -rn 'fn run' src`, `npm ls --depth=0`, `pnpm why typescript`, `bundle exec rspec spec`, `phpunit tests`, `mix test`, `flutter analyze lib`, `dart test` |
 
-Use trusted repositories: even ordinary builds and tests may run project code. Windows package-manager scripts are not native executables; Keel does not insert `cmd /c` or a PowerShell interpreter. The command must use single ASCII spaces, simple relative paths and supported options (at most 48 words and 2048 bytes). No shell expansion or general quoting; only simple quoted search patterns and globs are recognized. Extra tool families use the `log` storage bucket and reduce repeats and recognized test progress, not arbitrary source lines. A small result may be unchanged.
+Use trusted repositories: builds, tests and project-local tools may run project code. Windows package-manager scripts are not native executables; Keel does not insert `cmd /c` or PowerShell. Only the listed local Node entry points are recognized. `uv run` requires `--no-sync` followed by a supported Python tool.
+
+Use one ASCII space between arguments (at most 48 arguments including the program, 2048 bytes total). A whole search pattern, filter or relative path may be quoted with single or double quotes. On Windows, relative paths such as `.\src\compact` are accepted. The original command is preserved, including quotes. No adjacent quote fragments, variables, shell substitutions, parent-directory paths or unquoted wildcards. Absolute paths are not generally accepted; the host checks below allow `df` on `/` and specific files below `/var/log`. Use `--full` or no wrapper for exact output. Extra tool families use the `log` storage bucket; short output may be unchanged.
 
 For example, `cargo test --locked` becomes `keel run --compact -- cargo test --locked`. The explicit capture flag matters when the host pipes stdout. The host, not the hook, decides whether to run it. To deliberately request the original output, use `keel run --full -- cargo test --locked`. No wrapper is rewritten twice.
 
@@ -89,4 +98,24 @@ Both handlers leave unknown fields, active background or sandbox overrides, othe
 
 Dispatch is read-only: no subprocesses, network client, logs, history or sync. It uses `CLAUDE_PROJECT_DIR` or the process working directory for project checks, never paths from stdin. Limits: one complete JSON object through EOF within a 250 ms work budget, 64 KiB stdin, 512 KiB per settings file and 16 KiB response. Invalid or duplicate-key JSON, unavailable settings, timeout or uncertainty yield `{}` and exit 0. This fail-open behavior applies to the **hook**, not to a missing or incompatible runner after the host accepts a rewrite.
 
-With or without a hook, request `keel run --compact -- cargo test --locked` explicitly for human-readable captured output. Use `keel run --full -- cargo test --locked` to inherit the streams. By default the runner saves eligible output locally as plain text, including secrets. Use [`keel output list`](./compact-storage.md) to find new IDs without rerunning. Set `KEEL_COMPACT_STORAGE=counts` or `off` in the host environment before handling sensitive output.
+With or without a hook, request `keel run --compact -- cargo test --locked` explicitly for human-readable captured output. Use `keel run --full -- cargo test --locked` to inherit the streams. By default the runner saves eligible development output locally as plain text, including secrets. Use [`keel output list`](./compact-storage.md) to find new IDs without rerunning. Set `KEEL_COMPACT_STORAGE=counts` or `off` in the host environment before handling sensitive output.
+
+## Operations and CI
+
+The Codex hook recognizes **individual, finite queries**, not entire tools. The hook does not run a query or contact the target. The host still controls whether to execute the proposed command, using the original CLI environment and credentials. Review project tooling, CLI profiles and host policies before opting in.
+
+| Workflow | Accepted forms (examples) |
+| --- | --- |
+| Docker and Podman | `docker ps -a --filter status=running`, `docker image ls --digests`, `podman system df`, `docker stats --no-stream`, `docker logs --tail 100 api` |
+| Compose | `docker compose -f compose.yml ps`, `docker-compose images`, `docker compose logs --tail=200 --since 10m api` |
+| Kubernetes | `kubectl get pods -A -o wide`, `kubectl -n dev get deploy,svc`, `kubectl top nodes`, `kubectl events --types Warning`, `kubectl describe service/api`, `kubectl logs deployment/api -c app --tail=100`, `kubectl rollout status deployment/api --watch=false` |
+| Helm | `helm list -A`, `helm history api -n dev --max 5`, `helm lint charts/app --strict` |
+| Services and logs | `systemctl --no-pager status api.service`, `systemctl list-units --failed`, `journalctl -u api.service -n 80 --no-pager`, `tail -n 100 /var/log/nginx/error.log`, `head -n 30 app.log` |
+| Host resources | `df -h /`, `du -sh build`, `free -h`, `uptime`, `lsblk -f`, `tasklist /svc`; Unix also supports `ps -e`, `vmstat -s`, `iostat -x` |
+| CI and reviews | `gh run list --limit 10`, `gh run view 123 --exit-status`, `gh pr checks 42`, `gh issue list`, `gh release list`, `glab ci list --per-page 10` |
+| Hosted builds | `aws codebuild list-builds --output table --no-cli-pager`, `aws codepipeline list-pipelines --output table --no-cli-pager`; Unix also supports `gcloud builds list --limit 10` and `az pipelines runs list --top 10 -o table` |
+| Infrastructure checks | `terraform validate -no-color`, `tofu fmt -check -recursive infra`, `ansible-playbook --syntax-check site.yml`, `ansible-lint --offline roles`, `shellcheck scripts/build.sh`, `yamllint .`, `hadolint Dockerfile`, `actionlint` |
+
+Container logs, `kubectl logs`, `journalctl` and log-file tails/heads need an explicit line count from 1 to 10,000. This limits which requests are rewritten, not the number of returned lines across services. Never add a follow or watch flag. `systemctl status` requires a named unit. Kubernetes resources and output modes are allowlisted: Secret and ConfigMap reads, Pod descriptions, raw requests, JSON, YAML and templates are excluded. Deploys, restarts, deletion, interactive sessions, credential commands and unrecognized options are not rewritten. A no-op leaves the original request to the host; it does **not** block execution.
+
+**Storage:** for these recognized operations and plain dependency/branch tables, the default is measurements only, with no recovery ID. `KEEL_COMPACT_STORAGE=full` explicitly opts into unredacted local transcripts; `off` disables recording. This is not output redaction. Avoid sending sensitive logs to an agent. Fully interactive terminals pass operations through without reduction.

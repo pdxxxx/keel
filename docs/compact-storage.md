@@ -7,9 +7,12 @@ in the Keel process environment **before running sensitive commands**:
 
 | `KEEL_COMPACT_STORAGE` | Behavior |
 | --- | --- |
-| Unset or `full` | Keep measurements and complete eligible output as plain text. |
+| Unset | Measure eligible output. Save complete plain-text transcripts except for recognized operations and inventory views. |
+| `full` | Save complete eligible transcripts, including operations and inventory views, in plain text. |
 | `counts` | Keep measurements without storing new transcripts. Existing IDs remain readable. |
 | `off` or an unknown value | Disable recording, reading and uploading. |
+
+[Operations and CI](./compact-hooks.md#operations-and-ci) views use the `log` measurement bucket. For matched commands, the default counts-only rule applies to both native streams and to recognized verification gates. This is a command classification, not secret detection. Piping text into `keel compact --format log` does not identify its original command and follows the normal text storage policy.
 
 Changing modes does not delete existing records or hide displayed output.
 Only explicit `keel gain --sync` sends usage counters, never transcripts.

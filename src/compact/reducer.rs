@@ -114,7 +114,7 @@ impl Reducer {
 
     pub(crate) fn with_stream(family: Family, original: Stream) -> Self {
         Self {
-            original,
+            original: family.transcript_stream(original),
             ..Self::new(family)
         }
     }
@@ -400,7 +400,7 @@ pub(super) fn prefix(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-fn plain(text: String) -> String {
+pub(super) fn plain(text: String) -> String {
     if !text.contains("\x1b[") {
         return text;
     }
