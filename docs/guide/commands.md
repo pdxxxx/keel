@@ -55,13 +55,23 @@ keel gain --project --daily --json
 
 [Run](../compact-engine.md) passes literal arguments once in the current directory. Bare `run` inherits redirected streams. Use `--compact` for captured human-readable text, not pipelines, and `--full` to bypass filtering. `compact` never executes a command. In a marked repository, `output list` returns only retained metadata (a path-free JSON array), newest first. `show --full` reads the saved transcript, not a replay.
 
-The [local cache](../compact-storage.md) saves complete eligible output as plain text by default, including secrets. Files use ordinary OS permissions. Large logs can fill the disk. Set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` to disable storage before sensitive work. Only explicit `gain --sync` sends aggregate counters for the selected workspace, never transcripts. Add `--dry-run` to preview without sending.
+The [local cache](../compact-storage.md) saves complete eligible output as plain text by default, including secrets. Files use ordinary OS permissions. Large logs can fill the disk. Set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` to disable storage before sensitive work. For a trusted user-configured endpoint, registered projects automatically report aggregate counts (not transcripts) in the background. Disable it with `KEEL_COMPACT_AUTO_SYNC=off`. Use `keel gain --sync` for an immediate single-project upload, or add `--dry-run` to preview without sending.
 
 ## `keel hook`
 
-The registrations below are reminders. Separately, preview a [shell rewrite](../compact-hooks.md) with `keel hook install --host codex --compact --dry-run` or substitute `claude`. Remove `--dry-run` to opt in. Use `status` or `uninstall` with the same host and `--compact`. For Codex, review hook trust and the wrapped command's rules: Keel pairs `PreToolUse` `allow` with an allowlisted input change only, never `PermissionRequest`. Do not stack rewrites with RTK.
+Run `keel doctor --global` for local integration diagnostics. Add `--probe` to check
+the tool lists on configured local Magpie routes. Preview both registrations together:
 
-Codex can also compact [operations and CI](../compact-hooks.md#operations-and-ci) such as `docker compose ps`, `kubectl get pods -A`, `journalctl -u api -n 50 --no-pager` and `gh run list --limit 10`. Only recognized finite requests are rewritten. These views default to counts without saved output.
+```sh
+keel hook install --global --host codex,claude,antigravity --compact --with-reminder --dry-run
+```
+
+Remove `--dry-run` to apply. A registered hook or saved trust record is not proof
+that a running host accepts the rewritten command. See [host diagnostics](../compact-hooks.md#check-and-repair-several-hosts).
+
+The registrations below are reminders. Separately, preview a [shell rewrite](../compact-hooks.md) with `keel hook install --host codex --compact --dry-run` or substitute `claude` or `antigravity`. Remove `--dry-run` to opt in. Use `status` or `uninstall` with the same host and `--compact`. For Codex, review hook trust and the wrapped command's rules: Keel pairs `PreToolUse` `allow` with an allowlisted input change only, never `PermissionRequest`. Do not stack rewrites with RTK.
+
+All three can also compact [operations and CI](../compact-hooks.md#operations-and-ci) such as `docker compose ps`, `kubectl get pods -A`, `journalctl -u api -n 50 --no-pager` and `gh run list --limit 10`. Only recognized finite requests are rewritten. These views default to counts without saved output.
 
 `init` and `update` leave host settings alone. Preview a reminder with `keel hook install --target codex --dry-run --json`. Remove `--dry-run` to register it. The host needs `keel` on its PATH.
 
@@ -77,13 +87,14 @@ keel hook emit --host <host>
 | `claude` | `.claude/settings.json` | `UserPromptSubmit` | `hookSpecificOutput.additionalContext` |
 | `codex` | `.codex/hooks.json` | `UserPromptSubmit` | `hookSpecificOutput.additionalContext` |
 | `gemini` | `.gemini/settings.json` | `BeforeAgent` | `hookSpecificOutput.additionalContext` |
+| `antigravity` (`agy`) | `.agents/hooks.json`; globally `~/.gemini/config/hooks.json` | `SessionStart` | `injectSteps` |
 | `cursor` | `.cursor/hooks.json` | `sessionStart` | `additional_context` |
 
 For Codex, open `/hooks` to review and trust the exact command. `keel hook status` checks registration only. The Codex response includes `hookSpecificOutput.hookEventName` set to `UserPromptSubmit` so the host can attach the reminder to the turn. See the [Codex hooks reference](https://developers.openai.com/codex/hooks/).
 
-Paths are relative to a marked repository unless you pass `--global` to select your home directory. Install and uninstall refuse symbolic links and preserve other settings and hooks, although JSON formatting can change. `all` selects all four hosts. Status defaults to all and reports the file, command and granularity. Cursor receives context only at session start. The other three run per prompt.
+Paths are relative to a marked repository unless you pass `--global` to select your home directory. Install and uninstall refuse symbolic links and preserve other settings and hooks, although JSON formatting can change. `all` selects all five hosts. Status defaults to all and reports the file, command and granularity. Cursor and Antigravity receive context only at session start. The other three run per prompt.
 
-The host invokes `emit` directly, without scripts. It uses a nonempty `cwd` from stdin, then the first nonempty path in `workspace_roots` (Cursor), then the working directory. It always exits 0, including on malformed input or Git failure. It never intercepts tools. Without `.keel/config.yaml` it skips task and Git reads.
+The host invokes `emit` directly, without scripts. It uses a nonempty `cwd` from stdin, then the first nonempty path in `workspace_roots` (Cursor) or `workspacePaths` (Antigravity), then the working directory. It always exits 0, including on malformed input or Git failure. It never intercepts tools. Without `.keel/config.yaml` it skips task and Git reads.
 
 Override these defaults in `.keel/config.yaml` or individual fields in `.keel/config.local.yaml`.
 
@@ -96,7 +107,7 @@ hooks:
 
 `reminder` controls communication guidance. `repoSignals` lists unresolved counts for the two newest open tasks with outstanding questions, ordered by descending task ID. `+N more` counts additional tasks. Question text stays private. Up to five invariant IDs can appear for changed files.
 
-Set `gitTimeoutMs` to 0 to skip Git or to a positive deadline in milliseconds. A timeout kills the Git process group without affecting other reminders. If the final message is empty, all four hosts receive `{}`.
+Set `gitTimeoutMs` to 0 to skip Git or to a positive deadline in milliseconds. A timeout kills the Git process group without affecting other reminders. If the final message is empty, all five hosts receive `{}`.
 
 ## `keel rules`
 

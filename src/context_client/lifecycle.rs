@@ -91,6 +91,13 @@ struct RemoteWorkspace {
     common_root_hash: Option<String>,
 }
 
+pub(super) fn registered_roots(client: &Client<'_>) -> Result<Vec<(String, String)>> {
+    Ok(list(client, "")?
+        .into_iter()
+        .map(|item| (item.workspace_key, item.root_path))
+        .collect())
+}
+
 fn list(client: &Client<'_>, suffix: &str) -> Result<Vec<RemoteWorkspace>> {
     let result = client.request("GET", &format!("/v1/workspaces{suffix}"), None, false)?;
     ensure!(

@@ -20,9 +20,11 @@ pub(crate) enum Host {
     Codex,
     Gemini,
     Cursor,
+    #[value(alias = "agy")]
+    Antigravity,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Target(Option<Host>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,12 @@ pub(crate) struct Report {
     notes: Vec<&'static str>,
 }
 
+impl Target {
+    pub(crate) fn single(host: Host) -> Self {
+        Self(Some(host))
+    }
+}
+
 impl FromStr for Target {
     type Err = String;
 
@@ -65,13 +73,19 @@ impl FromStr for Target {
         if s == "all" {
             Ok(Self(None))
         } else {
-            Host::from_str(s, false).map(|host| Self(Some(host)))
+            Host::from_str(s, false).map(Self::single)
         }
     }
 }
 
 impl Host {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Gemini, Self::Cursor];
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Gemini,
+        Self::Cursor,
+        Self::Antigravity,
+    ];
 
     pub fn file(self) -> &'static str {
         match self {
@@ -79,15 +93,24 @@ impl Host {
             Self::Codex => ".codex/hooks.json",
             Self::Gemini => ".gemini/settings.json",
             Self::Cursor => ".cursor/hooks.json",
+            Self::Antigravity => ".agents/hooks.json",
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn global_file(self) -> &'static str {
+        match self {
+            Self::Antigravity => ".gemini/config/hooks.json",
+            _ => self.file(),
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
             Self::Cursor => "cursor",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -96,6 +119,7 @@ impl Host {
             Self::Claude | Self::Codex => "UserPromptSubmit",
             Self::Gemini => "BeforeAgent",
             Self::Cursor => "sessionStart",
+            Self::Antigravity => "SessionStart",
         }
     }
 
@@ -105,6 +129,7 @@ impl Host {
         }
         match self {
             Self::Cursor => json!({"additional_context":text}),
+            Self::Antigravity => json!({"injectSteps":[{"systemMessage":{"systemMessage":text}}]}),
             // Codex can run the command successfully yet drop context without the event tag.
             _ => {
                 json!({"hookSpecificOutput":{"hookEventName":self.event(),"additionalContext":text}})
@@ -139,10 +164,28 @@ impl Registration {
         }
     }
 
+    fn key(self) -> &'static str {
+        match self {
+            Self::Reminder(Host::Antigravity) => "keel-reminder",
+            Self::Compact(Host::Antigravity) => "keel-compact",
+            _ => "hooks",
+        }
+    }
+
+    fn enabled(self, data: &Value) -> Result<bool> {
+        if self.host() == Host::Antigravity
+            && let Some(enabled) = data[self.key()].get("enabled")
+        {
+            return enabled.as_bool().context("Expected a boolean enabled flag");
+        }
+        Ok(true)
+    }
+
     fn matcher(self) -> &'static str {
         match self {
             Self::Reminder(Host::Gemini) => "*",
             Self::Reminder(_) => "",
+            Self::Compact(Host::Antigravity) => "run_command",
             Self::Compact(_) => "^Bash$",
         }
     }
@@ -165,21 +208,24 @@ impl Registration {
         entry
     }
 
-    fn status(self, root: &Path, installed: bool) -> Status {
+    fn status(self, root: &Path, file: &str, installed: bool) -> Status {
         let host = self.host();
         Status {
             host: host.name(),
-            path: paths::display(&root.join(host.file())),
+            path: paths::display(&root.join(file)),
             event: self.event(),
             command: self.command(),
             installed,
             granularity: match self {
-                Self::Reminder(Host::Cursor) => "session-start",
+                Self::Reminder(Host::Cursor | Host::Antigravity) => "session-start",
                 Self::Reminder(_) => "per-prompt",
                 Self::Compact(_) => "per-shell-command",
             },
             scope_note: match self {
                 Self::Reminder(Host::Cursor) => Some("Cursor adds context at session start only."),
+                Self::Reminder(Host::Antigravity) => {
+                    Some("Antigravity adds context at session start only.")
+                }
                 Self::Compact(Host::Codex) => Some(
                     "Codex PreToolUse pairs allow with an allowlisted updatedInput only. Review hook trust and command policies in Codex; Keel never answers PermissionRequest.",
                 ),
@@ -190,12 +236,12 @@ impl Registration {
 
     fn owns(self, entry: &Value) -> bool {
         match self {
-            Self::Reminder(_) => reminder(entry),
-            Self::Compact(_) => {
+            Self::Reminder(Host::Antigravity) | Self::Compact(_) => {
                 entry["command"] == self.command()
                     && entry.get("type").is_none_or(|kind| kind == "command")
                     && entry.get("args").is_none()
             }
+            Self::Reminder(_) => reminder(entry),
         }
     }
 
@@ -216,17 +262,17 @@ fn home() -> Option<PathBuf> {
         .and_then(|p| paths::canonicalize(p).ok())
 }
 
-fn resolved_directory(directory: &Path) -> Result<PathBuf> {
+fn resolved_settings_path(path: &Path) -> Result<PathBuf> {
     ensure!(
-        directory.is_absolute()
-            && !directory
+        path.is_absolute()
+            && !path
                 .components()
                 .any(|part| part == std::path::Component::ParentDir),
         "Cannot safely resolve host user settings"
     );
-    for ancestor in directory.ancestors() {
+    for ancestor in path.ancestors() {
         if ancestor.try_exists()? {
-            return Ok(paths::canonicalize(ancestor)?.join(directory.strip_prefix(ancestor)?));
+            return Ok(paths::canonicalize(ancestor)?.join(path.strip_prefix(ancestor)?));
         }
     }
     anyhow::bail!("Cannot locate host user settings")
@@ -243,25 +289,38 @@ pub(crate) fn user_settings(root: &Path, file: &str) -> Result<bool> {
     redirected_settings(root, file)
 }
 
+fn same_settings_path(user: &Path, target: &Path) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        let key = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+        return key(user) == key(target);
+    }
+    user == target
+}
+
 fn redirected_settings(root: &Path, file: &str) -> Result<bool> {
     let filename = file.rsplit('/').next().unwrap_or_default();
+    let hooks = filename.eq_ignore_ascii_case("hooks.json");
     let variable = if filename.eq_ignore_ascii_case("settings.json") {
         "CLAUDE_CONFIG_DIR"
-    } else if filename.eq_ignore_ascii_case("hooks.json") {
+    } else if hooks {
         "CODEX_HOME"
     } else {
         return Ok(false);
     };
+    let target = root.join(file);
+    if hooks && let Some(home) = home() {
+        let global = home.join(Host::Antigravity.global_file());
+        if same_settings_path(&global, &target)
+            || same_settings_path(&resolved_settings_path(&global)?, &target)
+        {
+            return Ok(true);
+        }
+    }
     let Some(directory) = std::env::var_os(variable) else {
         return Ok(false);
     };
-    let user = resolved_directory(Path::new(&directory))?.join(filename);
-    let target = root.join(file);
-    if cfg!(any(windows, target_os = "macos")) {
-        let key = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-        return Ok(key(&user) == key(&target));
-    }
-    Ok(user == target)
+    let user = resolved_settings_path(Path::new(&directory))?.join(filename);
+    Ok(same_settings_path(&user, &target))
 }
 
 pub(crate) fn scope(
@@ -344,10 +403,26 @@ fn reconcile(
 ) -> Result<bool> {
     let registration = registration.into();
     let host = registration.host();
-    if !install && !registration.mentioned(&data["hooks"]) {
+    let key = registration.key();
+    if !install && !registration.mentioned(&data[key]) {
         return Ok(false);
     }
     ensure!(data.is_object(), "Expected a JSON object");
+    if host == Host::Antigravity && install {
+        ensure!(
+            registration.enabled(data)?,
+            "Antigravity hook {key} is disabled"
+        );
+        if let Some(definition) = data.get(key) {
+            ensure!(
+                registration.mentioned(definition)
+                    || definition
+                        .as_object()
+                        .is_some_and(|object| object.keys().all(|name| name == "enabled")),
+                "Cannot replace an existing Antigravity hook named {key}"
+            );
+        }
+    }
     if install && host == Host::Cursor {
         ensure!(
             data.get("version").is_none() || data["version"] == 1,
@@ -355,17 +430,21 @@ fn reconcile(
         );
         data["version"] = json!(1);
     }
-    if data.get("hooks").is_none() {
+    if data.get(key).is_none() {
         if !install {
             return Ok(false);
         }
-        data["hooks"] = json!({});
+        data[key] = json!({});
     }
-    let events = data["hooks"]
+    let events = data[key]
         .as_object_mut()
-        .context("Expected hooks to be an object")?;
+        .with_context(|| format!("Expected {key} to be an object"))?;
     let mut found = false;
     let mut placed = false;
+    let direct = matches!(
+        registration,
+        Registration::Reminder(Host::Cursor | Host::Antigravity)
+    );
     let desired = registration.entry();
     let mut keep = |entry: &mut Value, correct: bool| {
         if !registration.owns(entry) {
@@ -393,12 +472,10 @@ fn reconcile(
             let matcher = group["matcher"] == registration.matcher();
             if let Some(entries) = group.get_mut("hooks").and_then(Value::as_array_mut) {
                 let before = entries.len();
-                entries.retain_mut(|entry| {
-                    keep(entry, right_event && host != Host::Cursor && matcher)
-                });
+                entries.retain_mut(|entry| keep(entry, right_event && !direct && matcher));
                 before == 0 || !entries.is_empty()
             } else {
-                keep(group, right_event && host == Host::Cursor)
+                keep(group, right_event && direct)
             }
         });
         count == 0 || !groups.is_empty()
@@ -409,35 +486,34 @@ fn reconcile(
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .context("Expected an array of hook groups")?;
-        groups.push(if host == Host::Cursor {
+        groups.push(if direct {
             desired
         } else {
             json!({"matcher":registration.matcher(), "hooks":[desired]})
         });
     }
     if found && events.is_empty() {
-        data.as_object_mut().unwrap().remove("hooks");
+        data.as_object_mut().unwrap().remove(key);
     }
     Ok(found)
 }
 
-fn read_bytes(root: &Path, host: Host) -> Result<Option<Vec<u8>>> {
-    let path = root.join(host.file());
+fn read_bytes(root: &Path, file: &str) -> Result<Option<Vec<u8>>> {
+    let path = root.join(file);
     paths::check_write(root, &path)?;
     if !path.try_exists()? {
         return Ok(None);
     }
-    ensure!(path.is_file(), "Expected a file at {}", host.file());
-    let bytes = fs::read(&path).with_context(|| format!("Cannot read {}", host.file()))?;
+    ensure!(path.is_file(), "Expected a file at {file}");
+    let bytes = fs::read(&path).with_context(|| format!("Cannot read {file}"))?;
     Ok(Some(bytes))
 }
 
-fn read(root: &Path, host: Host) -> Result<Option<(Vec<u8>, Value)>> {
-    let Some(bytes) = read_bytes(root, host)? else {
+fn read(root: &Path, file: &str) -> Result<Option<(Vec<u8>, Value)>> {
+    let Some(bytes) = read_bytes(root, file)? else {
         return Ok(None);
     };
-    let data =
-        strict::decode(&bytes).with_context(|| format!("Invalid JSON in {}", host.file()))?;
+    let data = strict::decode(&bytes).with_context(|| format!("Invalid JSON in {file}"))?;
     Ok(Some((bytes, data)))
 }
 
@@ -460,7 +536,7 @@ pub(crate) fn ablate(root: &Path, plan: &mut crate::snapshot::Plan) -> Result<()
         if user_settings(root, host.file())? {
             continue;
         }
-        if let Some((bytes, mut data)) = read(root, host)? {
+        if let Some((bytes, mut data)) = read(root, host.file())? {
             let mut changed = reconcile(host, &mut data, false).with_context(|| host.file())?;
             if compact::HOSTS.contains(&host) {
                 changed |= reconcile(Registration::Compact(host), &mut data, false)
@@ -477,7 +553,7 @@ pub(crate) fn ablate(root: &Path, plan: &mut crate::snapshot::Plan) -> Result<()
 fn installed(registration: impl Into<Registration>, data: &Value) -> Result<bool> {
     let registration = registration.into();
     let host = registration.host();
-    if !registration.mentioned(&data["hooks"]) {
+    if !registration.enabled(data)? || !registration.mentioned(&data[registration.key()]) {
         return Ok(false);
     }
     let mut normalized = data.clone();
@@ -486,7 +562,11 @@ fn installed(registration: impl Into<Registration>, data: &Value) -> Result<bool
         found && normalized == *data,
         "Malformed or duplicate Keel hook for {}. Check {}.",
         host.name(),
-        host.file()
+        if host == Host::Antigravity {
+            registration.key()
+        } else {
+            host.file()
+        }
     );
     Ok(true)
 }
@@ -499,7 +579,7 @@ pub(crate) fn diagnose(
     let mut hooks = Vec::new();
     for host in Host::ALL {
         let file = host.file();
-        let bytes = match read_bytes(root, host) {
+        let bytes = match read_bytes(root, file) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => continue,
             Err(e) if e.is::<paths::LinkedWritePath>() => {
@@ -517,7 +597,10 @@ pub(crate) fn diagnose(
                 // Other host tools may accept comments or extensions. Inspect
                 // only the original bytes, without echoing private settings.
                 let raw = String::from_utf8_lossy(&bytes);
-                if raw.contains("keel hook emit") || raw.contains("keel-reminder") {
+                if raw.contains("keel hook emit")
+                    || raw.contains("keel-reminder")
+                    || raw.contains("keel-compact")
+                {
                     errors.push(format!("Invalid JSON in {file}: {e}"));
                 } else {
                     warnings.push(format!(
@@ -532,7 +615,7 @@ pub(crate) fn diagnose(
                 continue;
             }
             match installed(registration, &data) {
-                Ok(true) => hooks.push(registration.status(root, true)),
+                Ok(true) => hooks.push(registration.status(root, file, true)),
                 Ok(false) => {}
                 Err(e) => errors.push(format!("{file}: {e}")),
             }
@@ -570,7 +653,11 @@ pub(crate) fn configure(
     };
     for registration in registrations {
         let host = registration.host();
-        let file = host.file();
+        let file = if global {
+            host.global_file()
+        } else {
+            host.file()
+        };
         if global && host == Host::Claude {
             if let Some(directory) = std::env::var_os("CLAUDE_CONFIG_DIR") {
                 ensure!(
@@ -594,7 +681,7 @@ pub(crate) fn configure(
         let original = if root.fallback {
             None
         } else {
-            read(&root.path, host)?
+            read(&root.path, file)?
         };
         if let Some(project) = compact_project {
             compact::preflight(host, project, global, mode, &mut report.notes)?;
@@ -622,7 +709,7 @@ pub(crate) fn configure(
             }
             if dry_run { found } else { install }
         };
-        let row = registration.status(&root.path, state);
+        let row = registration.status(&root.path, file, state);
         if let Some(note) = row.scope_note {
             report.notes.push(note);
         }
@@ -765,13 +852,15 @@ fn context(start: Option<&Path>, explicit: bool) -> String {
     lines.join("\n")
 }
 
-fn stdin_cwd() -> Option<PathBuf> {
+fn stdin_cwd(host: Host) -> Option<PathBuf> {
     #[derive(Deserialize)]
     struct Payload {
         #[serde(default)]
         cwd: Option<PathBuf>,
         #[serde(default)]
         workspace_roots: Vec<PathBuf>,
+        #[serde(default, rename = "workspacePaths")]
+        workspace_paths: Vec<PathBuf>,
     }
     if io::stdin().is_terminal() {
         return None;
@@ -786,8 +875,12 @@ fn stdin_cwd() -> Option<PathBuf> {
                 && let Some(path) = payload
                     .cwd
                     .into_iter()
-                    .chain(payload.workspace_roots)
-                    .find(|p| !p.as_os_str().is_empty())
+                    .chain(if host == Host::Antigravity {
+                        payload.workspace_paths
+                    } else {
+                        payload.workspace_roots
+                    })
+                    .find(|path| !path.as_os_str().is_empty())
             {
                 let _ = tx.send(path);
             }
@@ -797,7 +890,7 @@ fn stdin_cwd() -> Option<PathBuf> {
 }
 
 pub(crate) fn emit(host: Host, base: Option<&Path>) {
-    let input = stdin_cwd();
+    let input = stdin_cwd(host);
     let explicit = input.is_none() && base.is_some();
     let cwd = input
         .or_else(|| base.map(Path::to_path_buf))

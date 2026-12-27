@@ -55,15 +55,26 @@ keel gain --project --daily --json
 
 [`run`](../../compact-engine.md) 在当前目录按原参数执行一次，默认透传重定向输出。宿主捕获文本供人阅读时可显式加 `--compact`，管道请用 `--full`。`compact` 不执行命令。在有标记的仓库里，`output list` 按保存顺序倒序列出元数据，JSON 为不含路径的数组。`show --full` 读取已保存的完整输出，不重跑。
 
-[本地缓存](../../compact-storage.md)默认明文保存符合条件的完整输出，包含其中的敏感信息。文件沿用操作系统默认权限，大日志可能占满磁盘。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。只有显式执行 `gain --sync` 才发送当前工作区的聚合计数，不发送输出原文；加 `--dry-run` 只预览。
+[本地缓存](../../compact-storage.md)默认明文保存符合条件的完整输出，包含其中的敏感信息。文件沿用操作系统默认权限，大日志可能占满磁盘。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。用户已配置可信服务端时，默认在后台合并上报已注册项目的聚合计数，不发送输出原文。用 `KEEL_COMPACT_AUTO_SYNC=off` 关闭自动上报，或在用户配置的 `context` 下设置 `compactAutoSync: false`。`keel gain --sync` 立即上报当前项目，加 `--dry-run` 只预览。
 
 ## `keel hook`
 
-下方注册的是提醒。用 `keel hook install --host codex --compact --dry-run` 预览[命令改写](../../compact-hooks.md)，也可以把 `codex` 换成 `claude`。去掉 `--dry-run` 才会安装。查询或卸载用 `status` 或 `uninstall`，保留相同的 `--host` 和 `--compact`。Codex 仅在命中白名单时收到配对的 `PreToolUse` `allow` 和新输入，Keel 不处理 `PermissionRequest`。请检查宿主信任和包装命令权限，不要与 RTK 自动改写叠加。
+用 `keel doctor --global` 查看当前客户端版本、MCP、提醒、自动压缩、Codex 信任记录和自动上报状态。
+加 `--probe` 可实查已配置的本机 Magpie 路由工具列表，不调用具体工具。信任记录不代表运行中的宿主一定接受该命令。
 
-Codex 支持带参数的单条开发命令，例如 `rg -n -C2 --type rust "pub fn" src`、`git -C crates/api status -sb`、`uv run --no-sync pytest -q`、`node --test --test-concurrency=2` 和 `ctest --test-dir build --output-on-failure`。搜索词、过滤条件或带空格的相对路径可整体加引号；Windows 支持 `.\src\compact` 这类路径。不会自动包装 Windows 的 `.cmd`、`.ps1` 启动脚本、管道、重定向或机器输出。仅在可信项目中开启。
+```sh
+keel hook install --global --host codex,claude,antigravity --compact --with-reminder --dry-run
+```
 
-**常见运维和 CI 查询**也能使用 Codex 自动压缩。按子命令及参数匹配，不按工具名整体放行。[完整示例与边界](../../compact-hooks.md#operations-and-ci)。
+仅选择需要的宿主。去掉 `--dry-run` 才会安装或修复；改用 `uninstall` 可卸载所选注册项。
+安装前统一预检，之后按序写入，不改变信任、沙箱或权限策略。Antigravity 在新会话开始时注入提醒，
+仅改写 `run_command` 的命令参数；非交互环境可能因无法确认而拒绝执行。
+
+下方注册的是提醒。用 `keel hook install --host codex --compact --dry-run` 预览[命令改写](../../compact-hooks.md)，也可以把 `codex` 换成 `claude` 或 `antigravity`。去掉 `--dry-run` 才会安装。查询或卸载用 `status` 或 `uninstall`，保留相同的 `--host` 和 `--compact`。Codex 仅在命中白名单时收到配对的 `PreToolUse` `allow` 和新输入，Keel 不处理 `PermissionRequest`。请检查宿主信任和包装命令权限，不要与 RTK 自动改写叠加。
+
+三者均支持带参数的单条开发命令，例如 `rg -n -C2 --type rust "pub fn" src`、`git -C crates/api status -sb`、`uv run --no-sync pytest -q`、`node --test --test-concurrency=2` 和 `ctest --test-dir build --output-on-failure`。搜索词、过滤条件或带空格的相对路径可整体加引号；Windows 支持 `.\src\compact` 这类路径。不会自动包装 Windows 的 `.cmd`、`.ps1` 启动脚本、管道、重定向或机器输出。仅在可信项目中开启。
+
+**常见运维和 CI 查询**也能使用这三个宿主的自动压缩。按子命令及参数匹配，不按工具名整体放行。[完整示例与边界](../../compact-hooks.md#operations-and-ci)。
 
 | 场景 | 支持的示例 |
 | --- | --- |
@@ -92,13 +103,14 @@ keel hook emit --host <host>
 | `claude` | `.claude/settings.json` | `UserPromptSubmit` | `hookSpecificOutput.additionalContext` |
 | `codex` | `.codex/hooks.json` | `UserPromptSubmit` | `hookSpecificOutput.additionalContext` |
 | `gemini` | `.gemini/settings.json` | `BeforeAgent` | `hookSpecificOutput.additionalContext` |
+| `antigravity`（`agy`） | `.agents/hooks.json`；全局为 `~/.gemini/config/hooks.json` | `SessionStart` | `injectSteps` |
 | `cursor` | `.cursor/hooks.json` | `sessionStart` | `additional_context` |
 
 在 Codex 中打开 `/hooks`，核对并信任这条命令。`keel hook status` 只检查注册状态。返回的 `hookSpecificOutput.hookEventName` 为 `UserPromptSubmit`，供宿主把提醒加入当前轮次。参见 [Codex Hook 文档](https://developers.openai.com/codex/hooks/)。
 
-默认相对于有仓库标记的根目录操作。只有加上 `--global` 才会改用用户主目录。安装和卸载拒绝符号链接，保留其他配置和 Hook，JSON 排版可能变化。`all` 表示全部四家。`status` 默认检查全部，返回文件、命令及生效粒度。Cursor 只在会话开始时注入，其他三家每轮生效。
+默认相对于有仓库标记的根目录操作。只有加上 `--global` 才会改用用户主目录。安装和卸载拒绝符号链接，保留其他配置和 Hook，JSON 排版可能变化。`all` 表示全部五家。`status` 默认检查全部，返回文件、命令及生效粒度。Cursor 和 Antigravity 只在会话开始时注入，其他三家每轮生效。
 
-宿主直接调用 `emit`，无需额外脚本。它优先使用标准输入中非空的 `cwd`，其次取 `workspace_roots` 中第一个非空路径（适用于 Cursor），最后回退到工作目录。它只补充上下文，不拦截工具。即使输入损坏或 Git 出错也以 0 退出。没有 `.keel/config.yaml` 时跳过任务与 Git 检查。
+宿主直接调用 `emit`，无需额外脚本。它优先使用标准输入中非空的 `cwd`，其次取 `workspace_roots` 中第一个非空路径（Cursor）或 `workspacePaths`（Antigravity），最后回退到工作目录。它只补充上下文，不拦截工具。即使输入损坏或 Git 出错也以 0 退出。没有 `.keel/config.yaml` 时跳过任务与 Git 检查。
 
 以下为 `.keel/config.yaml` 的可选默认值，可在 `.keel/config.local.yaml` 逐字段覆盖。
 
@@ -111,7 +123,7 @@ hooks:
 
 `reminder` 控制沟通提示。`repoSignals` 按任务 ID 倒序列出最近两个仍有未决问题的开放任务及问题数，用 `+N more` 标明其余任务数，省略问题原文。变更命中的 invariant 规则 ID 最多列出五条。
 
-`gitTimeoutMs` 是 Git 超时毫秒数，设为 0 可跳过 Git。超时后会结束 Git 进程组，保留其余提示。最终没有提醒内容时，四家宿主都收到 `{}`。
+`gitTimeoutMs` 是 Git 超时毫秒数，设为 0 可跳过 Git。超时后会结束 Git 进程组，保留其余提示。最终没有提醒内容时，五家宿主都收到 `{}`。
 
 ## `keel rules`
 

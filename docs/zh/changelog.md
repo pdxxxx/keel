@@ -1,5 +1,12 @@
 # 更新日志
 
+## 4.8.0 - 2026-12-28
+
+- 为 Antigravity 新增原生会话提醒与可选的 `run_command` 压缩。Claude Code、Codex 和 Antigravity 共用开发运维命令白名单。兼容 Claude Code 已有的 `bypassPermissions` 模式，不更改宿主权限和信任设置。
+- `keel doctor --global` 可检查注册状态、Codex 信任记录、MCP 配置、当前可执行文件和自动上报开关。加 `--probe` 可实查受支持的本机 Magpie 路由提供的工具。
+- `keel hook install --global --host codex,claude,antigravity --compact --with-reminder --dry-run` 批量预览安装或修复，去掉 `--dry-run` 才会写入。请在宿主中确认包装后的命令，非交互会话可能拒绝执行。
+- Compact 默认向用户配置的可信服务端自动上报聚合计数。同一目标的已注册项目每五分钟后台合并上报，含近 90 个 UTC 日内符合条件的待报数据。设置 `KEEL_COMPACT_AUTO_SYNC=off` 或 `context.compactAutoSync: false` 可关闭；不上传命令、路径或输出原文。
+
 ## 4.6.0 - 2026-12-27
 
 - 扩展 Codex 可选自动压缩的白名单，覆盖更多 Git、搜索、构建、测试和代码检查命令，支持带引号的筛选条件、含空格的相对路径和 Windows 路径分隔符。

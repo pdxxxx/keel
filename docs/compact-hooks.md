@@ -1,11 +1,12 @@
 # Optional shell compaction
 
-**Off by default, independently for Claude Code and Codex.** This is separate from prompt and session reminders. `keel init`, `keel update` and ordinary `keel hook install --target …` never enable it. Use it only with a trusted `keel` on the host's `PATH` that supports both the selected hook and `keel run --compact -- …`, and with normal, unaliased Git and Cargo executables.
+**Off by default, independently for Claude Code, Codex and Antigravity.** This is separate from prompt and session reminders. `keel init`, `keel update` and ordinary `keel hook install --target …` never enable it. Use it only with a trusted `keel` on the host's `PATH` that supports both the selected hook and `keel run --compact -- …`, and with normal, unaliased Git and Cargo executables.
 
 | Host | Behavior |
 | --- | --- |
 | [Claude Code `PreToolUse`](https://code.claude.com/docs/en/hooks#pretooluse) | `updatedInput` alone leaves the permission check to Claude Code **on the updated command**. Keel never returns a permission decision. A fresh prompt for the wrapper is possible. |
 | [Codex `PreToolUse`](https://developers.openai.com/codex/hooks#pretooluse) | Only a matching rewrite includes the required `permissionDecision: "allow"` together with `updatedInput`. Keel never emits a standalone allow, answers `PermissionRequest`, trusts hooks or changes approval settings. |
+| [Antigravity native hooks](https://antigravity.google/docs/hooks/) | The `run_command` matcher changes only `overwrite.CommandLine`. It never returns a decision or permission override. The host can ask or decline; headless sessions may not be able to prompt. |
 | Other hosts or tool names | No compact rewrite. Existing reminder support is unchanged. |
 
 ## Preview and manage
@@ -23,9 +24,40 @@ keel hook install --host claude --compact --dry-run
 keel hook install --host claude --compact
 keel hook uninstall --host claude --compact --dry-run
 keel hook uninstall --host claude --compact
+
+keel hook install --host antigravity --compact --dry-run
+keel hook status --host antigravity --global --compact
 ```
 
-Project settings are `.codex/hooks.json` or `.claude/settings.json`. Add `--global` consistently to target the same path under your home directory. Choose one scope for Codex. Project settings can affect collaborators; do not commit a shared opt-in without their agreement. Redirected `CODEX_HOME` and `CLAUDE_CONFIG_DIR` are checked for conflicts but are not global edit targets. `--target` is an alias for the same selector. No `all` compact install or uninstall is available. `status --compact` lists supported hosts only. `installed` describes the selected file, not a live host or a guarantee that an input will be rewritten. A preview shows planned file changes and the pre-edit registration state.
+### Check and repair several hosts
+
+```sh
+keel doctor --global
+keel doctor --global --probe --json
+keel hook install --global --host codex,claude,antigravity --compact --with-reminder --dry-run
+```
+
+Select only hosts you use. Remove `--dry-run` to install or repair all six registrations.
+Use `uninstall` with the same options for removal. The command preflights every
+selected registration before applying them in order. If a later filesystem write fails,
+check status and rerun after correcting it. Explicit `--compact` alone leaves
+reminders unchanged. No command grants trust, installs MCP servers or changes policies.
+
+`doctor --global` inspects user-level registration, current executable version,
+the selected project's automatic reporting setting and Codex trust records.
+`recorded` means a trust hash exists for that slot, not that the running host
+accepts the current command. `--probe` additionally negotiates an MCP session and
+lists tools on supported IPv4 loopback Magpie routes; it never calls a tool,
+uploads repository contents, forwards credentials or starts a configured command.
+Direct MCP entries are reported as configuration only. Restart a long-lived
+MCP process through its host after upgrading the CLI.
+
+Antigravity uses `.agents/hooks.json` for the project, or
+`~/.gemini/config/hooks.json` for global CLI and app hooks. Its `SessionStart`
+reminder uses `injectSteps`. A new conversation is needed to test it. A
+disallowed shell command is not an invitation to bypass host policy.
+
+Codex and Claude project settings are `.codex/hooks.json` and `.claude/settings.json`, respectively. Add `--global` consistently to target the same path under your home directory. Choose one scope for Codex. Project settings can affect collaborators; do not commit a shared opt-in without their agreement. Redirected `CODEX_HOME` and `CLAUDE_CONFIG_DIR` are checked for conflicts but are not global edit targets. `--target` is an alias for the same selector. No `all` compact install or uninstall is available. `status --compact` lists supported hosts only. `installed` describes the selected file, not a live host or a guarantee that an input will be rewritten. A preview shows planned file changes and the pre-edit registration state.
 
 In Codex, inspect `/hooks` and review the exact registration before trusting it. Reload the host as needed. A registration can be present but untrusted or disabled. Review command policies for **both** the original and wrapped commands before opting in. If they should not differ, keep using explicit commands. Do not add a blanket allow for `keel run`.
 
@@ -44,21 +76,20 @@ Detection is conservative, not a shell interpreter. A reference to RTK may cause
 
 ```mermaid
 flowchart LR
-    Host[Bash tool request] --> Hook[Keel compact hook]
+    Host[Shell tool request] --> Hook[Keel compact hook]
     Hook -->|unsupported, conflict or uncertainty| Original[No change]
     Hook -->|Claude| Updated[updatedInput only]
+    Hook -->|Antigravity| Changed[overwrite.CommandLine only]
     Hook -->|Codex| Paired[updatedInput + PreToolUse allow]
     Original --> Check[Host permission checks]
     Updated --> Check
+    Changed --> Check
     Paired --> Check
 ```
 
-The registration uses `^Bash$` and `keel hook emit --host codex --compact` or its `--host claude` equivalent. Only a `PreToolUse` request for `Bash` is considered. Claude retains its original exact allowlist:
-
-- `git status`
-- `cargo test`, `cargo build` or `cargo check`, optionally followed by **one** of `--locked`, `--workspace`, `--all-targets`.
-
-Codex additionally validates command-specific arguments. Examples, not unrestricted prefixes:
+Codex and Claude use `^Bash$`; Antigravity uses `run_command`. The hook is
+`keel hook emit --host <host> --compact` for `PreToolUse` only. All three validate
+command-specific arguments. Examples, not unrestricted prefixes:
 
 | Area | Accepted examples |
 | --- | --- |
@@ -86,7 +117,9 @@ For example, `cargo test --locked` becomes `keel run --compact -- cargo test --l
 {"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"command":"keel run --compact -- git status","description":"Inspect changes","timeout":30000}}}
 ```
 
-**Claude:** requires `permission_mode: "default"`. Supported `description`, `timeout` (1–600000 ms), `run_in_background: false` and `dangerouslyDisableSandbox: false` fields survive intact. Shell permission rules, configured sandbox policies and disabled hooks cause a no-op.
+**Claude:** accepts an existing `default` or `bypassPermissions` mode. Supported `description`, `timeout` (1–600000 ms), `run_in_background: false` and `dangerouslyDisableSandbox: false` fields survive intact. Shell permission rules, configured sandbox policies and disabled hooks cause a no-op.
+
+**Antigravity:** only an unambiguous local workspace with a matching registration is eligible. Daemons, sandbox bypasses, competing RTK hooks, detected shell policies and unrecognized fields are left alone.
 
 **Codex CLI 0.180.0:** [`exec_command` reports `Bash`](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs#L415-L463) even when the shell is PowerShell. Only the host's `{ "command": "..." }` input is accepted. Keel requires a single detected registration, Codex event metadata and a matching process and command directory. Remote targets, recorded reviews and literal `PowerShell` tool names pass through. The [host reports](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/hook_runtime.rs#L1128-L1136) `default` or `bypassPermissions` (approval policy `never`); Keel reads but never sets this mode. Only the command changes. The [parser](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/hooks/src/engine/output_parser.rs#L162-L184) treats the pair as an input change, not a `PermissionRequest` response.
 
@@ -94,15 +127,19 @@ For example, `cargo test --locked` becomes `keel run --compact -- cargo test --l
 {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"keel run --compact -- git status"}}}
 ```
 
-Both handlers leave unknown fields, active background or sandbox overrides, other permission modes, interactive or machine-output flags, other commands, wrappers, privilege prefixes, assignments, quotes, escapes, substitutions, pipes, chains and redirects unchanged.
+All three handlers leave unknown fields, active background or sandbox overrides, other permission modes, interactive or machine-output flags, other commands, wrappers, privilege prefixes, assignments, unrecognized quoting, escapes, substitutions, pipes, chains and redirects unchanged.
 
-Dispatch is read-only: no subprocesses, network client, logs, history or sync. It uses `CLAUDE_PROJECT_DIR` or the process working directory for project checks, never paths from stdin. Limits: one complete JSON object through EOF within a 250 ms work budget, 64 KiB stdin, 512 KiB per settings file and 16 KiB response. Invalid or duplicate-key JSON, unavailable settings, timeout or uncertainty yield `{}` and exit 0. This fail-open behavior applies to the **hook**, not to a missing or incompatible runner after the host accepts a rewrite.
+Dispatch is read-only: no subprocesses, network client, logs, history or sync. Claude uses `CLAUDE_PROJECT_DIR` or the process working directory. Codex checks its working directory. Antigravity validates `cwd` and `workspacePaths` because its hook may run outside the project. Limits: one complete JSON object through EOF within a 250 ms work budget, 64 KiB stdin, 512 KiB per settings file and 16 KiB response. Invalid or duplicate-key JSON, unavailable settings, timeout or uncertainty yield `{}` and exit 0. This fail-open behavior applies to the **hook**, not to a missing or incompatible runner after the host accepts a rewrite.
 
 With or without a hook, request `keel run --compact -- cargo test --locked` explicitly for human-readable captured output. Use `keel run --full -- cargo test --locked` to inherit the streams. By default the runner saves eligible development output locally as plain text, including secrets. Use [`keel output list`](./compact-storage.md) to find new IDs without rerunning. Set `KEEL_COMPACT_STORAGE=counts` or `off` in the host environment before handling sensitive output.
 
+The hook does not contact the service. After execution, the runner can
+[report aggregate counts](./compact-storage.md#automatic-and-manual-sync)
+for registered projects. Set `KEEL_COMPACT_AUTO_SYNC=off` to disable scheduling.
+
 ## Operations and CI
 
-The Codex hook recognizes **individual, finite queries**, not entire tools. The hook does not run a query or contact the target. The host still controls whether to execute the proposed command, using the original CLI environment and credentials. Review project tooling, CLI profiles and host policies before opting in.
+The three hooks recognize **individual, finite queries**, not entire tools. The hook does not run a query or contact the target. The host still controls whether to execute the proposed command, using the original CLI environment and credentials. Review project tooling, CLI profiles and host policies before opting in.
 
 | Workflow | Accepted forms (examples) |
 | --- | --- |

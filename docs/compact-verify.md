@@ -71,3 +71,5 @@ flowchart LR
   omits that output. It is separate from task receipts. Set
   `KEEL_COMPACT_STORAGE=counts` to exclude new transcripts or `off` to
   disable storage. Neither setting hides the displayed gate output.
+  With trusted user credentials, [aggregate counts](./compact-storage.md#automatic-and-manual-sync)
+  are reported automatically. Set `KEEL_COMPACT_AUTO_SYNC=off` to disable scheduling.

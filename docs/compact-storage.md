@@ -15,7 +15,8 @@ in the Keel process environment **before running sensitive commands**:
 [Operations and CI](./compact-hooks.md#operations-and-ci) views use the `log` measurement bucket. For matched commands, the default counts-only rule applies to both native streams and to recognized verification gates. This is a command classification, not secret detection. Piping text into `keel compact --format log` does not identify its original command and follows the normal text storage policy.
 
 Changing modes does not delete existing records or hide displayed output.
-Only explicit `keel gain --sync` sends usage counters, never transcripts.
+Trusted user-configured services receive **aggregate counters by default**,
+never transcripts. Set `KEEL_COMPACT_AUTO_SYNC=off` to disable scheduling.
 Keel imposes no output size quota. Large logs can fill the disk. New files
 use ordinary OS permissions, so anyone with access to them can read them.
 
@@ -79,7 +80,7 @@ success. Repeat and concurrent successful reads do not add more credit.
 If saving the count fails **after** delivery, Keel reports that separately
 on stderr and does not print the output again. You can read the same ID
 again without rerunning the command or double-counting. Existing recovery
-counts are not recalculated. Only explicit sync sends updated totals.
+counts are not recalculated. A new credit schedules the revised counters.
 
 ## What is stored
 
@@ -141,12 +142,39 @@ tabs and LF/CRLF, and common bidi overrides or isolates are not eligible
 for recovery. This includes ANSI escape sequences. These are text and
 terminal safety checks, not protection against sensitive content.
 
-## Explicit sync
+## Automatic and manual sync
 
-Only `gain --sync` publishes counters. No background submission, automatic
-retry, code/memory sync or workspace creation is performed. It always
-selects one marked root; the service must already recognize its workspace
-for the authenticated tenant/device and grant access. The context settings
+Starting with 4.8, saving a measurement or a first successful recovery
+can start a background upload. The first batch is due immediately. Later
+changes share a five-minute window per endpoint and device key, including
+the last changes before the terminal goes idle. The worker uses a small
+local scheduling file alongside the ledger. It releases the ledger lock
+before waiting or contacting the server. An interrupted worker's reservation
+expires; new activity can resume delivery. The hook itself stays offline.
+
+The URL and key must come from user configuration or environment variables.
+Repository-local credentials work for manual sync only. The worker checks
+`GET /v1/workspaces` using those credentials, then matches pending snapshots
+against registered workspace keys and their original, still-marked local
+roots. It rechecks each project's destination and settings. It never creates
+a workspace, uploads source files, or starts a memory or code sync.
+Eligible pending data includes earlier releases' counters within 90 UTC days.
+
+To disable automatic reporting across clients, set `compactAutoSync: false`
+under `context` in your [user configuration](./remote-context.md#configuration).
+A repository's `.keel/config.local.yaml` can disable it but cannot override
+the user opt-out. `KEEL_COMPACT_AUTO_SYNC=off` disables scheduling in processes
+that inherit it, not in other running clients. Unset, `1`, `on` or `true`
+respect the configured default; other values disable scheduling. Disabling
+automatic reporting does not erase pending counts. They can be sent manually
+or once automatic reporting is enabled. Use `KEEL_COMPACT_STORAGE=off` to
+avoid recording in the first place.
+
+`keel gain --json` shows the local `autoSyncEnabled` setting, not proof
+of remote registration or delivery. `keel gain --sync` sends immediately,
+even if automatic reporting is disabled. It always selects one marked root;
+the service must already recognize its workspace for the authenticated
+tenant/device and grant access. The context settings
 must be enabled with a device key and HTTPS (plain HTTP only for literal
 loopback IPs). A repository-local URL cannot borrow a user/environment
 key. Redirects are not followed. Context settings are resolved locally
@@ -174,7 +202,7 @@ sequenceDiagram
     L-->>C: Newer increments still pending
 ```
 
-The only route is `POST /v1/compact/usage` with plain `application/json`.
+Both modes send counters via `POST /v1/compact/usage` with plain `application/json`.
 Each object contains exactly `workspaceKey`, `sourceId`, `day`, `family`,
 `revision`, `runs`, `inputChars`, `outputChars`, `recoveredRuns`. No
 transcript, command, path, output ID, environment, query, label, device ID
@@ -186,13 +214,16 @@ not a machine ID. Families are `cargo-test`, `cargo-build`, `git-status`,
 
 Each new run or distinct recovery increases the revision. Counters are
 nonnegative integers at most `9007199254740991`. Retries send the same
-revision unless counts changed. Each invocation attempts at most 16
-snapshots, oldest first, stops starting requests after 30 seconds, and
-caps each request at 10 seconds or the shorter context timeout. Check
+revision unless counts changed. Each batch attempts at most 16 snapshots,
+stops starting requests after 30 seconds, and caps each request at 10 seconds
+or the shorter context timeout. Background batches rotate across pending
+buckets, drain additional pages at the next interval, and retry a failed
+batch once when idle. Further failures remain pending until new activity
+or a manual sync. Manual sync processes the oldest counters first. Check
 `remainingBuckets` even on success. HTTP failures (including older
 services), dropped responses, malformed or mismatched acknowledgements
-and `stale` are not accepted. Failures report sanitized reasons, not
-response bodies. Retry explicitly after checking the configuration. For
+and `stale` are not accepted. Manual failures report sanitized reasons,
+not response bodies. Check the configuration before retrying. For
 stale/conflicting revisions, reconcile the stream with the service
 operator; the client does not guess remote counters or advance revisions
 to defeat a conflict. Do not copy or roll back a live ledger across

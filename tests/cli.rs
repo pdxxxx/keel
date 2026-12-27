@@ -63,6 +63,8 @@ impl Repo {
             .env("KEEL_CEILING_DIRS", self.temp.path())
             .env_remove("KEEL_MEM_DIRS")
             .env_remove("KEEL_MEM_EXCLUDE_SESSION")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
             .env_remove("CLAUDE_SESSION_ID")
             .env_remove("CODEX_THREAD_ID");
         command
@@ -118,11 +120,14 @@ fn put(path: &Path, bytes: impl AsRef<[u8]>) {
     fs::write(path, bytes).unwrap();
 }
 
-const HOSTS: [(&str, &str, &str); 4] = [
+const ANTIGRAVITY_PROJECT: &str = ".agents/hooks.json";
+const ANTIGRAVITY_GLOBAL: &str = ".gemini/config/hooks.json";
+const HOSTS: [(&str, &str, &str); 5] = [
     ("claude", ".claude/settings.json", "UserPromptSubmit"),
     ("codex", ".codex/hooks.json", "UserPromptSubmit"),
     ("gemini", ".gemini/settings.json", "BeforeAgent"),
     ("cursor", ".cursor/hooks.json", "sessionStart"),
+    ("antigravity", ANTIGRAVITY_PROJECT, "SessionStart"),
 ];
 
 #[test]
@@ -131,9 +136,9 @@ fn hook_lifecycle_preserves_user_settings_and_reports_session_granularity() {
     repo.ok(&["init"]);
     repo.ok(&["update"]);
     let preview = repo.ok(&["hook", "install", "--target", "all", "--dry-run"]);
-    assert_eq!(preview["created"].as_array().unwrap().len(), 4);
+    assert_eq!(preview["created"].as_array().unwrap().len(), HOSTS.len());
     let status = repo.ok(&["hook", "status"]);
-    assert_eq!(status["targets"].as_array().unwrap().len(), 4);
+    assert_eq!(status["targets"].as_array().unwrap().len(), HOSTS.len());
     for (n, (host, file, event)) in HOSTS.into_iter().enumerate() {
         assert!(!repo.root.join(file).exists());
         assert_eq!(status["targets"][n]["installed"], false);
@@ -146,6 +151,8 @@ fn hook_lifecycle_preserves_user_settings_and_reports_session_granularity() {
             json!({"color":"blue","hooks":{event:[user],"Stop":[{"command":"keep"}]}});
         if host == "cursor" {
             original["version"] = json!(1);
+        } else if host == "antigravity" {
+            original = json!({"orca":{"SessionStart":[{"type":"command","command":"orca start"}]}});
         }
         repo.put(file, original.to_string());
         let dry = repo.ok(&["hook", "install", "--target", host, "--dry-run"]);
@@ -155,13 +162,31 @@ fn hook_lifecycle_preserves_user_settings_and_reports_session_granularity() {
         assert_eq!(install["updated"], json!([file]));
         let bytes = repo.read(file);
         let config: Value = serde_json::from_slice(&bytes).unwrap();
-        let groups = config["hooks"][event].as_array().unwrap();
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0], user);
         let command = format!("keel hook emit --host {host}");
-        if host == "cursor" {
-            assert_eq!(config["version"], 1);
-            assert_eq!(groups[1], json!({"command":command}));
+        if host == "antigravity" {
+            assert_eq!(config["orca"], original["orca"]);
+            assert_eq!(
+                config["keel-reminder"],
+                json!({"SessionStart":[{"type":"command","command":command}]})
+            );
+            assert!(config.get("hooks").is_none());
+        } else {
+            let groups = config["hooks"][event].as_array().unwrap();
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0], user);
+            if host == "cursor" {
+                assert_eq!(config["version"], 1);
+                assert_eq!(groups[1], json!({"command":command}));
+            } else {
+                assert_eq!(
+                    groups[1]["matcher"],
+                    if host == "gemini" { "*" } else { "" }
+                );
+                assert_eq!(groups[1]["hooks"][0]["type"], "command");
+                assert_eq!(groups[1]["hooks"][0]["command"], command);
+            }
+        }
+        if matches!(host, "cursor" | "antigravity") {
             assert_eq!(install["targets"][0]["granularity"], "session-start");
             assert!(
                 install["targets"][0]["scopeNote"]
@@ -169,13 +194,6 @@ fn hook_lifecycle_preserves_user_settings_and_reports_session_granularity() {
                     .unwrap()
                     .contains("session start")
             );
-        } else {
-            assert_eq!(
-                groups[1]["matcher"],
-                if host == "gemini" { "*" } else { "" }
-            );
-            assert_eq!(groups[1]["hooks"][0]["type"], "command");
-            assert_eq!(groups[1]["hooks"][0]["command"], command);
         }
         let status = repo.ok(&["hook", "status", "--target", host]);
         assert_eq!(status["targets"], install["targets"]);
@@ -213,24 +231,124 @@ fn only_explicit_global_hook_edits_can_write_home() {
         repo.fail(&["hook", action, "--target", "all"]);
     }
     let install = repo.ok(&["hook", "install", "--target", "all", "--global"]);
-    assert_eq!(install["created"].as_array().unwrap().len(), 4);
+    assert_eq!(install["created"].as_array().unwrap().len(), HOSTS.len());
     let status = repo.ok(&["hook", "status", "--global"]);
-    for (n, (_, file, _)) in HOSTS.into_iter().enumerate() {
-        assert!(repo.home.join(file).is_file());
+    for (index, (host, file, _)) in HOSTS.into_iter().enumerate() {
+        let global = if host == "antigravity" {
+            ANTIGRAVITY_GLOBAL
+        } else {
+            file
+        };
+        assert!(repo.home.join(global).is_file());
         assert!(!repo.root.join(file).exists());
-        assert_eq!(status["targets"][n]["installed"], true);
+        let row = &status["targets"][index];
+        assert_eq!(row["installed"], true);
+        assert!(row["path"].as_str().unwrap().ends_with(global));
     }
+    assert!(!repo.home.join(ANTIGRAVITY_PROJECT).exists());
     assert_eq!(
         repo.ok(&["hook", "status"])["targets"][0]["installed"],
         false
     );
     let removed = repo.ok(&["hook", "uninstall", "--target", "all", "--global"]);
-    assert_eq!(removed["removed"].as_array().unwrap().len(), 4);
+    assert_eq!(removed["removed"], install["created"]);
+    assert!(!repo.home.join(ANTIGRAVITY_GLOBAL).exists());
     assert!(
         HOSTS
             .iter()
             .all(|(_, file, _)| !repo.home.join(file).exists())
     );
+}
+
+#[test]
+fn antigravity_alias_installs_independent_native_hooks_and_respects_disabled_entries() {
+    let repo = Repo::with_git();
+    let path = repo.home.join(ANTIGRAVITY_GLOBAL);
+    let original =
+        json!({"orca":{"enabled":true,"SessionStart":[{"type":"command","command":"orca"}]}});
+    put(&path, original.to_string());
+    let run = |action: &str, compact: bool| {
+        let mut args = vec!["hook", action, "--host", "agy", "--global"];
+        if compact {
+            args.push("--compact");
+        }
+        repo.ok(&args)
+    };
+    let reminder = run("install", false);
+    assert_eq!(reminder["targets"][0]["host"], "antigravity");
+    assert_eq!(reminder["targets"][0]["event"], "SessionStart");
+    let compact = run("install", true);
+    assert_eq!(compact["targets"][0]["event"], "PreToolUse");
+    assert_eq!(run("install", true)["skipped"], json!([ANTIGRAVITY_GLOBAL]));
+    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(settings["orca"], original["orca"]);
+    assert_eq!(
+        settings["keel-compact"],
+        json!({"PreToolUse":[{"matcher":"run_command","hooks":[{
+            "type":"command","command":"keel hook emit --host antigravity --compact"
+        }]}]})
+    );
+    for (key, compact) in [("keel-reminder", false), ("keel-compact", true)] {
+        assert_eq!(run("status", compact)["targets"][0]["installed"], true);
+        settings[key]["enabled"] = json!(false);
+        let disabled = settings.to_string();
+        put(&path, &disabled);
+        assert_eq!(run("status", compact)["targets"][0]["installed"], false);
+        let mut args = vec!["hook", "install", "--host", "antigravity", "--global"];
+        if compact {
+            args.push("--compact");
+        }
+        repo.fail(&args);
+        assert_eq!(fs::read(&path).unwrap(), disabled.as_bytes());
+    }
+    put(&path, original.to_string());
+    run("install", true);
+    run("install", false);
+    run("uninstall", false);
+    assert_eq!(run("status", true)["targets"][0]["installed"], true);
+    run("uninstall", true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+        original
+    );
+    assert!(!repo.root.join(ANTIGRAVITY_PROJECT).exists());
+}
+
+#[test]
+fn antigravity_project_cleanup_and_force_restore_cannot_edit_aliased_global_settings() {
+    for link_before_ablation in [true, false] {
+        let repo = Repo::with_git();
+        repo.ok(&["init"]);
+        repo.put(
+            ANTIGRAVITY_PROJECT,
+            r#"{"orca":{"Stop":[{"type":"command","command":"trellis old"}]}}"#,
+        );
+        repo.ok(&["hook", "install", "--host", "agy"]);
+        let link = || {
+            fs::create_dir_all(repo.home.join(".gemini")).unwrap();
+            link_dir(
+                &repo.home.join(".gemini/config"),
+                &repo.root.join(".agents"),
+            );
+        };
+        let original = repo.read(ANTIGRAVITY_PROJECT);
+        if link_before_ablation {
+            link();
+            repo.fail(&["hook", "uninstall", "--host", "agy"]);
+            assert_eq!(repo.ok(&["migrate", "plan"])["conflicts"], json!([]));
+        }
+        repo.ok(&["ablate", "--state-dir", repo.st()]);
+        let after = repo.read(ANTIGRAVITY_PROJECT);
+        if link_before_ablation {
+            assert_eq!(after, original);
+        } else {
+            assert_ne!(after, original);
+            link();
+            repo.fail(&["restore", "--force", "--state-dir", repo.st()]);
+            assert!(!repo.root.join(".keel/config.yaml").exists());
+        }
+        assert_eq!(fs::read(repo.home.join(ANTIGRAVITY_GLOBAL)).unwrap(), after);
+    }
 }
 
 fn emit(repo: &Repo, host: &str, payload: &str) -> Value {
@@ -269,6 +387,7 @@ const REMOTE_HOOK_REMINDER: &str = "Remote search enabled. For intent, cross-fil
 fn expected_hook(host: &str, event: &str, text: &str) -> Value {
     match host {
         "cursor" => json!({"additional_context":text}),
+        "antigravity" => json!({"injectSteps":[{"systemMessage":{"systemMessage":text}}]}),
         _ => json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":text}}),
     }
 }
@@ -436,6 +555,35 @@ fn cursor_hook_uses_the_first_nonempty_workspace_root_unless_cwd_is_set() {
 }
 
 #[test]
+fn antigravity_session_start_uses_cwd_before_workspace_paths() {
+    let repo = Repo::new();
+    repo.put(
+        ".keel/config.yaml",
+        "hooks: {reminder: false, repoSignals: false}",
+    );
+    let other = repo.temp.path().join("other");
+    put(
+        &other.join(".keel/config.yaml"),
+        "hooks: {repoSignals: false}",
+    );
+    let run = |payload: Value| {
+        emit_with(
+            repo.unrooted_command(Path::new(BIN)),
+            "agy",
+            &payload.to_string(),
+        )
+    };
+    assert_eq!(
+        run(json!({"cwd":"","workspacePaths":["",repo.root,other]})),
+        json!({})
+    );
+    assert_eq!(
+        run(json!({"cwd":other,"workspacePaths":[repo.root]})),
+        expected_hook("antigravity", "SessionStart", LOCAL_HOOK_REMINDER)
+    );
+}
+
+#[test]
 fn hook_empty_context_is_a_noop_for_every_host() {
     let repo = Repo::new();
     for config in [
@@ -500,10 +648,7 @@ fn hook_payloads_are_native_and_fail_open_outside_keel() {
         serde_json::from_slice::<Value>(&plain.stdout).unwrap()["additional_context"].clone();
     assert!(text.as_str().unwrap().contains("Mermaid"));
     for (host, _, event) in HOSTS {
-        let expected = match host {
-            "cursor" => json!({"additional_context":text}),
-            _ => json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":text}}),
-        };
+        let expected = expected_hook(host, event, text.as_str().unwrap());
         assert_eq!(emit(&repo, host, "not json"), expected);
     }
     repo.put(".keel/config.yaml", "version: 1");
@@ -673,7 +818,10 @@ fn doctor_reports_bad_keel_json_and_wrong_host_without_partially_installing() {
     repo.put(".cursor/hooks.json", "{}");
     repo.put(".claude/settings.json", "{}");
     repo.ok(&["hook", "install", "--target", "all"]);
-    assert_eq!(repo.ok(&["doctor"])["hooks"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        repo.ok(&["doctor"])["hooks"].as_array().unwrap().len(),
+        HOSTS.len()
+    );
 }
 
 #[test]
@@ -682,10 +830,16 @@ fn migration_keeps_keel_and_ablation_restores_exact_host_bytes_after_conflict_ch
     let repo = Repo::with_git();
     repo.ok(&["init"]);
     repo.ok(&["hook", "install", "--target", "all"]);
+    repo.ok(&["hook", "install", "--host", "agy", "--compact"]);
     assert_eq!(repo.ok(&["migrate", "plan"])["conflicts"], json!([]));
-    for (_, file, _) in HOSTS {
+    for (host, file, _) in HOSTS {
         let mut data: Value = serde_json::from_slice(&repo.read(file)).unwrap();
-        data["hooks"]["Stop"] = json!([{"command":"trellis legacy"},{"command":"keep"}]);
+        let key = if host == "antigravity" {
+            "orca"
+        } else {
+            "hooks"
+        };
+        data[key]["Stop"] = json!([{"command":"trellis legacy"},{"command":"keep"}]);
         data["theme"] = json!("dark");
         repo.put(file, data.to_string());
     }
@@ -694,6 +848,9 @@ fn migration_keeps_keel_and_ablation_restores_exact_host_bytes_after_conflict_ch
     for (host, file, _) in HOSTS {
         let text = String::from_utf8(repo.read(file)).unwrap();
         assert!(text.contains(&format!("keel hook emit --host {host}")));
+        if file == ANTIGRAVITY_PROJECT {
+            assert!(text.contains("keel hook emit --host antigravity --compact"));
+        }
         assert!(text.contains("keep") && !text.contains("trellis"));
         let bytes = format!("  {}\r\n", text.trim().replace('\n', "\r\n")).into_bytes();
         repo.put(file, &bytes);
@@ -714,7 +871,14 @@ fn migration_keeps_keel_and_ablation_restores_exact_host_bytes_after_conflict_ch
             format!("{:x}", Sha256::digest(bytes))
         );
         let data: Value = serde_json::from_slice(&repo.read(file)).unwrap();
-        assert_eq!(data["hooks"], json!({"Stop":[{"command":"keep"}]}));
+        let key = if *file == ANTIGRAVITY_PROJECT {
+            assert!(data.get("keel-reminder").is_none());
+            assert!(data.get("keel-compact").is_none());
+            "orca"
+        } else {
+            "hooks"
+        };
+        assert_eq!(data[key], json!({"Stop":[{"command":"keep"}]}));
         assert_eq!(data["theme"], "dark");
     }
     let cursor = ".cursor/hooks.json";

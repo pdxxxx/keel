@@ -8,7 +8,25 @@ use chrono::{NaiveDate, Utc};
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
-const BATCH: usize = 16;
+pub(super) const BATCH: usize = 16;
+
+pub(super) fn acknowledge(
+    current: &mut Ledger,
+    destination: Option<&str>,
+    accepted: &[&Snapshot],
+) -> Result<()> {
+    for sent in accepted {
+        let bucket = current
+            .buckets
+            .iter_mut()
+            .find(|bucket| {
+                bucket.destination.as_deref() == destination && bucket.snapshot.includes(sent)
+            })
+            .context("Compact ledger changed; acknowledgement not recorded")?;
+        bucket.acknowledged = bucket.acknowledged.max(sent.revision);
+    }
+    Ok(())
+}
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,15 +137,8 @@ pub(super) fn synchronize(
     }
     if !accepted.is_empty() {
         let (locked, mut current) = Ledger::open(&project.root, false)?;
-        for sent in accepted {
-            let bucket = current
-                .buckets
-                .iter_mut()
-                .find(|bucket| bucket.destination == destination && bucket.snapshot.includes(sent))
-                .context("Compact ledger changed; acknowledgement not recorded")?;
-            bucket.acknowledged = bucket.acknowledged.max(sent.revision);
-            report.acknowledged += 1;
-        }
+        acknowledge(&mut current, destination.as_deref(), &accepted)?;
+        report.acknowledged = accepted.len();
         report.remaining_buckets = pending(
             project,
             &current,

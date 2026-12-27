@@ -1,7 +1,11 @@
 use super::{Client, Settings, hash, settings};
 use crate::compact_store::Snapshot;
 use serde::Deserialize;
-use std::{io::Read, path::Path, time::Duration};
+use std::{
+    io::Read,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 fn scope(settings: &Settings) -> Option<String> {
     if !settings.enabled || !settings.key.bytes().all(|byte| byte.is_ascii_graphic()) {
@@ -29,6 +33,20 @@ pub(crate) fn destination(root: &Path) -> Option<String> {
     scope(&settings::load(root).ok()?)
 }
 
+pub(crate) fn binding(root: &Path) -> (Option<String>, bool) {
+    let Ok(settings) = settings::load(root) else {
+        return (None, false);
+    };
+    let destination = scope(&settings);
+    let automatic = settings.compact_auto_sync && destination.is_some();
+    (destination, automatic)
+}
+
+pub(crate) fn automatic(root: &Path) -> Option<String> {
+    let (destination, enabled) = binding(root);
+    destination.filter(|_| enabled)
+}
+
 pub(crate) struct Usage(Client<'static>);
 
 #[derive(Deserialize)]
@@ -39,6 +57,15 @@ struct Ack {
 }
 
 impl Usage {
+    pub(crate) fn registered(&mut self) -> anyhow::Result<Vec<(String, String)>> {
+        anyhow::ensure!(
+            self.0.settings.compact_auto_sync,
+            "Compact auto-sync disabled"
+        );
+        self.0.deadline = Some(Instant::now() + Duration::from_secs(10));
+        super::lifecycle::registered_roots(&self.0)
+    }
+
     pub(crate) fn connect(root: &Path, destination: &str) -> Option<Self> {
         let client = Client::new(root).ok()?;
         (scope(&client.settings)? == destination).then_some(Self(client))

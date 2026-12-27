@@ -19,6 +19,13 @@ const CODEX: &str = ".codex/hooks.json";
 const CODEX_INSTALL: &[&str] = &["hook", "install", "--host", "codex", "--compact"];
 const CODEX_STATUS: &[&str] = &["hook", "status", "--host", "codex", "--compact"];
 const CODEX_REMOVE: &[&str] = &["hook", "uninstall", "--host", "codex", "--compact"];
+const AG_PROJECT: &str = ".agents/hooks.json";
+const AG_GLOBAL: &str = ".gemini/config/hooks.json";
+const AG_CONFIG: &str = ".gemini/config/config.json";
+const AG_CLI: &str = ".gemini/antigravity-cli/settings.json";
+const AG_INSTALL: &[&str] = &["hook", "install", "--host", "antigravity", "--compact"];
+const AG_STATUS: &[&str] = &["hook", "status", "--host", "antigravity", "--compact"];
+const AG_REMOVE: &[&str] = &["hook", "uninstall", "--host", "antigravity", "--compact"];
 
 struct Fixture {
     temp: TempDir,
@@ -108,6 +115,28 @@ impl Fixture {
         wire(self.command(), "codex", request.to_string().as_bytes())
     }
 
+    fn ag_request(&self, command: &str) -> Value {
+        json!({
+            "hookEventName":"PreToolUse", "cwd":self.project, "workspacePaths":[self.project],
+            "conversationId":"synthetic", "rootConversationId":"parent", "stepIdx":19,
+            "transcriptPath":"not-read", "artifactDirectoryPath":"not-read",
+            "modelName":"fixture", "lastUserInput":"not echoed",
+            "toolCall":{"id":"call", "name":"run_command", "args":{
+                "CommandLine":command, "Cwd":self.project, "WaitMsBeforeAsync":5000,
+                "IsDaemon":false, "BypassSandbox":false, "NotificationTimeoutSeconds":30,
+                "SafeToAutoRun":false, "toolSummary":"Check 文"
+            }}
+        })
+    }
+
+    fn antigravity(&self, request: Value) -> Value {
+        wire(
+            self.command(),
+            "antigravity",
+            request.to_string().as_bytes(),
+        )
+    }
+
     fn settings(&self) -> Value {
         serde_json::from_slice(&fs::read(self.project.join(SETTINGS)).unwrap()).unwrap()
     }
@@ -194,9 +223,55 @@ fn claude_proposes_exact_argv_and_preserves_supported_input_without_execution_or
 }
 
 #[test]
+fn claude_accepts_session_metadata_and_existing_bypass_mode_without_granting_permission() {
+    let fixture = Fixture::marked();
+    let settings = fixture.home.join(SETTINGS);
+    let mut config = json!({"permissions":{
+        "defaultMode":"bypassPermissions", "allow":[], "deny":[], "ask":[]
+    }});
+    put(&settings, config.to_string());
+    fixture.ok(INSTALL);
+    let mut request = payload("git diff --cached");
+    request["permission_mode"] = json!("bypassPermissions");
+    request["prompt_id"] = json!("prompt");
+    request["scratchpad_dir"] = json!("not-read");
+    request["agent_id"] = json!("agent");
+    request["agent_type"] = json!("agent-type");
+    request["model"] = json!("fixture");
+    request["effort"] = json!({"level":"high"});
+    request["context_window"] = json!({"context_window_size":200000});
+    request["tool_input"]["description"] = json!("Check 文");
+    let before = fixture.snapshot();
+    let expected = json!({"hookSpecificOutput":{
+        "hookEventName":"PreToolUse",
+        "updatedInput":{"command":"keel run --compact -- git diff --cached","description":"Check 文"}
+    }});
+    assert_eq!(fixture.dispatch(request.clone()), expected);
+    assert_eq!(fixture.snapshot(), before);
+    for kind in ["allow", "deny", "ask"] {
+        config["permissions"][kind] = json!(["Bash(git *)"]);
+        put(&settings, config.to_string());
+        assert_eq!(fixture.dispatch(request.clone()), json!({}));
+        config["permissions"][kind] = json!([]);
+    }
+    for policy in [
+        json!({"sandbox":{"enabled":true}}),
+        json!({"disableAllHooks":true}),
+        json!({"permissions":{"ask":["*"]}}),
+    ] {
+        put(&settings, policy.to_string());
+        assert_eq!(fixture.dispatch(request.clone()), json!({}));
+    }
+    put(&settings, "{}");
+    assert_eq!(fixture.dispatch(request), expected);
+}
+
+#[test]
 fn shell_syntax_wrappers_privilege_and_machine_or_interactive_commands_pass_through() {
     let fixture = Fixture::marked();
+    fixture.ok(INSTALL);
     fixture.ok(CODEX_INSTALL);
+    fixture.ok(AG_INSTALL);
     for original in [
         "",
         "git",
@@ -226,8 +301,6 @@ fn shell_syntax_wrappers_privilege_and_machine_or_interactive_commands_pass_thro
         "git status *",
         "git status --porcelain=v1",
         "git status -z",
-        "git diff",
-        "git log",
         "git add -p",
         "git commit",
         "git st",
@@ -236,6 +309,7 @@ fn shell_syntax_wrappers_privilege_and_machine_or_interactive_commands_pass_thro
         "cargo test --help",
         "cargo run",
         "cargo +nightly test",
+        #[cfg(windows)]
         "npm test",
         "python",
         "rg --json pattern",
@@ -266,14 +340,16 @@ fn shell_syntax_wrappers_privilege_and_machine_or_interactive_commands_pass_thro
             json!({}),
             "{original:?}"
         );
-        if !matches!(original, "git diff" | "git log") && (cfg!(windows) || original != "npm test")
-        {
-            assert_eq!(
-                fixture.codex(fixture.codex_request(original)),
-                json!({}),
-                "{original:?}"
-            );
-        }
+        assert_eq!(
+            fixture.codex(fixture.codex_request(original)),
+            json!({}),
+            "{original:?}"
+        );
+        assert_eq!(
+            fixture.antigravity(fixture.ag_request(original)),
+            json!({}),
+            "{original:?}"
+        );
     }
 }
 
@@ -299,7 +375,10 @@ fn invalid_ambiguous_or_oversized_requests_are_empty_successes() {
         ("tool_name", json!("PowerShell")),
         ("tool_name", json!("Write")),
         ("hook_event_name", json!("PostToolUse")),
-        ("permission_mode", json!("bypassPermissions")),
+        ("hook_event_name", json!("PermissionRequest")),
+        ("prompt_id", json!(3)),
+        ("effort", json!("high")),
+        ("context_window", json!({"context_window_size":"200000"})),
         ("permission_mode", json!("plan")),
         ("permission_mode", json!("acceptEdits")),
         ("permission_mode", Value::Null),
@@ -374,6 +453,224 @@ fn unsupported_hosts_never_install_or_make_permission_decisions() {
 }
 
 #[test]
+fn antigravity_global_rewrites_only_command_line_and_preserves_orca_without_a_repo() {
+    let fixture = Fixture::new();
+    let path = fixture.home.join(AG_GLOBAL);
+    let orca = json!({"orca-status":{
+        "PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"orca status"}]}]
+    }});
+    put(&path, orca.to_string());
+    put(
+        &fixture.home.join(AG_CONFIG),
+        json!({"userSettings":{
+            "autoExecutionPolicy":"CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+            "enableTerminalSandbox":false, "permissionPreset":"AGENT_PERMISSION_PRESET_TURBO",
+            "permissionGrantsV2Migrated":true
+        }})
+        .to_string(),
+    );
+    let status = [AG_STATUS, &["--global"]].concat();
+    assert_eq!(fixture.ok(&status)["targets"][0]["installed"], false);
+    let request = fixture.ag_request("git status");
+    assert_eq!(fixture.antigravity(request.clone()), json!({}));
+    fixture.ok(&["hook", "install", "--host", "agy", "--global", "--compact"]);
+    assert_eq!(fixture.ok(&status)["targets"][0]["installed"], true);
+    assert!(!fixture.project.join(AG_PROJECT).exists());
+    let settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(settings["orca-status"], orca["orca-status"]);
+    assert_eq!(
+        settings["keel-compact"],
+        json!({"PreToolUse":[{"matcher":"run_command","hooks":[{
+            "type":"command","command":"keel hook emit --host antigravity --compact"
+        }]}]})
+    );
+    let before = fixture.snapshot();
+    for command in [
+        "git status",
+        "git diff --cached -- src/lib.rs",
+        "rg -n 'read|write' -g '*.rs' src",
+        "cargo check --workspace -j 2",
+        "docker logs --tail 50 web",
+        "kubectl get pods -A -o wide",
+    ] {
+        let mut input = fixture.ag_request(command);
+        let expected =
+            json!({"overwrite":{"CommandLine":format!("keel run --compact -- {command}")}});
+        assert_eq!(fixture.antigravity(input.clone()), expected, "{command}");
+        input["toolCall"]["args"]["SafeToAutoRun"] = json!(true);
+        input["cwd"] = json!("");
+        assert_eq!(fixture.antigravity(input), expected, "{command}");
+    }
+    assert_eq!(fixture.snapshot(), before);
+    fixture.ok(&[AG_REMOVE, &["--global"]].concat());
+    assert_eq!(fixture.antigravity(request.clone()), json!({}));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+        orca
+    );
+    put(&fixture.project.join(".keel/stray"), "not a marker");
+    put(&fixture.project.join(AG_PROJECT), settings.to_string());
+    assert_eq!(fixture.antigravity(request), json!({}));
+}
+
+#[test]
+fn antigravity_requires_one_enabled_native_registration_and_unambiguous_workspace() {
+    let fixture = Fixture::marked();
+    let path = fixture.project.join(AG_PROJECT);
+    let global = [AG_INSTALL, &["--global"]].concat();
+    let request = json!({
+        "hookEventName":"PreToolUse", "workspacePaths":[fixture.project],
+        "toolCall":{"name":"run_command","args":{"CommandLine":"git log -n 12"}}
+    });
+    fixture.ok(AG_INSTALL);
+    let mut command = fixture.command();
+    command.current_dir(&fixture.home);
+    assert_eq!(
+        wire(command, "agy", request.to_string().as_bytes()),
+        json!({"overwrite":{"CommandLine":"keel run --compact -- git log -n 12"}})
+    );
+    assert!(fixture.fail(&global).contains("already installed"));
+    let original = fs::read(&path).unwrap();
+    put(&fixture.home.join(AG_GLOBAL), &original);
+    assert_eq!(fixture.antigravity(request.clone()), json!({}));
+    put(&fixture.home.join(AG_GLOBAL), "{}");
+    let mut settings: Value = serde_json::from_slice(&original).unwrap();
+    settings["keel-compact"]["enabled"] = json!(false);
+    put(&path, settings.to_string());
+    assert_eq!(fixture.ok(AG_STATUS)["targets"][0]["installed"], false);
+    assert_eq!(fixture.antigravity(request.clone()), json!({}));
+    settings["keel-compact"]["enabled"] = json!(true);
+    settings["duplicate"] = settings["keel-compact"].clone();
+    put(&path, settings.to_string());
+    assert_eq!(fixture.antigravity(request), json!({}));
+}
+
+#[test]
+fn antigravity_rejects_permission_requests_ambiguous_arguments_and_unsafe_commands() {
+    let fixture = Fixture::marked();
+    fixture.ok(AG_INSTALL);
+    let original = fixture.ag_request("git status");
+    let before = fixture.snapshot();
+    assert_ne!(fixture.antigravity(original.clone()), json!({}));
+    for (field, value) in [
+        ("hookEventName", json!("PermissionRequest")),
+        ("hookEventName", json!("PostToolUse")),
+        (
+            "toolCall",
+            json!({"name":"Bash","args":{"CommandLine":"git status"}}),
+        ),
+        ("workspacePaths", json!([fixture.home, fixture.project])),
+        ("cwd", json!(fixture.home)),
+        ("permissionOverrides", json!(["command(*)"])),
+        ("decision", json!("auto_approve")),
+    ] {
+        let mut request = original.clone();
+        request[field] = value;
+        assert_eq!(fixture.antigravity(request), json!({}), "{field}");
+    }
+    for (field, value) in [
+        ("CommandLine", json!(["git", "status"])),
+        ("IsDaemon", json!(true)),
+        ("BypassSandbox", json!(true)),
+        ("SafeToAutoRun", json!("true")),
+        ("WaitMsBeforeAsync", json!(-1)),
+        ("NotificationTimeoutSeconds", json!("30")),
+        ("Cwd", json!(fixture.home)),
+        ("env", json!({})),
+        ("permissionOverrides", json!([])),
+    ] {
+        let mut request = original.clone();
+        request["toolCall"]["args"][field] = value;
+        assert_eq!(fixture.antigravity(request), json!({}), "{field}");
+    }
+    let duplicate = original.to_string().replace(
+        "\"CommandLine\":",
+        "\"CommandLine\":\"other\",\"CommandLine\":",
+    );
+    assert_eq!(
+        wire(fixture.command(), "agy", duplicate.as_bytes()),
+        json!({})
+    );
+    for command in [
+        "rg --pre other needle",
+        "docker logs -f web",
+        "kubectl get secrets",
+    ] {
+        assert_eq!(fixture.antigravity(fixture.ag_request(command)), json!({}));
+        assert_eq!(fixture.dispatch(payload(command)), json!({}));
+    }
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn antigravity_checks_rtk_and_command_policy_without_changing_settings_or_blocking_removal() {
+    let fixture = Fixture::marked();
+    let config = fixture.home.join(AG_CONFIG);
+    let cli = fixture.home.join(AG_CLI);
+    let global = fixture.home.join(AG_GLOBAL);
+    let rtk = json!({"rtk-rewrite":{"PreToolUse":[
+        {"matcher":"run_command","hooks":[{"type":"command","command":"rtk rewrite"}]}
+    ]}});
+    put(&config, json!({"plugins":{"rtk":false}}).to_string());
+    let mut disabled = rtk.clone();
+    disabled["rtk-rewrite"]["enabled"] = json!(false);
+    put(&global, disabled.to_string());
+    fixture.ok(AG_INSTALL);
+    let request = fixture.ag_request("docker ps");
+    assert_ne!(fixture.antigravity(request.clone()), json!({}));
+    for (file, settings) in [
+        (&config, json!({"plugins":{"rtk":true}})),
+        (&config, json!({"plugins":{"rtk":{"enabled":true}}})),
+        (&global, rtk),
+    ] {
+        put(file, settings.to_string());
+        let before = fixture.snapshot();
+        assert!(fixture.fail(AG_INSTALL).contains("RTK"));
+        assert!(fixture.ok(AG_STATUS)["notes"].to_string().contains("RTK"));
+        assert_eq!(fixture.antigravity(request.clone()), json!({}));
+        assert_eq!(fixture.snapshot(), before);
+        put(file, "{}");
+    }
+    for (file, settings) in [
+        (
+            &config,
+            json!({"userSettings":{"enableTerminalSandbox":true}}),
+        ),
+        (
+            &config,
+            json!({"userSettings":{"permissionGrantsV2":{"deny":["command(git)"]}}}),
+        ),
+        (&config, json!({"permissions":{"ask":["command(*)"]}})),
+        (&cli, json!({"permissions":{"allow":["command(keel)"]}})),
+        (&cli, json!({"permissions":{"deny":["unsandboxed(git)"]}})),
+    ] {
+        put(file, settings.to_string());
+        assert_eq!(fixture.antigravity(request.clone()), json!({}));
+        put(file, "{}");
+    }
+    assert_ne!(fixture.antigravity(request.clone()), json!({}));
+    put(&config, r#"{"plugins":{"rtk":true},"plugins":{}}"#);
+    assert_eq!(fixture.antigravity(request), json!({}));
+    fixture.ok(AG_REMOVE);
+    assert!(!fixture.project.join(AG_PROJECT).exists());
+    put(&config, "{}");
+    let install = [AG_INSTALL, &["--global"]].concat();
+    fixture.ok(&install);
+    put(
+        &fixture.project.join(AG_PROJECT),
+        json!({"other":{"PreToolUse":[{"matcher":"*","hooks":[{"command":"rtk rewrite"}]}]}})
+            .to_string(),
+    );
+    let before = fixture.snapshot();
+    assert!(fixture.fail(&install).contains("RTK"));
+    assert_eq!(
+        fixture.antigravity(fixture.ag_request("git status")),
+        json!({})
+    );
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
 fn codex_requires_a_separate_registration_and_only_pairs_allow_with_an_exact_rewrite() {
     let fixture = Fixture::new();
     fixture.ok(&["init"]);
@@ -408,7 +705,7 @@ fn codex_requires_a_separate_registration_and_only_pairs_allow_with_an_exact_rew
     );
     assert_eq!(
         fixture.ok(&["doctor"])["hooks"].as_array().unwrap().len(),
-        5
+        6
     );
     let before = fixture.snapshot();
     for original in [
@@ -446,11 +743,13 @@ fn codex_requires_a_separate_registration_and_only_pairs_allow_with_an_exact_rew
 }
 
 #[test]
-fn codex_developer_commands_are_parsed_not_prefix_matched() {
+fn developer_commands_are_parsed_not_prefix_matched() {
     let fixture = Fixture::marked();
     fixture.ok(CODEX_INSTALL);
+    fixture.ok(INSTALL);
     for command in [
         "git diff",
+        "git log",
         "git --no-pager diff --cached -- src/lib.rs",
         "git log -n 12",
         "git show HEAD",
@@ -513,6 +812,8 @@ fn codex_developer_commands_are_parsed_not_prefix_matched() {
         "ruff check src",
         "mypy src",
         #[cfg(not(windows))]
+        "npm test",
+        #[cfg(not(windows))]
         "npm run build",
         #[cfg(not(windows))]
         "pnpm typecheck",
@@ -528,7 +829,14 @@ fn codex_developer_commands_are_parsed_not_prefix_matched() {
             reply["hookSpecificOutput"]["updatedInput"]["command"],
             format!("keel run --compact -- {command}")
         );
-        assert_eq!(fixture.dispatch(payload(command)), json!({}));
+        assert_eq!(
+            fixture.dispatch(payload(command)),
+            json!({"hookSpecificOutput":{
+                "hookEventName":"PreToolUse",
+                "updatedInput":{"command":format!("keel run --compact -- {command}")}
+            }}),
+            "{command}"
+        );
     }
     for command in [
         "git diff --output=bad",
@@ -618,9 +926,10 @@ fn codex_developer_commands_are_parsed_not_prefix_matched() {
 }
 
 #[test]
-fn codex_accepts_explicit_operations_without_executing_them() {
+fn bash_hooks_accept_explicit_operations_without_executing_them() {
     let fixture = Fixture::marked();
     fixture.ok(CODEX_INSTALL);
+    fixture.ok(INSTALL);
     let before = fixture.snapshot();
     for command in [
         "docker ps -a --filter status=running",
@@ -728,8 +1037,15 @@ fn codex_accepts_explicit_operations_without_executing_them() {
             "{command}"
         );
     }
-    assert_eq!(fixture.dispatch(payload("docker ps")), json!({}));
-    assert_eq!(fixture.dispatch(payload("kubectl get pods")), json!({}));
+    for command in ["docker ps", "kubectl get pods"] {
+        assert_eq!(
+            fixture.dispatch(payload(command)),
+            json!({"hookSpecificOutput":{
+                "hookEventName":"PreToolUse",
+                "updatedInput":{"command":format!("keel run --compact -- {command}")}
+            }})
+        );
+    }
     assert_eq!(fixture.snapshot(), before);
 }
 
@@ -970,10 +1286,12 @@ fn reminders_and_compact_have_independent_reversible_lifecycles() {
     assert_eq!(all["targets"][0], targets[0]);
     assert_eq!(all["targets"][1]["host"], "codex");
     assert_eq!(all["targets"][1]["installed"], false);
+    assert_eq!(all["targets"][2]["host"], "antigravity");
+    assert_eq!(all["targets"][2]["installed"], false);
     assert_eq!(fixture.ok(INSTALL)["skipped"], json!([SETTINGS]));
     assert_eq!(
         fixture.ok(&["doctor"])["hooks"].as_array().unwrap().len(),
-        5
+        6
     );
     assert_eq!(
         fixture.settings()["hooks"]["PreToolUse"][1],

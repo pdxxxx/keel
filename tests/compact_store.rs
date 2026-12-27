@@ -1,10 +1,11 @@
 use serde_json::Value;
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::Path,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 fn base(temp: &tempfile::TempDir) -> std::path::PathBuf {
@@ -28,6 +29,7 @@ fn command(home: &Path, root: &Path) -> Command {
         .env_remove("KEEL_CONTEXT_URL")
         .env_remove("KEEL_CONTEXT_KEY")
         .env_remove("KEEL_CONTEXT_CONFIG")
+        .env_remove("KEEL_COMPACT_AUTO_SYNC")
         .env_remove("KEEL_COMPACT_STORAGE");
     command
 }
@@ -263,6 +265,143 @@ fn multi_megabyte_lines_and_json_survive_new_records_and_restart() {
     let gain = metadata(&["gain", "--project"]);
     assert_eq!(gain["totals"]["runs"], 2);
     assert_eq!(gain["totals"]["recoveredRuns"], 2);
+}
+
+#[test]
+fn automatic_reports_only_registered_same_destination_without_waiting_for_http() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = base(&temp).join("home");
+    fs::create_dir(&home).unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let roots = ["first", "second", "unknown", "other-key", "disabled"].map(|name| {
+        let root = base(&temp).join(name);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        root
+    });
+    let registered = roots.each_ref().map(|root| {
+        let path = root.to_str().unwrap().replace('\\', "/");
+        let key = format!("{:x}", Sha256::digest(path.as_bytes()));
+        json!({"rootPath":path,"workspaceKey":key,"isWorktree":false})
+    });
+    let run = |index: usize, automatic: bool| {
+        let mut cmd = command(&home, &roots[index]);
+        cmd.args(["compact", "--format", "log"])
+            .env("KEEL_CONTEXT_URL", &url)
+            .env(
+                "KEEL_CONTEXT_KEY",
+                if index == 3 { "other" } else { "synthetic" },
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !automatic {
+            cmd.env("KEEL_COMPACT_AUTO_SYNC", "off");
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"PRIVATE_CANARY\n")
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success() && result.stderr.is_empty());
+        assert_eq!(result.stdout, b"PRIVATE_CANARY\n");
+    };
+    for index in 1..roots.len() {
+        run(index, false);
+    }
+    fs::create_dir(roots[4].join(".keel")).unwrap();
+    fs::write(
+        roots[4].join(".keel/config.local.yaml"),
+        "context:\n  compactAutoSync: false\n",
+    )
+    .unwrap();
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let preview = |index: usize| {
+        let result = command(&home, &roots[index])
+            .args(["gain", "--sync", "--dry-run", "--json"])
+            .env("KEEL_CONTEXT_URL", &url)
+            .env("KEEL_CONTEXT_KEY", "synthetic")
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    assert_eq!(preview(4)["autoSyncEnabled"], false);
+    assert_eq!(preview(1)["autoSyncEnabled"], true);
+    run(0, true);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut seen = Vec::new();
+    for request in 0..3 {
+        let mut socket = loop {
+            match server.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => panic!("automatic request {request} missing"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut lines = (&mut reader)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty());
+        let route = lines.next().unwrap();
+        let headers = lines.collect::<Vec<_>>().join("\n").to_ascii_lowercase();
+        assert!(headers.contains("authorization: bearer synthetic"));
+        let response = if request == 0 {
+            assert_eq!(route, "GET /v1/workspaces HTTP/1.1");
+            assert_eq!(preview(0)["sync"]["pendingRuns"], 1);
+            json!({"items":[registered[0],registered[1],registered[3],registered[4]]})
+        } else {
+            assert_eq!(route, "POST /v1/compact/usage HTTP/1.1");
+            let size = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap();
+            let mut body = vec![0; size.parse().unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            let snapshot: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(snapshot.as_object().unwrap().len(), 9);
+            assert!(!snapshot.to_string().contains("PRIVATE_CANARY"));
+            assert_eq!(snapshot["runs"], 1);
+            seen.push(snapshot["workspaceKey"].clone());
+            json!({"status":"applied","revision":1})
+        }
+        .to_string();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}", response.len()).unwrap();
+    }
+    for index in [0, 1] {
+        assert!(seen.contains(&registered[index]["workspaceKey"]));
+        while preview(index)["sync"]["remainingBuckets"] != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    for index in [2, 4] {
+        assert_eq!(preview(index)["sync"]["pendingRuns"], 1);
+    }
+    assert_eq!(preview(3)["sync"]["otherDestinationBuckets"], 1);
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]

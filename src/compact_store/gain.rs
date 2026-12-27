@@ -41,6 +41,7 @@ impl Totals {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Gain {
+    auto_sync_enabled: bool,
     scope: &'static str,
     period: &'static str,
     estimate: &'static str,
@@ -83,6 +84,7 @@ pub(crate) fn gain(
     let today = Utc::now().date_naive();
     let project_only = project_only || sync;
     let mut report = Gain {
+        auto_sync_enabled: crate::context_client::usage::automatic(&project.root).is_some(),
         scope: if project_only {
             "current project"
         } else {

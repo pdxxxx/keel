@@ -54,6 +54,7 @@ fn child(root: &Path, test: &str) -> Command {
         "KEEL_CONTEXT_CONFIG",
         "KEEL_CEILING_DIRS",
         "KEEL_COMPACT_STORAGE",
+        "KEEL_COMPACT_AUTO_SYNC",
         "KEEL_LEDGER_MODE",
         "KEEL_LEDGER_RACE_ID",
         "KEEL_LEDGER_REPLAY",
@@ -889,6 +890,38 @@ fn sync_result(root: &Path, dry: bool, success: bool) -> Value {
     }
     assert_eq!(value["scope"], "current project");
     value["sync"].clone()
+}
+
+#[test]
+fn automatic_reporting_requires_user_trust_and_respects_global_disable() {
+    isolated(
+        "automatic_reporting_requires_user_trust_and_respects_global_disable",
+        |root| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            configure(root, &listener, DEVICE);
+            assert_eq!(stats(root)["autoSyncEnabled"], false);
+            let user = paths::home_dir().unwrap().join(".config/keel");
+            fs::create_dir_all(&user).unwrap();
+            let local = root.join(".keel/config.local.yaml");
+            let config = fs::read_to_string(&local).unwrap();
+            fs::write(
+                user.join("context.yaml"),
+                format!("{config}  compactAutoSync: false\n"),
+            )
+            .unwrap();
+            fs::write(&local, "context:\n  compactAutoSync: true\n").unwrap();
+            record(root, "rg", 100, 50, None, true).unwrap();
+            assert_eq!(stats(root)["autoSyncEnabled"], false);
+            assert_eq!(sync_result(root, true, true)["pendingRuns"], 1);
+            assert_eq!(fs::read_dir(state()).unwrap().count(), 2);
+            no_contact(&listener);
+            let reply = respond(&listener, DEVICE, |_| {
+                Some((200, r#"{"status":"applied","revision":1}"#.to_owned()))
+            });
+            assert_eq!(sync_result(root, false, true)["acknowledged"], 1);
+            assert_eq!(reply.join().unwrap()["family"], "rg");
+        },
+    );
 }
 
 #[test]

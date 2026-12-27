@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeSet,
     fs,
@@ -247,12 +247,47 @@ fn retired(value: &Value, names: &References) -> bool {
         .any(|key| names.contains(&value[key], !matches!(*key, "path" | "executable")))
 }
 
-fn clean_settings(data: &mut Value, names: &References) -> bool {
-    let Some(hooks) = data.get_mut("hooks").and_then(Value::as_object_mut) else {
+fn clean_settings(data: &mut Value, file: &str, names: &References) -> bool {
+    let Some(definitions) = data.as_object_mut() else {
         return false;
     };
+    let named = file == Host::Antigravity.file();
     let mut changed = false;
-    hooks.retain(|_, groups| {
+    definitions.retain(|name, definition| {
+        if !named && name != "hooks" {
+            return true;
+        }
+        let Some(events) = definition.as_object_mut() else {
+            return true;
+        };
+        let removed = clean_events(events, names, named);
+        changed |= removed;
+        !removed || !events.is_empty()
+    });
+    changed
+}
+
+fn clean_events(hooks: &mut Map<String, Value>, names: &References, named: bool) -> bool {
+    let mut changed = false;
+    hooks.retain(|event, groups| {
+        if named
+            && !matches!(
+                event.as_str(),
+                "SessionStart"
+                    | "UserPromptSubmit"
+                    | "Stop"
+                    | "PreToolUse"
+                    | "PostToolUse"
+                    | "PostToolUseFailure"
+                    | "SessionEnd"
+                    | "PreCompact"
+                    | "PostCompact"
+                    | "Notification"
+                    | "PermissionRequest"
+            )
+        {
+            return true;
+        }
         let Some(groups) = groups.as_array_mut() else {
             return true;
         };
@@ -269,12 +304,6 @@ fn clean_settings(data: &mut Value, names: &References) -> bool {
         changed |= groups.len() != original;
         original == 0 || !groups.is_empty()
     });
-    if changed
-        && hooks.is_empty()
-        && let Some(object) = data.as_object_mut()
-    {
-        object.remove("hooks");
-    }
     changed
 }
 
@@ -346,7 +375,7 @@ pub(crate) fn scan(root: &Path) -> Result<Inventory> {
         let names = references(root, file, &hooks)?;
         match hook::strict::decode(raw.as_bytes()) {
             Ok(mut data) => {
-                if clean_settings(&mut data, &names) {
+                if clean_settings(&mut data, file, &names) {
                     inventory.add("trellis", "conflict", file);
                 } else if names.raw_matches(&raw) {
                     inventory.add("trellis", "rule-source", file);
@@ -471,7 +500,7 @@ pub(crate) fn cleanup(root: &Path, state: Option<&Path>, dry_run: bool) -> Resul
             let mut data = hook::strict::decode(&bytes)
                 .with_context(|| format!("Cannot safely edit {file}"))?;
             ensure!(
-                clean_settings(&mut data, &references(root, file, &hooks)?),
+                clean_settings(&mut data, file, &references(root, file, &hooks)?),
                 "Cannot safely isolate Trellis hooks in {file}"
             );
             let replacement = if data.as_object().is_some_and(|s| s.is_empty()) {

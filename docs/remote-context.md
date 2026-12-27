@@ -1,6 +1,6 @@
 # Opt-in remote context (v1)
 
-Keel remains a synchronous Rust CLI/MCP client. Nothing installs host hooks,
+Keel is a Rust CLI/MCP client. Nothing installs host hooks,
 intercepts tools, registers agents, or contacts a service until a URL and key
 are configured and context is enabled. Existing local memory search is unchanged.
 
@@ -27,6 +27,12 @@ context:
   watch: true
   timeoutMs: 60000
 ```
+
+With a user-configured URL and key, [Compact aggregate reporting](./compact-storage.md#automatic-and-manual-sync)
+defaults to on for registered workspaces. Add `compactAutoSync: false` under
+`context` in user settings to disable it. Repository-local settings may
+disable reporting, not opt users back in. This is independent of `watch`
+and `syncMem`. No command text or output is sent by reporting.
 
 Shared example:
 

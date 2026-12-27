@@ -98,10 +98,10 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 | --- | --- |
 | `keel init` | 创建 `.keel/`、探测脚本、安装 含 `keel-align` 的 6 个技能，更新 `AGENTS.md` 和已有的 `CLAUDE.md`。用 `--claude` 创建缺失的 `CLAUDE.md`，用 `--reset-config` 替换已有配置。 |
 | `keel update` | 刷新托管块和模板，可用 `--dry-run` 预览。 |
-| `keel doctor` | 严格检查 `.keel/config.yaml`、`AGENTS.md` 和 `CLAUDE.md` 的托管标记、仓库级 Hook 配置、`git` 及过期规则。 |
-| `keel hook` | 为 Claude、Codex、Gemini 和 Cursor 提供 `install`、`status`、`uninstall` 和只读的 `emit`。 |
+| `keel doctor` | 加 `--global` 检查宿主集成，加 `--global --probe` 实查本机 Magpie 工具。 严格检查 `.keel/config.yaml`、`AGENTS.md` 和 `CLAUDE.md` 的托管标记、仓库级 Hook 配置、`git` 及过期规则。 |
+| `keel hook` | 为 Claude、Codex、Antigravity、Gemini 和 Cursor 提供 `install`、`status`、`uninstall` 和只读的 `emit`。 |
 | `keel run` / `compact` | [按原参数执行一次或压缩标准输入](docs/compact-engine.md)。已配置的门禁可用 [`keel verify --compact`](docs/compact-verify.md)。 |
-| `keel output` / `gain` | [列出、恢复本地输出或汇总实测字符数](docs/compact-storage.md)。仅显式 `gain --sync` 发送聚合数据。 |
+| `keel output` / `gain` | [列出、恢复本地输出或汇总实测字符数](docs/compact-storage.md)。可信用户配置默认开启聚合用量上报。 |
 | `keel rules` | `list`、`match [paths...] [--body] [--git \| --staged \| --base <ref>]`、`show <id>`、`add <id>`、`check [--stale \| --strict]`。 |
 | `keel task` | `create`、`list`、`show`、`link`、`unlink`、`done`、`reopen`、`archive`。任务 ID 用当天日期替换 slug 自带的日期前缀；`done` 提示补门禁或规则，有交集时列出 Git 热点。 |
 | `keel verify` | 用 `--plan` 预览、`--task <id> --record` 留存结果。运行 `.keel/config.yaml` 中的门禁（支持 `--gate`、`--git`、`--staged`、`--base <ref>`、`--jobs N\|auto`、`--fail-fast`），自带超时强杀与输出截断。 |
@@ -116,9 +116,9 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 
 新会话可先运行 `keel context`。门禁可配置 `env` 和 `os`；机器专属的仓库路径、并发度、记忆目录放在 `.keel/config.local.yaml`，并加入 `.gitignore`。项目记忆默认包含同一仓库的其他 Git worktree 会话，不重复读取它们的规则或任务；用 `--no-worktrees` 仅看当前检出。
 
-宿主捕获输出供人阅读时，用 `keel run --compact -- cargo test --locked`；管道或需要原始输出时，用 `keel run --full -- cargo test --locked`。用 `keel output list` 查找已保存的 ID，再用 `keel output show <id>` 读取，无需重跑。Compact 默认在本地明文保存符合条件的输出，包含其中的敏感信息。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。显式执行 `keel gain --sync` 只发送聚合计数。
+宿主捕获输出供人阅读时，用 `keel run --compact -- cargo test --locked`；管道或需要原始输出时，用 `keel run --full -- cargo test --locked`。用 `keel output list` 查找已保存的 ID，再用 `keel output show <id>` 读取，无需重跑。Compact 默认在本地明文保存符合条件的输出，包含其中的敏感信息。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。已注册项目默认自动向用户配置的可信服务端上报聚合计数，不上传输出原文。用 `KEEL_COMPACT_AUTO_SYNC=off` 关闭；手动执行 `keel gain --sync` 仍只同步当前项目。
 
-Claude Code 和 Codex 均可[单独开启命令改写](docs/compact-hooks.md)，默认关闭。用 `keel hook install --host codex --compact --dry-run` 预览。仅命中白名单时，Keel 才在 Codex 的 `PreToolUse` 中同时返回 `allow` 和 `updatedInput`，不处理 `PermissionRequest`。请在宿主中检查 Hook 信任状态和包装命令的权限规则，不要与 RTK 自动改写叠加。
+Claude Code、Codex 和 Antigravity 均可[单独开启命令改写](docs/compact-hooks.md)，默认关闭。用 `keel hook install --host codex --compact --dry-run` 预览。仅命中白名单时，Keel 才在 Codex 的 `PreToolUse` 中同时返回 `allow` 和 `updatedInput`，不处理 `PermissionRequest`。请在宿主中检查 Hook 信任状态和包装命令的权限规则，不要与 RTK 自动改写叠加。
 
 ## 持续编辑时检索
 
@@ -141,7 +141,7 @@ keel hook status
 keel hook uninstall --target codex
 ```
 
-宿主直接调用 `keel hook emit`，无需脚本。Claude、Codex、Gemini 每轮提醒，Cursor 仅在会话开始时提醒。可在 `.keel/config.yaml` 或 `.keel/config.local.yaml` 中配置 `hooks.reminder` 和 `hooks.repoSignals`，两者默认开启。`hooks.gitTimeoutMs` 默认 200 毫秒，设为 0 可跳过 Git。[查看宿主路径、作用范围和示例](https://pdxxxx.github.io/keel/zh/guide/commands#keel-hook)。
+宿主直接调用 `keel hook emit`，无需脚本。Claude、Codex、Gemini 每轮提醒，Cursor 和 Antigravity 仅在会话开始时提醒。可在 `.keel/config.yaml` 或 `.keel/config.local.yaml` 中配置 `hooks.reminder` 和 `hooks.repoSignals`，两者默认开启。`hooks.gitTimeoutMs` 默认 200 毫秒，设为 0 可跳过 Git。[查看宿主路径、作用范围和示例](https://pdxxxx.github.io/keel/zh/guide/commands#keel-hook)。
 
 ## 跨仓库使用
 

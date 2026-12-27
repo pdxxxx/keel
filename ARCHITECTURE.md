@@ -66,9 +66,9 @@ Explain why this invariant exists.
 
 ### Optional host reminders
 
-The managed block and six skills work without hooks. An explicit reminder install registers only `keel hook emit --host <host>`. Claude and Codex use `UserPromptSubmit`, Gemini uses `BeforeAgent` and Cursor uses `sessionStart`. Only `--global` selects home settings for editing. See the [host settings and commands](./docs/guide/commands.md#keel-hook).
+The managed block and six skills work without hooks. An explicit reminder install registers only `keel hook emit --host <host>`. Claude and Codex use `UserPromptSubmit`, Gemini uses `BeforeAgent` Cursor uses `sessionStart` and Antigravity uses `SessionStart`. Only `--global` selects home settings for editing. See the [host settings and commands](./docs/guide/commands.md#keel-hook).
 
-Independently, `keel hook install --host codex --compact` (or `--host claude`) opts into a [shell input rewrite](./docs/compact-hooks.md). The offline, read-only handler proposes `keel run --compact -- …` only for exact allowlisted Bash commands, never runs them and exits 0 without changes on uncertainty. Claude receives `updatedInput` alone. Codex requires a paired `PreToolUse` `allow` and `updatedInput`; this is not an answer to `PermissionRequest`. The host checks the rewritten action, which may match different rules. Never alter host trust or policy. Neither `init`, `update` nor a reminder install enables compaction.
+Independently, `keel hook install --host codex --compact` (or `--host claude` or `--host antigravity`) opts into a [shell input rewrite](./docs/compact-hooks.md). The offline, read-only handler proposes `keel run --compact -- …` only for allowlisted Bash or `run_command` inputs, never runs them and exits 0 without changes on uncertainty. Claude receives `updatedInput` alone. Antigravity receives only `overwrite.CommandLine`. Codex requires a paired `PreToolUse` `allow` and `updatedInput`; this is not an answer to `PermissionRequest`. The host checks the rewritten action, which may match different rules. Never alter host trust or policy. Neither `init`, `update` nor a reminder install enables compaction.
 
 The following defaults apply in `.keel/config.yaml`. The local file overrides individual fields. These switches never install hooks.
 

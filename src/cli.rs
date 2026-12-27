@@ -18,7 +18,8 @@ const COMPACT_STORAGE_HELP: &str = "Compact saves complete eligible output local
 Recognized operations tables and service logs keep counts only unless KEEL_COMPACT_STORAGE=full. \
 Files use ordinary OS permissions. Large logs can fill the disk. \
 Set KEEL_COMPACT_STORAGE=counts to record only measurements or KEEL_COMPACT_STORAGE=off to disable storage. \
-Only explicit `keel gain --sync` sends aggregate counters, never transcripts.";
+Trusted user-configured servers automatically receive aggregate counters, never transcripts. \
+Set KEEL_COMPACT_AUTO_SYNC=off to disable background reporting. Use `keel gain --sync` for manual sync.";
 
 #[derive(Parser)]
 #[command(
@@ -93,7 +94,12 @@ enum Action {
         no_skills: bool,
     },
     #[command(about = "Check configuration, managed files, git and rule health")]
-    Doctor,
+    Doctor {
+        #[arg(long, help = "Inspect user integrations instead of repository health")]
+        global: bool,
+        #[arg(long, requires = "global", help = "Also list tools on configured local Magpie routes")]
+        probe: bool,
+    },
     #[command(
         subcommand,
         about = "Manage optional reminders and separately enabled shell compaction"
@@ -181,7 +187,9 @@ enum Action {
     Index(Index),
     #[command(subcommand, about = "Recover local plain-text Compact output without rerunning", after_help = COMPACT_STORAGE_HELP)]
     Output(Output),
-    #[command(about = "Summarize local Compact usage; only --sync sends counters")]
+    #[command(hide = true, name = "__compact-report")]
+    CompactReport { ticket: String },
+    #[command(about = "Summarize local Compact usage or sync this workspace", after_help = COMPACT_STORAGE_HELP)]
     Gain {
         #[arg(long, help = "Include UTC daily summaries")]
         daily: bool,
@@ -353,14 +361,18 @@ struct HookEdit {
     #[arg(
         long,
         visible_alias = "host",
-        value_name = "claude|codex|gemini|cursor|all"
+        required = true,
+        value_delimiter = ',',
+        value_name = "HOST[,HOST...]"
     )]
-    target: hook::Target,
+    target: Vec<hook::Target>,
     #[arg(
         long,
-        help = "Manage the independent shell rewrite (Claude or Codex; Codex pairs PreToolUse allow with an allowlisted rewrite)"
+        help = "Manage the independent shell rewrite for claude, codex or antigravity"
     )]
     compact: bool,
+    #[arg(long, requires = "compact", help = "Also manage reminders for the named Compact hosts")]
+    with_reminder: bool,
     #[arg(long, help = "Use host settings in your home directory")]
     global: bool,
     #[arg(long)]
@@ -379,7 +391,7 @@ enum Hook {
             long,
             visible_alias = "host",
             default_value = "all",
-            value_name = "claude|codex|gemini|cursor|all"
+            value_name = "claude|codex|antigravity|gemini|cursor|all"
         )]
         target: hook::Target,
         #[arg(long, help = "Check shell compaction instead of reminders")]
@@ -719,24 +731,29 @@ pub(crate) fn run() -> Result<()> {
         .as_ref()
         .map_or_else(|| cwd.clone(), |path| cwd.join(path));
     if let Action::Hook(action) = &cli.command {
-        let (target, global, mode, dry_run, compact) = match action {
+        let (targets, global, mode, dry_run, compact, with_reminder) = match action {
             Hook::Install(opts) | Hook::Uninstall(opts) => {
                 let mode = if matches!(action, Hook::Install(_)) {
                     hook::Mode::Install
                 } else {
                     hook::Mode::Uninstall
                 };
-                (opts.target, opts.global, mode, opts.dry_run, opts.compact)
+                (opts.target.as_slice(), opts.global, mode, opts.dry_run, opts.compact, opts.with_reminder)
             }
             Hook::Status {
                 target,
                 global,
                 compact,
-            } => (*target, *global, hook::Mode::Status, false, *compact),
+            } => (std::slice::from_ref(target), *global, hook::Mode::Status, false, *compact, false),
             Hook::Emit { .. } => unreachable!(),
         };
-        if compact {
-            hook::compact::validate_target(target, mode)?;
+        for (index, &target) in targets.iter().enumerate() {
+            ensure!(!targets[..index].contains(&target), "Duplicate host selection");
+            if compact {
+                hook::compact::validate_target(target, mode)?;
+            } else {
+                ensure!(targets.len() == 1, "Use --host all or specify one reminder host");
+            }
         }
         let selection = hook::scope(
             &base,
@@ -749,16 +766,28 @@ pub(crate) fn run() -> Result<()> {
         } else {
             None
         };
-        let report = hook::configure(
-            &selection,
-            target,
-            global,
-            mode,
-            dry_run,
-            compact.then_some(project.as_ref().unwrap_or(&selection).path.as_path()),
-        )?;
+        let compact_root = compact.then_some(project.as_ref().unwrap_or(&selection).path.as_path());
+        let configure = |preview| -> Result<Vec<hook::Report>> {
+            let mut reports = Vec::new();
+            for &target in targets {
+                if with_reminder {
+                    reports.push(hook::configure(&selection, target, global, mode, preview, None)?);
+                }
+                reports.push(hook::configure(&selection, target, global, mode, preview, compact_root)?);
+            }
+            Ok(reports)
+        };
+        let combined = targets.len() > 1 || with_reminder;
+        if combined && !dry_run {
+            configure(true)?;
+        }
+        let reports = configure(dry_run)?;
         cli.resolved = Some(selection);
-        return cli.print(&report);
+        return if combined {
+            cli.print(&serde_json::json!({"reports":reports}))
+        } else {
+            cli.print(&reports[0])
+        };
     }
     if matches!(cli.command, Action::Output(_) | Action::Gain { .. }) {
         ensure!(base.is_dir(), "Invalid Compact root directory");
@@ -773,6 +802,7 @@ pub(crate) fn run() -> Result<()> {
         Action::Update { .. }
             | Action::Output(_)
             | Action::Gain { .. }
+            | Action::CompactReport { .. }
             | Action::Verify { .. }
             | Action::Rules(Rules::Add { .. })
             | Action::Task(
@@ -835,6 +865,7 @@ pub(crate) fn run() -> Result<()> {
             let result = crate::compact_store::show(root, id, *full, lines.as_deref())?;
             result.print(cli.json.then_some(selection))
         }
+        Action::CompactReport { ticket } => crate::compact_store::worker(root, ticket),
         Action::Gain { daily, project, sync, dry_run } => {
             let result = crate::compact_store::gain(root, *daily, *project, *sync, *dry_run)?;
             let status = result.check();
@@ -872,7 +903,8 @@ pub(crate) fn run() -> Result<()> {
             init::Setup::Update { dry_run: *dry_run },
             *no_skills,
         )?),
-        Action::Doctor => {
+        Action::Doctor { global: true, probe } => cli.print(&crate::hosts::check(selection, *probe)?),
+        Action::Doctor { global: false, .. } => {
             let report = doctor::check_from(root, &base);
             cli.print(&report)?;
             ensure!(

@@ -1,3 +1,5 @@
+mod antigravity;
+
 use super::{Host, Mode, Registration, Target, strict};
 use crate::paths;
 use anyhow::{Context, Result, bail, ensure};
@@ -11,7 +13,7 @@ use std::{
 };
 
 pub(super) const EVENT: &str = "PreToolUse";
-pub(super) const HOSTS: [Host; 2] = [Host::Claude, Host::Codex];
+pub(super) const HOSTS: [Host; 3] = [Host::Claude, Host::Codex, Host::Antigravity];
 const INPUT_LIMIT: u64 = 64 * 1024;
 const OUTPUT_LIMIT: usize = 16 * 1024;
 const SETTINGS_LIMIT: u64 = 512 * 1024;
@@ -20,7 +22,9 @@ pub(crate) fn validate_target(target: Target, mode: Mode) -> Result<()> {
     match target.0 {
         Some(host) if HOSTS.contains(&host) => Ok(()),
         None if mode == Mode::Status => Ok(()),
-        _ => bail!("Unsupported compact hook target; select --host claude or codex explicitly"),
+        _ => bail!(
+            "Unsupported compact hook target; select --host claude, codex or antigravity explicitly"
+        ),
     }
 }
 
@@ -38,7 +42,7 @@ pub(super) fn mentions_rtk(value: &Value) -> bool {
     }
 }
 
-fn shell_matcher(matcher: Option<&Value>) -> bool {
+fn shell_matcher(matcher: Option<&Value>, tool: &str) -> bool {
     let Some(pattern) = matcher.and_then(Value::as_str) else {
         return true;
     };
@@ -47,20 +51,24 @@ fn shell_matcher(matcher: Option<&Value>) -> bool {
         || regex::RegexBuilder::new(pattern)
             .size_limit(64 * 1024)
             .build()
-            .map_or(true, |pattern| pattern.is_match("Bash"))
+            .map_or(true, |pattern| pattern.is_match(tool))
 }
 
-fn shell_policy(settings: &Value) -> bool {
-    if settings["disableAllHooks"] == true || settings.get("sandbox").is_some() {
+fn shell_policy(host: Host, settings: &Value) -> bool {
+    if settings
+        .get("disableAllHooks")
+        .is_some_and(|flag| flag != false)
+        || settings.get("sandbox").is_some()
+    {
         return true;
     }
     let Some(permissions) = settings.get("permissions") else {
         return false;
     };
     !permissions.is_object()
-        || permissions
-            .get("defaultMode")
-            .is_some_and(|mode| mode != "default")
+        || permissions.get("defaultMode").is_some_and(|mode| {
+            mode != "default" && !(host == Host::Claude && mode == "bypassPermissions")
+        })
         || ["allow", "ask", "deny"].iter().any(|kind| {
             permissions.get(kind).is_some_and(|rules| {
                 rules.as_array().is_none_or(|rules| {
@@ -79,18 +87,23 @@ fn shell_policy(settings: &Value) -> bool {
 struct Conflicts {
     rtk: Option<&'static str>,
     policy: bool,
-    codex_scope: Option<&'static str>,
+    compact_scope: Option<&'static str>,
+}
+
+fn local_root(root: &Path) -> Result<()> {
+    ensure!(root.is_absolute(), "Expected an absolute settings root");
+    #[cfg(windows)]
+    ensure!(
+        matches!(root.components().next(), Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))),
+        "Unsupported settings root"
+    );
+    Ok(())
 }
 
 impl Conflicts {
     fn read(root: &Path, file: &str, scope: &str) -> Result<Option<Vec<u8>>> {
-        ensure!(root.is_absolute(), "Expected an absolute settings root");
-        #[cfg(windows)]
-        ensure!(
-            matches!(root.components().next(), Some(std::path::Component::Prefix(prefix))
-                if matches!(prefix.kind(), std::path::Prefix::Disk(_))),
-            "Unsupported settings root"
-        );
+        local_root(root)?;
         let path = root.join(file);
         if root.try_exists()? {
             ensure!(
@@ -114,6 +127,15 @@ impl Conflicts {
         Ok(Some(bytes))
     }
 
+    fn settings(root: &Path, file: &str, scope: &str) -> Result<Option<Value>> {
+        let Some(bytes) = Self::read(root, file, scope)? else {
+            return Ok(None);
+        };
+        let settings = strict::decode(&bytes).with_context(|| format!("Invalid JSON in {file}"))?;
+        ensure!(settings.is_object(), "Expected a JSON object in {file}");
+        Ok(Some(settings))
+    }
+
     fn inspect(&mut self, root: &Path, file: &str, scope: &'static str, host: Host) -> Result<()> {
         if host == Host::Codex {
             let config = if file == "hooks.json" {
@@ -128,19 +150,22 @@ impl Conflicts {
                 }
             }
         }
-        let Some(bytes) = Self::read(root, file, scope)? else {
+        let Some(settings) = Self::settings(root, file, scope)? else {
             return Ok(());
         };
-        let settings = strict::decode(&bytes).with_context(|| format!("Invalid JSON in {file}"))?;
-        ensure!(settings.is_object(), "Expected a JSON object in {file}");
-        if host == Host::Codex && super::installed(Registration::Compact(host), &settings)? {
+        if matches!(host, Host::Codex | Host::Antigravity)
+            && super::installed(Registration::Compact(host), &settings)?
+        {
             ensure!(
-                self.codex_scope.is_none(),
-                "Codex Compact is registered in multiple scopes"
+                self.compact_scope.is_none(),
+                "{host:?} Compact is registered in multiple scopes"
             );
-            self.codex_scope = Some(scope);
+            self.compact_scope = Some(scope);
         }
-        self.policy |= shell_policy(&settings);
+        if host == Host::Antigravity {
+            return antigravity::inspect_hooks(self, &settings, scope);
+        }
+        self.policy |= shell_policy(host, &settings);
         if settings["enabledPlugins"]
             .as_object()
             .is_some_and(|plugins| {
@@ -161,7 +186,7 @@ impl Conflicts {
                     .as_array()
                     .context("Expected an array of PreToolUse groups")?;
                 for group in groups {
-                    if mentions_rtk(group) && shell_matcher(group.get("matcher")) {
+                    if mentions_rtk(group) && shell_matcher(group.get("matcher"), "Bash") {
                         self.rtk = Some(scope);
                         continue;
                     }
@@ -181,8 +206,14 @@ impl Conflicts {
 
 fn conflicts(host: Host, project: &Path) -> Result<Conflicts> {
     let mut result = Conflicts::default();
-    if host != Host::Codex || !super::user_settings(project, host.file())? {
+    if host == Host::Claude || !super::user_settings(project, host.file())? {
         result.inspect(project, host.file(), "project", host)?;
+    }
+    if host == Host::Antigravity {
+        let home = paths::home_dir().context("Cannot inspect user settings without HOME")?;
+        result.inspect(&home, host.global_file(), "user", host)?;
+        antigravity::inspect_config(&mut result, &home)?;
+        return Ok(result);
     }
     let (variable, filename) = if host == Host::Claude {
         result.inspect(
@@ -199,7 +230,7 @@ fn conflicts(host: Host, project: &Path) -> Result<Conflicts> {
         result.inspect(Path::new(&directory), filename, "user", host)?;
     } else {
         let home = paths::home_dir().context("Cannot inspect user settings without HOME")?;
-        result.inspect(&home, host.file(), "user", host)?;
+        result.inspect(&home, host.global_file(), "user", host)?;
     }
     Ok(result)
 }
@@ -215,10 +246,10 @@ pub(super) fn preflight(
         return Ok(());
     }
     let conflicts = conflicts(host, project)?;
-    if let Some(scope) = conflicts.codex_scope {
+    if let Some(scope) = conflicts.compact_scope {
         ensure!(
             mode != Mode::Install || global == (scope == "user"),
-            "Codex Compact is already installed in the {scope} scope; do not stack rewrites"
+            "{host:?} Compact is already installed in the {scope} scope; do not stack rewrites"
         );
     }
     if let Some(scope) = conflicts.rtk {
@@ -261,8 +292,11 @@ fn codex_request(payload: &Value) -> bool {
             .is_some_and(|fields| fields.len() == 1)
 }
 
-fn rewrite(host: Host, bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut payload = strict::decode(bytes).ok()?;
+fn wrapped_command(command: &str) -> Option<String> {
+    crate::compact::codex_command(command).then(|| format!("keel run --compact -- {command}"))
+}
+
+fn bash_rewrite(host: Host, mut payload: Value) -> Option<Value> {
     if payload["hook_event_name"] != EVENT || payload["tool_name"] != "Bash" {
         return None;
     }
@@ -272,16 +306,22 @@ fn rewrite(host: Host, bytes: &[u8]) -> Option<Vec<u8>> {
         {
             return None;
         }
-    } else if payload["permission_mode"] != "default"
-        || !payload
-            .as_object()?
-            .iter()
-            .all(|(key, value)| match key.as_str() {
-                "hook_event_name" | "tool_name" | "permission_mode" | "tool_input" => true,
-                "session_id" | "transcript_path" | "cwd" | "tool_use_id" | "agent_id"
-                | "agent_type" | "session_name" => value.is_string(),
-                _ => false,
-            })
+    } else if !matches!(
+        payload["permission_mode"].as_str(),
+        Some("default" | "bypassPermissions")
+    ) || !payload
+        .as_object()?
+        .iter()
+        .all(|(key, value)| match key.as_str() {
+            "hook_event_name" | "tool_name" | "permission_mode" | "tool_input" => true,
+            "session_id" | "transcript_path" | "cwd" | "tool_use_id" | "agent_id"
+            | "agent_type" | "session_name" | "prompt_id" | "scratchpad_dir" | "model" => {
+                value.is_string()
+            }
+            "effort" => value["level"].is_string(),
+            "context_window" => value["context_window_size"].is_u64(),
+            _ => false,
+        })
     {
         return None;
     }
@@ -298,31 +338,12 @@ fn rewrite(host: Host, bytes: &[u8]) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let command = input["command"].as_str()?;
-    if host == Host::Codex {
-        if !crate::compact::codex_command(command) {
-            return None;
-        }
-    } else {
-        let argv: Vec<_> = command.splitn(4, ' ').collect();
-        match argv.as_slice() {
-            ["git", "status"]
-            | ["cargo", "build" | "test" | "check"]
-            | [
-                "cargo",
-                "build" | "test" | "check",
-                "--locked" | "--workspace" | "--all-targets",
-            ] => {}
-            _ => return None,
-        }
-    }
-    input["command"] = Value::String(format!("keel run --compact -- {command}"));
+    input["command"] = Value::String(wrapped_command(input["command"].as_str()?)?);
     let mut proposal = json!({"hookEventName": EVENT, "updatedInput": input});
     if host == Host::Codex {
         proposal["permissionDecision"] = json!("allow");
     }
-    let output = serde_json::to_vec(&json!({"hookSpecificOutput": proposal})).ok()?;
-    (output.len() < OUTPUT_LIMIT).then_some(output)
+    Some(json!({"hookSpecificOutput": proposal}))
 }
 
 fn proposal(host: Host) -> Option<Vec<u8>> {
@@ -335,23 +356,39 @@ fn proposal(host: Host) -> Option<Vec<u8>> {
     if bytes.len() as u64 > INPUT_LIMIT {
         return None;
     }
-    let output = rewrite(host, &bytes)?;
-    let project = match host {
-        Host::Claude => env::var_os("CLAUDE_PROJECT_DIR")
-            .map(PathBuf::from)
-            .or_else(|| env::current_dir().ok())?,
-        Host::Codex => {
-            paths::select_root(&env::current_dir().ok()?, false, false)
-                .ok()?
-                .path
+    let payload = strict::decode(&bytes).ok()?;
+    let (conflicts, response) = match host {
+        Host::Claude | Host::Codex => {
+            let response = bash_rewrite(host, payload)?;
+            let project = if host == Host::Claude {
+                env::var_os("CLAUDE_PROJECT_DIR")
+                    .map(PathBuf::from)
+                    .or_else(|| env::current_dir().ok())?
+            } else {
+                paths::select_root(&env::current_dir().ok()?, false, false)
+                    .ok()?
+                    .path
+            };
+            (conflicts(host, &project).ok()?, response)
+        }
+        Host::Antigravity => {
+            let (root, response) = antigravity::rewrite(&payload)?;
+            let conflicts = conflicts(host, &root.path).ok()?;
+            if root.fallback && conflicts.compact_scope != Some("user") {
+                return None;
+            }
+            (conflicts, response)
         }
         _ => return None,
     };
-    let conflicts = conflicts(host, &project).ok()?;
-    (conflicts.rtk.is_none()
-        && !conflicts.policy
-        && (host != Host::Codex || conflicts.codex_scope.is_some()))
-    .then_some(output)
+    if conflicts.rtk.is_some()
+        || conflicts.policy
+        || (host != Host::Claude && conflicts.compact_scope.is_none())
+    {
+        return None;
+    }
+    let output = serde_json::to_vec(&response).ok()?;
+    (output.len() < OUTPUT_LIMIT).then_some(output)
 }
 
 pub(crate) fn emit(host: Host) {

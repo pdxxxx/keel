@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.8.0 - 2026-12-28
+
+- Add native Antigravity session reminders and optional `run_command` compression. Claude Code, Codex and Antigravity share the same developer and operations checks. Claude Code also supports an existing `bypassPermissions` mode. Keel never changes permissions or trust.
+- Inspect registrations, Codex trust records, MCP configuration, the current executable and automatic reporting with `keel doctor --global`. Add `--probe` for a live tool listing on supported local Magpie routes.
+- Preview installation or repair with `keel hook install --global --host codex,claude,antigravity --compact --with-reminder --dry-run`. Omit `--dry-run` to apply. Review the wrapped command in each host; non-interactive sessions can decline it.
+- Compact automatically reports only aggregate counters to trusted user-configured services. Registered projects sharing a destination are batched in the background at five-minute intervals, including eligible pending counts from the last 90 UTC days. Set `KEEL_COMPACT_AUTO_SYNC=off` or `context.compactAutoSync: false` to opt out. No command text, local path or output is uploaded.
+
 ## 4.6.0 - 2026-12-27
 
 - Expand opt-in Codex Compact to more Git, search, build, test and lint commands. Supported forms include quoted filters, relative paths with spaces and Windows path separators.

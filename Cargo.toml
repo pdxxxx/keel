@@ -1,6 +1,6 @@
 [package]
 name = "keel"
-version = "4.6.0"
+version = "4.8.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Repository rules, task contracts, local session memory, and deterministic verification over CLI and MCP"
@@ -25,12 +25,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 tempfile = "3"
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 url = "2.5"
 walkdir = "2"
 yaml_serde = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 dunce = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

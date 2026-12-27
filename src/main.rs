@@ -9,6 +9,7 @@ mod doctor;
 mod evidence;
 mod git;
 mod hook;
+mod hosts;
 mod init;
 mod linked;
 mod mcp;

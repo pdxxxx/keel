@@ -21,6 +21,7 @@ struct Layer {
     url: Option<String>,
     key: Option<String>,
     enabled: Option<bool>,
+    compact_auto_sync: Option<bool>,
     sync_mem: Option<SyncMem>,
     watch: Option<bool>,
     timeout_ms: Option<u64>,
@@ -32,6 +33,7 @@ pub(crate) struct Settings {
     pub url: String,
     pub key: String,
     pub enabled: bool,
+    pub compact_auto_sync: bool,
     pub sync_mem: SyncMem,
     pub watch: bool,
     pub timeout_ms: u64,
@@ -40,7 +42,7 @@ pub(crate) struct Settings {
     pub config_source: ConfigSource,
 }
 
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Source {
     Env,
@@ -118,6 +120,11 @@ fn read(path: &Path, shared: bool, required: bool) -> Result<Layer> {
 
 impl Layer {
     fn overlay(&mut self, higher: Self, source: Source, origins: &mut ConfigSource) {
+        if let Some(enabled) = higher.compact_auto_sync
+            && (source != Source::Local || !enabled)
+        {
+            self.compact_auto_sync = Some(enabled);
+        }
         if higher.url.is_some() {
             origins.url = source;
         }
@@ -200,6 +207,11 @@ pub(crate) fn load(root: &Path) -> Result<Settings> {
     );
     Ok(Settings {
         enabled: layer.enabled.unwrap_or(true) && !url.is_empty() && !key.is_empty(),
+        compact_auto_sync: layer.compact_auto_sync.unwrap_or(true)
+            && config_source.url != Source::Local
+            && config_source.key != Source::Local
+            && env::var_os("KEEL_COMPACT_AUTO_SYNC")
+                .is_none_or(|value| matches!(value.to_str(), Some("1" | "on" | "true"))),
         url: url.trim_end_matches('/').to_owned(),
         key,
         sync_mem: layer.sync_mem.unwrap_or_default(),

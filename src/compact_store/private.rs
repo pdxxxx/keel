@@ -191,6 +191,16 @@ impl Locked {
         self.load().map_err(|_| anyhow::anyhow!(DENIED))
     }
 
+    pub(super) fn schedule(&self, destination: &str, create: bool) -> Result<File> {
+        ensure!(super::ledger::hex(destination, 64), DENIED);
+        let path = self.path.with_file_name(format!("auto-{destination}"));
+        crate::context_client::settings::no_links(&path)?;
+        platform::verify(&self._directory, true)?;
+        let file = checked_file(&path, true, create)?.context(DENIED)?;
+        ensure!(file.metadata()?.len() <= 512, DENIED);
+        Ok(file)
+    }
+
     fn load(&self) -> Result<Option<Vec<u8>>> {
         let Some(mut file) = checked_file(&self.path, false, false)? else {
             return Ok(None);

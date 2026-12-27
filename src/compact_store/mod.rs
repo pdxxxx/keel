@@ -1,3 +1,4 @@
+mod auto;
 mod gain;
 mod ledger;
 mod private;
@@ -8,6 +9,7 @@ mod transcript;
 
 use crate::{context_client, paths};
 use anyhow::{Context, Result, ensure};
+pub(crate) use auto::worker;
 use chrono::Utc;
 pub(crate) use gain::gain;
 pub(crate) use ledger::Snapshot;
@@ -35,6 +37,10 @@ fn storage() -> Storage {
         Ok("counts") => Storage::Counts,
         _ => Storage::Disabled,
     }
+}
+
+pub(crate) fn automatic_reporting(root: &Path) -> bool {
+    Project::open(root).is_ok() && context_client::usage::automatic(root).is_some()
 }
 
 struct Project {
@@ -81,9 +87,10 @@ pub(crate) fn record(
     let payload = retained
         .filter(|_| mode == Storage::Output)
         .and_then(|text| text.publish(locked.as_ref()?).ok());
+    let (destination, automatic) = context_client::usage::binding(&project.root);
     let run = Run {
         workspace: &project.key,
-        destination: context_client::usage::destination(&project.root),
+        destination: destination.clone(),
         family,
         input_chars,
         output_chars,
@@ -93,7 +100,14 @@ pub(crate) fn record(
         ledger.save(&locked)?;
         Ok(id)
     });
-    if result.is_err()
+    if result.is_ok()
+        && automatic
+        && let (Some(store), Some(scope)) = (&locked, destination)
+    {
+        let ticket = auto::reserve(store, &scope);
+        drop(locked);
+        auto::launch(&project, ticket);
+    } else if result.is_err()
         && let (Some(store), Some((id, payload))) = (locked, payload)
         && let Ok(current) = store.read()
         && !current.is_some_and(|bytes| bytes.windows(id.len()).any(|part| part == id.as_bytes()))
@@ -226,6 +240,16 @@ impl Credit {
         entry.recovered = true;
         bucket.snapshot.recovered_runs += 1;
         bucket.snapshot.revision += 1;
-        current.save_recovery(locked, now)
+        let destination = bucket.destination.clone();
+        current.save_recovery(locked, now)?;
+        if let Some(scope) = destination
+            && context_client::usage::automatic(&project.root).as_ref() == Some(&scope)
+            && let Ok(Some(store)) = private::Locked::open(&project.root, false)
+        {
+            let ticket = auto::reserve(&store, &scope);
+            drop(store);
+            auto::launch(&project, ticket);
+        }
+        Ok(())
     }
 }
