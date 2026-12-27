@@ -118,7 +118,11 @@ Start a new session with `keel context`. Gates can declare `env` and `os`; ignor
 
 For human-readable output in a capture host, use `keel run --compact -- cargo test --locked`. For a pipeline or exact output, use `keel run --full -- cargo test --locked`. Find saved IDs with `keel output list`, then `keel output show <id>` without rerunning. Compact saves eligible output locally as plain text by default, including secrets. Before sensitive commands, set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` to disable storage. Explicit `keel gain --sync` sends only aggregate counters.
 
-Codex requires an `allow` decision for transparent rewriting. Keel does not grant it; use the explicit command. Only Claude Bash supports a [separate opt-in rewrite](docs/compact-hooks.md), without permission decisions. Do not stack it with RTK.
+Claude Code and Codex support [separate opt-in shell rewrites](docs/compact-hooks.md). Preview with `keel hook install --host codex --compact --dry-run`. Codex requires `PreToolUse` `allow` alongside the allowlisted `updatedInput`; Keel never answers `PermissionRequest`. Review hook trust and rules for the wrapped command. Do not stack automatic rewriters with RTK.
+
+## Search while editing
+
+Use `keel code search "where is login retried?"` even during `indexing`. Remote candidates are checked against current files and merged with local edits. `availability` and `semanticCoverage` are independent. `--lexical --no-sync` queries without uploading or calling a model; `--deep` (MCP `deep: true`) requires a compatible server and allows slow planning and reranking instead. Network failure or a missing snapshot can yield partial local matches, not a proof of absence. Authorization errors remain errors. Use `keel index watch` for continuous background uploads.
 
 ## Intent and optional reminders
 

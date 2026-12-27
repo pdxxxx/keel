@@ -115,6 +115,7 @@ pub enum Family {
     Rg,
     Json,
     Log,
+    Developer,
     #[default]
     Generic,
 }
@@ -142,7 +143,7 @@ impl Family {
             Self::NodeTest => "node-test",
             Self::Rg => "rg",
             Self::Json => "json",
-            Self::Log => "log",
+            Self::Log | Self::Developer => "log",
             Self::Generic => "generic",
         }
     }
@@ -195,6 +196,13 @@ impl Family {
             "cargo" => match first {
                 Some("test" | "t") => Self::CargoTest,
                 Some("build" | "b" | "check" | "c" | "clippy") => Self::CargoBuild,
+                Some("fmt")
+                    if matches!(args.len(), 2 | 3)
+                        && args.last().is_some_and(|arg| arg == "--check")
+                        && (args.len() == 2 || args[1] == "--all") =>
+                {
+                    Self::Developer
+                }
                 _ => Self::Generic,
             },
             "git" => {
@@ -206,7 +214,8 @@ impl Family {
                 match subcommand {
                     Some("status") => Self::GitStatus,
                     Some("diff") => Self::GitDiff,
-                    Some("log") => Self::GitLog,
+                    Some("log" | "show") => Self::GitLog,
+                    Some("grep") => Self::Rg,
                     _ => Self::Generic,
                 }
             }
@@ -218,6 +227,21 @@ impl Family {
             }
             "node" if first == Some("--test") => Self::NodeTest,
             "rg" => Self::Rg,
+            "go" | "dotnet" | "python" | "python3" | "ruff" | "mypy" | "npm" | "pnpm" | "yarn"
+            | "bun" | "deno" => {
+                let mut words = vec![name];
+                for arg in args {
+                    let Some(word) = arg.to_str() else {
+                        return Self::Generic;
+                    };
+                    words.push(word);
+                }
+                if super::developer::developer_log(&words) {
+                    Self::Developer
+                } else {
+                    Self::Generic
+                }
+            }
             _ => Self::Generic,
         }
     }
@@ -225,6 +249,9 @@ impl Family {
     pub(super) fn can_filter(self, argv: &[OsString], terminal: bool) -> bool {
         if self == Self::Generic {
             return false;
+        }
+        if self == Self::Developer {
+            return true;
         }
         if matches!(self, Self::GitDiff | Self::GitLog)
             && terminal
@@ -240,40 +267,47 @@ impl Family {
                 return true;
             }
             match self {
-                Self::CargoTest | Self::CargoBuild => matches!(
-                    arg,
-                    "--locked"
-                        | "--offline"
-                        | "--frozen"
-                        | "--release"
-                        | "--workspace"
-                        | "--all"
-                        | "--all-features"
-                        | "--all-targets"
-                        | "--no-default-features"
-                        | "--lib"
-                        | "--bins"
-                        | "--tests"
-                        | "--examples"
-                        | "--benches"
-                        | "--doc"
-                        | "-p"
-                        | "--package"
-                        | "--manifest-path"
-                        | "--bin"
-                        | "--test"
-                        | "--features"
-                        | "--no-run"
-                        | "--no-fail-fast"
-                        | "--"
-                        | "--nocapture"
-                        | "--show-output"
-                        | "-D"
-                        | "-W"
-                        | "-A"
-                        | "--quiet"
-                        | "-q"
-                ),
+                Self::CargoTest | Self::CargoBuild => {
+                    matches!(
+                        arg,
+                        "--locked"
+                            | "--offline"
+                            | "--frozen"
+                            | "--release"
+                            | "--workspace"
+                            | "--all"
+                            | "--all-features"
+                            | "--all-targets"
+                            | "--no-default-features"
+                            | "--lib"
+                            | "--bins"
+                            | "--tests"
+                            | "--examples"
+                            | "--benches"
+                            | "--doc"
+                            | "-p"
+                            | "--package"
+                            | "--manifest-path"
+                            | "--bin"
+                            | "--test"
+                            | "--features"
+                            | "--no-run"
+                            | "--no-fail-fast"
+                            | "--jobs"
+                            | "-j"
+                            | "--exact"
+                            | "--"
+                            | "--nocapture"
+                            | "--show-output"
+                            | "-D"
+                            | "-W"
+                            | "-A"
+                            | "--quiet"
+                            | "-q"
+                    ) || arg
+                        .strip_prefix("--test-threads=")
+                        .is_some_and(|value| value.parse::<u16>().is_ok())
+                }
                 Self::GitStatus | Self::GitDiff | Self::GitLog => matches!(
                     arg,
                     "--no-pager"
@@ -282,6 +316,9 @@ impl Family {
                         | "--no-color"
                         | "--no-ext-diff"
                         | "--no-renames"
+                        | "--oneline"
+                        | "--no-merges"
+                        | "--stat"
                         | "--all"
                         | "-n"
                         | "--"
@@ -302,6 +339,7 @@ impl Family {
                         | "--line-number"
                         | "--ignore-case"
                         | "--fixed-strings"
+                        | "--no-pager"
                         | "--"
                 ),
                 _ => false,
@@ -346,6 +384,12 @@ impl Family {
 
     fn routine(self, line: &str) -> bool {
         match self {
+            Self::Developer => {
+                line.starts_with("--- PASS: ") && line.ends_with("s)")
+                    || line.starts_with("(pass) ") && line.ends_with("ms]")
+                    || line.starts_with("test") && line.contains(" (") && line.ends_with(") ... ok")
+                    || line.starts_with("Passed ") && line.ends_with(" ms]")
+            }
             Self::CargoTest | Self::CargoBuild => {
                 let mut words = line.split_ascii_whitespace();
                 matches!(

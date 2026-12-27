@@ -1,7 +1,8 @@
+mod lifecycle;
+mod live;
 pub(crate) mod settings;
 pub(crate) mod usage;
 mod watch;
-mod lifecycle;
 pub(crate) use lifecycle::prune;
 pub(crate) use watch::{Watch, WatchPool};
 
@@ -22,7 +23,7 @@ use std::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const MAX_FILE: u64 = 2 * 1024 * 1024;
@@ -85,12 +86,14 @@ struct Client<'a> {
     settings: Settings,
     agent: ureq::Agent,
     cancel: Option<&'a AtomicBool>,
+    deadline: Option<Instant>,
 }
 
 #[derive(Debug)]
 struct HttpStatus {
     status: u16,
     invalid_base_snapshot: bool,
+    invalid_snapshot: bool,
 }
 
 impl std::fmt::Display for HttpStatus {
@@ -104,23 +107,30 @@ impl std::error::Error for HttpStatus {}
 impl HttpStatus {
     fn from_response(status: u16, response: ureq::Response) -> Self {
         let mut bytes = Vec::new();
-        let invalid_base_snapshot = status == 400
+        let code = if status == 400
             && response
                 .into_reader()
                 .take(16_385)
                 .read_to_end(&mut bytes)
                 .is_ok()
             && bytes.len() <= 16_384
-            && serde_json::from_slice::<Value>(&bytes).is_ok_and(|body| {
-                body["error"]
-                    .as_str()
-                    .or_else(|| body["error"]["code"].as_str())
-                    .or_else(|| body["code"].as_str())
-                    == Some("invalid_base_snapshot")
-            });
+        {
+            serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|body| {
+                    body["error"]
+                        .as_str()
+                        .or_else(|| body["error"]["code"].as_str())
+                        .or_else(|| body["code"].as_str())
+                        .map(str::to_owned)
+                })
+        } else {
+            None
+        };
         Self {
             status,
-            invalid_base_snapshot,
+            invalid_base_snapshot: code.as_deref() == Some("invalid_base_snapshot"),
+            invalid_snapshot: code.as_deref() == Some("invalid_snapshot"),
         }
     }
 }
@@ -145,6 +155,7 @@ impl<'a> Client<'a> {
             settings,
             agent,
             cancel,
+            deadline: None,
         })
     }
 
@@ -160,6 +171,12 @@ impl<'a> Client<'a> {
             .agent
             .request(method, &format!("{}{route}", self.settings.url))
             .set("Authorization", &format!("Bearer {}", self.settings.key));
+        if let Some(deadline) = self.deadline {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .context("Search budget exhausted")?;
+            request = request.timeout(left.min(Duration::from_millis(self.settings.timeout_ms)));
+        }
         let response = if let Some(body) = body {
             let mut bytes = serde_json::to_vec(body)?;
             if gzip {
@@ -185,7 +202,9 @@ impl<'a> Client<'a> {
             (200..300).contains(&response.status()),
             "Remote context rejected redirect"
         );
-        if response.status() == 204 { return Ok(Value::Null); }
+        if response.status() == 204 {
+            return Ok(Value::Null);
+        }
         let mut bytes = Vec::new();
         response
             .into_reader()
@@ -209,8 +228,17 @@ struct State {
     #[serde(default)]
     volume: Option<lifecycle::Volume>,
     snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<PendingUpload>,
     files: BTreeMap<String, FileState>,
     sessions: BTreeMap<String, mem::SyncCursor>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingUpload {
+    manifest: String,
+    snapshot: String,
+    missing: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -283,6 +311,8 @@ fn scan(
     settings: &Settings,
     old: &BTreeMap<String, FileState>,
     cancel: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+    mut gaps: Option<&mut usize>,
 ) -> Result<BTreeMap<String, FileState>> {
     let secret_files = settings::secret_files(root);
     let mut ignores = ignore::gitignore::GitignoreBuilder::new(root);
@@ -303,9 +333,23 @@ fn scan(
         )
     });
     let mut files = BTreeMap::new();
+    let dirty = watch::Changes::at(root);
     for entry in builder.build() {
         check_cancel(cancel)?;
-        let entry = entry?;
+        ensure!(
+            deadline.is_none_or(|until| Instant::now() < until),
+            "Search scan budget exhausted"
+        );
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                if let Some(count) = gaps.as_mut() {
+                    **count += 1;
+                    continue;
+                }
+                return Err(error.into());
+            }
+        };
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
@@ -324,38 +368,53 @@ fn scan(
         {
             continue;
         }
-        let real = safe_file(root, &path).with_context(|| format!("Cannot scan {path}"))?;
-        if secret_files.contains(&real) {
-            continue;
-        }
-        let meta = fs::metadata(&real)?;
-        if meta.len() > MAX_FILE {
-            continue;
-        }
-        let modified = meta
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        if let Some(previous) = old
-            .get(&path)
-            .filter(|previous| previous.modified == modified && previous.size == meta.len())
-        {
-            files.insert(path, previous.clone());
-            continue;
-        }
-        let bytes = bounded_read(&real)?;
-        if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
-            continue;
-        }
-        files.insert(
-            path,
-            FileState {
+        let inspect = || -> Result<Option<FileState>> {
+            let real = safe_file(root, &path).with_context(|| format!("Cannot scan {path}"))?;
+            if secret_files.contains(&real) {
+                return Ok(None);
+            }
+            let meta = fs::metadata(&real)?;
+            if meta.len() > MAX_FILE {
+                return Ok(None);
+            }
+            let timestamp = meta.modified()?;
+            let modified = timestamp
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            if !dirty.affects(&real)
+                && timestamp
+                    .elapsed()
+                    .is_ok_and(|age| age > Duration::from_secs(30))
+                && let Some(previous) = old
+                    .get(&path)
+                    .filter(|previous| previous.modified == modified && previous.size == meta.len())
+            {
+                return Ok(Some(previous.clone()));
+            }
+            let bytes = bounded_read(&real)?;
+            if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+                return Ok(None);
+            }
+            Ok(Some(FileState {
                 modified,
                 size: bytes.len() as u64,
                 hash: hash(&bytes),
-            },
-        );
+            }))
+        };
+        match inspect() {
+            Ok(Some(file)) => {
+                files.insert(path, file);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(count) = gaps.as_mut() {
+                    **count += 1;
+                } else {
+                    return Err(error);
+                }
+            }
+        }
     }
     Ok(files)
 }
@@ -382,6 +441,16 @@ pub(crate) fn sync_cancellable(
     code_only: bool,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Value> {
+    sync_until(root, mem_only, code_only, cancelled, None)
+}
+
+fn sync_until(
+    root: &Path,
+    mem_only: bool,
+    code_only: bool,
+    cancelled: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> Result<Value> {
     let check_cancel = || -> Result<()> {
         ensure!(
             !cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)),
@@ -395,7 +464,8 @@ pub(crate) fn sync_cancellable(
     let _guard = lock
         .try_lock()
         .map_err(|_| anyhow::anyhow!("Remote context sync already in progress"))?;
-    let client = Client::cancellable(&root, cancelled)?;
+    let mut client = Client::cancellable(&root, cancelled)?;
+    client.deadline = deadline;
     let cache = state_path(&root, &key, &client)?;
     let mut state = load_state(&cache);
     state.root_path = Some(paths::display(&root));
@@ -404,7 +474,15 @@ pub(crate) fn sync_cancellable(
     let metadata = serde_json::to_value(&identity)?;
     let mut report = json!({"workspaceKey": key});
     if !mem_only {
-        let files = scan(&root, &client.settings, &state.files, cancelled)?;
+        let dirty = watch::Changes::at(&root);
+        let files = scan(
+            &root,
+            &client.settings,
+            &state.files,
+            cancelled,
+            deadline,
+            None,
+        )?;
         let manifest: Vec<_> = files
             .iter()
             .map(|(path, file)| json!({"path": path, "blobHash": file.hash, "size": file.size}))
@@ -414,21 +492,32 @@ pub(crate) fn sync_cancellable(
             "workspaceKey": key, "displayName": root.file_name().unwrap_or_default().to_string_lossy(),
             "rootPath": paths::display(&root), "baseSnapshotId": state.snapshot, "files": manifest
         });
-        diff.as_object_mut().unwrap().extend(metadata.as_object().unwrap().clone());
-        let response = match client.request("POST", "/v1/sync/diff", Some(&diff), false) {
-            Err(error)
-                if state.snapshot.is_some()
-                    && error
-                        .downcast_ref::<HttpStatus>()
-                        .is_some_and(|error| error.invalid_base_snapshot) =>
-            {
-                state.snapshot = None;
-                save_state(&cache, &state).context("Cannot clear stale snapshot state")?;
-                diff["baseSnapshotId"] = Value::Null;
-                check_cancel()?;
-                client.request("POST", "/v1/sync/diff", Some(&diff), false)?
+        diff.as_object_mut()
+            .unwrap()
+            .extend(metadata.as_object().unwrap().clone());
+        let manifest_hash = hash(&serde_json::to_vec(&diff)?);
+        let pending = state
+            .pending
+            .take()
+            .filter(|saved| saved.manifest == manifest_hash && !saved.missing.is_empty());
+        let response = if let Some(saved) = pending {
+            json!({"snapshotId":saved.snapshot,"missingBlobs":saved.missing,"resumed":true})
+        } else {
+            match client.request("POST", "/v1/sync/diff", Some(&diff), false) {
+                Err(error)
+                    if state.snapshot.is_some()
+                        && error
+                            .downcast_ref::<HttpStatus>()
+                            .is_some_and(|error| error.invalid_base_snapshot) =>
+                {
+                    state.snapshot = None;
+                    save_state(&cache, &state).context("Cannot clear stale snapshot state")?;
+                    diff["baseSnapshotId"] = Value::Null;
+                    check_cancel()?;
+                    client.request("POST", "/v1/sync/diff", Some(&diff), false)?
+                }
+                response => response?,
             }
-            response => response?,
         };
         let snapshot = response["snapshotId"]
             .as_str()
@@ -438,13 +527,23 @@ pub(crate) fn sync_cancellable(
             .context("Missing missingBlobs")?;
         let mut blobs = Vec::new();
         let mut batch_size = 0;
-        for missing in missing {
+        let paths_by_hash = files
+            .iter()
+            .map(|(path, file)| (file.hash.as_str(), path))
+            .collect::<HashMap<_, _>>();
+        let hashes = missing
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|hash| paths_by_hash.contains_key(hash))
+                    .context("Server requested unknown blob")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut acknowledged = 0;
+        for (index, wanted) in hashes.iter().copied().enumerate() {
             check_cancel()?;
-            let wanted = missing.as_str().context("Invalid missing blob hash")?;
-            let (path, _) = files
-                .iter()
-                .find(|(_, file)| file.hash == wanted)
-                .context("Server requested unknown blob")?;
+            let path = paths_by_hash[wanted];
             let bytes = bounded_read(&safe_file(&root, path)?)?;
             ensure!(
                 hash(&bytes) == wanted,
@@ -452,30 +551,53 @@ pub(crate) fn sync_cancellable(
             );
             batch_size += bytes.len();
             blobs.push(json!({"blobHash": wanted, "contentBase64": STANDARD.encode(bytes)}));
-            if batch_size >= 4 * 1024 * 1024 {
-                client.request(
+            if batch_size >= 4 * 1024 * 1024 || index + 1 == hashes.len() {
+                let uploaded = client.request(
                     "POST",
                     "/v1/sync/blobs",
                     Some(&json!({"snapshotId": snapshot, "blobs": blobs})),
                     true,
-                )?;
+                );
+                match uploaded {
+                    Ok(result) => {
+                        if index + 1 == hashes.len() && result["snapshotReady"] == false {
+                            save_state(&cache, &state)?;
+                            bail!(
+                                "Snapshot still awaiting blobs; retained previous search baseline"
+                            );
+                        }
+                        acknowledged = index + 1;
+                    }
+                    Err(error) => {
+                        check_cancel()?;
+                        if live::recoverable(&error)
+                            && !error
+                                .downcast_ref::<HttpStatus>()
+                                .is_some_and(|status| status.status == 404)
+                        {
+                            state.pending = Some(PendingUpload {
+                                manifest: manifest_hash,
+                                snapshot: snapshot.to_owned(),
+                                missing: hashes[acknowledged..]
+                                    .iter()
+                                    .map(|hash| (*hash).to_owned())
+                                    .collect(),
+                            });
+                        }
+                        save_state(&cache, &state)?;
+                        return Err(error);
+                    }
+                }
                 blobs.clear();
                 batch_size = 0;
             }
-        }
-        if !blobs.is_empty() {
-            client.request(
-                "POST",
-                "/v1/sync/blobs",
-                Some(&json!({"snapshotId": snapshot, "blobs": blobs})),
-                true,
-            )?;
         }
         check_cancel()?;
         state.snapshot = Some(snapshot.to_owned());
         state.files = files;
         report["code"] = response;
         save_state(&cache, &state).context("Cannot persist code sync state")?;
+        dirty.acknowledge(&root);
     }
     if !code_only && client.settings.sync_mem != SyncMem::Off {
         check_cancel()?;
@@ -503,13 +625,11 @@ pub(crate) fn sync_cancellable(
                     "displayName": root.file_name().unwrap_or_default().to_string_lossy(),
                     "rootPath": paths::display(&root), "sessions": [batch]
                 });
-                memory.as_object_mut().unwrap().extend(metadata.as_object().unwrap().clone());
-                let response = client.request(
-                    "POST",
-                    "/v1/sync/mem",
-                    Some(&memory),
-                    true,
-                )?;
+                memory
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(metadata.as_object().unwrap().clone());
+                let response = client.request("POST", "/v1/sync/mem", Some(&memory), true)?;
                 let count = response["acceptedTurns"]
                     .as_u64()
                     .context("Missing acceptedTurns")?;
@@ -526,7 +646,9 @@ pub(crate) fn sync_cancellable(
         state.sessions = cursors;
         save_state(&cache, &state)?;
     }
-    lifecycle::auto_prune(&root, &key, &client, &identity, &mut report);
+    if deadline.is_none() {
+        lifecycle::auto_prune(&root, &key, &client, &identity, &mut report);
+    }
     Ok(report)
 }
 
@@ -571,6 +693,7 @@ pub(crate) struct Search<'a> {
     pub max_chars: Option<usize>,
     pub paths: &'a [String],
     pub lexical: bool,
+    pub deep: bool,
     pub catch_up: bool,
 }
 
@@ -588,11 +711,26 @@ pub(crate) fn search_cancellable(
     request: Search<'_>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Value> {
-    let client = Client::cancellable(root, cancel)?;
+    ensure!(
+        !(request.lexical && request.deep),
+        "deep and lexical cannot be combined"
+    );
+    let started = Instant::now();
+    let mut client = Client::cancellable(root, cancel)?;
     let selection = options.resolve(root)?;
     let mut targets = Vec::new();
     let mut local = BTreeMap::new();
     let mut warnings = Vec::new();
+    let code = request.scope == "code";
+    let mut views = BTreeMap::new();
+    let mut refresh = Vec::new();
+    let mut filters = globset::GlobSetBuilder::new();
+    for pattern in request.paths {
+        filters.add(globset::Glob::new(pattern)?);
+    }
+    let filters = filters.build()?;
+    let sync_deadline = started + Duration::from_millis(400);
+    let mut sync_ms = 0;
     for target in &selection.targets {
         check_cancel(cancel)?;
         let (root, key) = workspace(&target.root)?;
@@ -602,35 +740,140 @@ pub(crate) fn search_cancellable(
                 && target_client.settings.key == client.settings.key,
             "Linked repositories must use the same context endpoint and key"
         );
-        if request.catch_up
-            && let Err(error) = sync_cancellable(
-                &root,
-                request.scope == "mem",
-                request.scope == "code",
-                cancel,
-            )
-        {
-            warnings.push(error.to_string());
+        let cache = state_path(&root, &key, &client)?;
+        let state = load_state(&cache);
+        let mut snapshot = state.snapshot.clone();
+        if request.catch_up {
+            if code && state.snapshot.is_some() {
+                refresh.push(root.clone());
+            } else {
+                let before = Instant::now();
+                if let Err(error) =
+                    sync_until(&root, !code, code, cancel, code.then_some(sync_deadline))
+                {
+                    warnings.push(error.to_string());
+                }
+                sync_ms += before.elapsed().as_millis();
+                snapshot = load_state(&cache).snapshot;
+            }
         }
-        let state = load_state(&state_path(&root, &key, &client)?);
-        targets.push(json!({"workspaceKey": key, "snapshotId": state.snapshot}));
+        targets.push(json!({"workspaceKey": key, "snapshotId": snapshot}));
+        if code {
+            views.insert(key.clone(), live::View::new(target_client.settings, state));
+        }
         local.insert(key, root);
     }
-    let response = client.request("POST", "/v1/retrieve", Some(&json!({
+    let mut payload = json!({
         "targets": targets, "query": request.query, "scope": request.scope, "maxResults": request.limit,
-        "pathGlobs": (!request.paths.is_empty()).then_some(request.paths), "mode": if request.lexical { "lexical" } else { "auto" }
-    })), false)?;
+        "pathGlobs": (!request.paths.is_empty()).then_some(request.paths), "mode": if request.lexical { "lexical" } else if request.deep {"deep"} else { "auto" }
+    });
+    if code && !request.deep {
+        client.deadline = Some(started + Duration::from_millis(2400));
+    }
+    let remote = std::thread::scope(|scope| -> Result<_> {
+        let retrieve = scope.spawn(|| {
+            let result = client.request("POST", "/v1/retrieve", Some(&payload), false);
+            if code
+                && result.as_ref().is_err_and(|error| {
+                    error
+                        .downcast_ref::<HttpStatus>()
+                        .is_some_and(|status| status.invalid_snapshot)
+                })
+                && let Some(targets) = payload["targets"].as_array_mut()
+                && targets
+                    .iter()
+                    .any(|target| target["snapshotId"].is_string())
+            {
+                for target in targets {
+                    target["snapshotId"] = Value::Null;
+                }
+                let mut retry = client.request("POST", "/v1/retrieve", Some(&payload), false)?;
+                ensure!(retry.is_object(), "Invalid remote search response");
+                retry["snapshotRebased"] = json!(true);
+                return Ok(retry);
+            }
+            result
+        });
+        let before = Instant::now();
+        let catch_up = scope.spawn(move || {
+            let errors = refresh
+                .iter()
+                .filter_map(|target| {
+                    sync_until(target, false, true, cancel, Some(sync_deadline))
+                        .err()
+                        .map(|error| error.to_string())
+                })
+                .collect::<Vec<_>>();
+            (errors, before.elapsed().as_millis())
+        });
+        for (key, view) in &mut views {
+            if let Err(error) = view.prepare(&local[key], &filters, cancel) {
+                warnings.push(format!("Worktree coverage incomplete: {error}"));
+            }
+        }
+        let (errors, elapsed) = catch_up
+            .join()
+            .map_err(|_| anyhow::anyhow!("Sync worker failed"))?;
+        warnings.extend(errors);
+        sync_ms += elapsed;
+        retrieve
+            .join()
+            .map_err(|_| anyhow::anyhow!("Retrieval worker failed"))
+    })?;
+    check_cancel(cancel)?;
+    let response = match remote {
+        Ok(value) => value,
+        Err(error) if code && live::recoverable(&error) => {
+            warnings.push(format!(
+                "Remote search unavailable; local results only: {error}"
+            ));
+            json!({"hits":[],"mode":"local","availability":"partial","freshness":"unknown","degradedReason":"remote_unavailable"})
+        }
+        Err(error) => return Err(error),
+    };
+    let hydrate_started = Instant::now();
     let max_chars = request.max_chars.unwrap_or(client.settings.max_chars);
     let mut remaining = max_chars;
     let mut hits = Vec::new();
-    for pointer in response["hits"]
+    let mut pointers = response["hits"]
         .as_array()
         .context("Missing retrieve hits")?
-        .iter()
-        .take(request.limit)
-    {
+        .clone();
+    if code {
+        let mut current = Vec::new();
+        for (key, view) in &views {
+            let root = &local[key];
+            let missing = response["missingTargets"]
+                .as_array()
+                .is_some_and(|targets| targets.iter().any(|target| target.as_str() == Some(key)));
+            let full = response["mode"] == "local"
+                || response["availability"] == "no_snapshot"
+                || response["snapshotRebased"] == true
+                || missing;
+            current.extend(view.matches(root, key, &request, full, cancel, &mut warnings)?);
+        }
+        current.sort_by_key(|hit| std::cmp::Reverse(hit["score"].as_u64().unwrap_or_default()));
+        let mut priority = Vec::new();
+        for pointer in current {
+            let same_file = pointers.iter().any(|remote| {
+                remote["path"] == pointer["path"]
+                    && (remote["workspaceKey"] == pointer["workspaceKey"] || local.len() == 1)
+                    && (remote["blobHash"] == pointer["blobHash"]
+                        || remote["symbol"].as_str() == Some(request.query.trim()))
+            });
+            if !same_file && pointer["score"].as_u64().unwrap_or_default() >= 60 {
+                priority.push(pointer);
+            } else {
+                pointers.push(pointer);
+            }
+        }
+        priority.append(&mut pointers);
+        pointers = priority;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for pointer in &pointers {
         check_cancel(cancel)?;
-        if remaining == 0 {
+        if remaining == 0 || hits.len() >= request.limit {
             break;
         }
         let key = pointer["workspaceKey"]
@@ -640,9 +883,16 @@ pub(crate) fn search_cancellable(
         let root = local
             .get(key)
             .context("Hit belongs to an unrequested workspace")?;
-        let hydrated = hydrate(root, pointer, request.scope, remaining);
+        let hydrated = if code {
+            views[key].hydrate_current(root, pointer, &request, remaining)
+        } else {
+            hydrate(root, pointer, request.scope, remaining)
+        };
         match hydrated {
             Ok(mut hit) => {
+                if code && !seen.insert((key, hit["path"].to_string(), hit["startLine"].as_u64())) {
+                    continue;
+                }
                 let text = hit["text"]
                     .as_str()
                     .unwrap_or_default()
@@ -659,6 +909,26 @@ pub(crate) fn search_cancellable(
     let mut output = json!({"mode": response["mode"], "degradedReason": response["degradedReason"],
         "freshness": response["freshness"], "indexingPending": response["indexingPending"], "hits": hits,
         "warnings": warnings, "truncated": remaining == 0});
+    for field in [
+        "availability",
+        "searchable",
+        "semanticCoverage",
+        "jobs",
+        "missingTargets",
+        "snapshots",
+        "snapshotRebased",
+    ] {
+        if let Some(value) = response.get(field) {
+            output[field] = value.clone();
+        }
+    }
+    if code {
+        if response["mode"] == "local" || response["availability"] == "no_snapshot" {
+            output["searchable"] = json!(true);
+            output["availability"] = json!("partial");
+        }
+        output["clientTimingsMs"] = json!({"syncMs":sync_ms,"hydrateMs":hydrate_started.elapsed().as_millis(),"totalMs":started.elapsed().as_millis()});
+    }
     if let Some(timings) = response.get("timingsMs") {
         output["timingsMs"] = timings.clone();
     }
@@ -678,7 +948,12 @@ fn fit_budget(output: &mut Value, budget: usize) -> Result<()> {
         }
         output["truncated"] = json!(true);
         let excess = length - budget;
-        if let Some(hit) = output["hits"]
+        if let Some(field) = ["snapshots", "jobs", "clientTimingsMs"]
+            .into_iter()
+            .find(|field| output.get(*field).is_some())
+        {
+            output.as_object_mut().unwrap().remove(field);
+        } else if let Some(hit) = output["hits"]
             .as_array_mut()
             .and_then(|hits| hits.last_mut())
         {
@@ -698,6 +973,8 @@ fn fit_budget(output: &mut Value, budget: usize) -> Result<()> {
             .is_some_and(|warnings| !warnings.is_empty())
         {
             output["warnings"] = json!([]);
+        } else if output.get("missingTargets").is_some() {
+            output.as_object_mut().unwrap().remove("missingTargets");
         } else {
             bail!("maxChars is too small for remote context response metadata");
         }

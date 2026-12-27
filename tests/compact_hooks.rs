@@ -15,6 +15,10 @@ const COMPACT: &str = "keel hook emit --host claude --compact";
 const INSTALL: &[&str] = &["hook", "install", "--host", "claude", "--compact"];
 const STATUS: &[&str] = &["hook", "status", "--host", "claude", "--compact"];
 const REMOVE: &[&str] = &["hook", "uninstall", "--host", "claude", "--compact"];
+const CODEX: &str = ".codex/hooks.json";
+const CODEX_INSTALL: &[&str] = &["hook", "install", "--host", "codex", "--compact"];
+const CODEX_STATUS: &[&str] = &["hook", "status", "--host", "codex", "--compact"];
+const CODEX_REMOVE: &[&str] = &["hook", "uninstall", "--host", "codex", "--compact"];
 
 struct Fixture {
     temp: TempDir,
@@ -90,6 +94,18 @@ impl Fixture {
 
     fn dispatch(&self, payload: Value) -> Value {
         wire(self.command(), "claude", payload.to_string().as_bytes())
+    }
+
+    fn codex_request(&self, command: &str) -> Value {
+        json!({
+            "hook_event_name":"PreToolUse", "tool_name":"Bash", "tool_input":{"command":command},
+            "cwd":self.project, "session_id":"synthetic", "turn_id":"turn", "tool_use_id":"call",
+            "model":"fixture", "transcript_path":null, "permission_mode":"default"
+        })
+    }
+
+    fn codex(&self, request: Value) -> Value {
+        wire(self.command(), "codex", request.to_string().as_bytes())
     }
 
     fn settings(&self) -> Value {
@@ -180,6 +196,7 @@ fn claude_proposes_exact_argv_and_preserves_supported_input_without_execution_or
 #[test]
 fn shell_syntax_wrappers_privilege_and_machine_or_interactive_commands_pass_through() {
     let fixture = Fixture::marked();
+    fixture.ok(CODEX_INSTALL);
     for original in [
         "",
         "git",
@@ -249,6 +266,14 @@ fn shell_syntax_wrappers_privilege_and_machine_or_interactive_commands_pass_thro
             json!({}),
             "{original:?}"
         );
+        if !matches!(original, "git diff" | "git log") && (cfg!(windows) || original != "npm test")
+        {
+            assert_eq!(
+                fixture.codex(fixture.codex_request(original)),
+                json!({}),
+                "{original:?}"
+            );
+        }
     }
 }
 
@@ -336,7 +361,7 @@ fn an_incomplete_unclosed_pipe_never_blocks_the_host() {
 fn unsupported_hosts_never_install_or_make_permission_decisions() {
     let fixture = Fixture::marked();
     let before = fixture.snapshot();
-    for host in ["all", "gemini", "cursor", "codex"] {
+    for host in ["all", "gemini", "cursor"] {
         for action in ["install", "uninstall"] {
             let error = fixture.fail(&["hook", action, "--host", host, "--compact"]);
             assert!(
@@ -345,17 +370,224 @@ fn unsupported_hosts_never_install_or_make_permission_decisions() {
             );
         }
     }
-    let reason = fixture.fail(&["hook", "status", "--host", "codex", "--compact"]);
-    assert!(reason.contains("permissionDecision=allow"));
-    for name in ["Bash", "PowerShell"] {
-        let mut request = payload("git status");
-        request["tool_name"] = json!(name);
+    assert_eq!(before, fixture.snapshot());
+}
+
+#[test]
+fn codex_requires_a_separate_registration_and_only_pairs_allow_with_an_exact_rewrite() {
+    let fixture = Fixture::new();
+    fixture.ok(&["init"]);
+    fixture.ok(&["update"]);
+    let path = fixture.project.join(CODEX);
+    assert!(!path.exists());
+    let foreign = json!({"hooks":{
+        "PreToolUse":[{"hooks":[{"type":"command","command":"existing-audit"}]}],
+        "PermissionRequest":[{"hooks":[{"type":"command","command":"existing-review"}]}]
+    }});
+    put(&path, foreign.to_string());
+    fixture.ok(&["hook", "install", "--target", "all"]);
+    let original = fs::read(&path).unwrap();
+    let request = fixture.codex_request("git status");
+    assert_eq!(fixture.codex(request.clone()), json!({}));
+    let before = fixture.snapshot();
+    let preview = fixture.ok(&[CODEX_INSTALL, &["--dry-run"]].concat());
+    assert_eq!(preview["updated"], json!([CODEX]));
+    assert_eq!(preview["targets"][0]["installed"], false);
+    assert_eq!(before, fixture.snapshot());
+    fixture.ok(CODEX_INSTALL);
+    assert_eq!(fixture.ok(CODEX_INSTALL)["skipped"], json!([CODEX]));
+    assert_eq!(fixture.ok(CODEX_STATUS)["targets"][0]["installed"], true);
+    let settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        settings["hooks"]["PreToolUse"][1],
+        json!({"matcher":"^Bash$","hooks":[{"type":"command","command":"keel hook emit --host codex --compact"}]})
+    );
+    assert_eq!(
+        settings["hooks"]["PermissionRequest"],
+        foreign["hooks"]["PermissionRequest"]
+    );
+    assert_eq!(
+        fixture.ok(&["doctor"])["hooks"].as_array().unwrap().len(),
+        5
+    );
+    let before = fixture.snapshot();
+    for original in [
+        "git status",
+        "cargo test",
+        "cargo test --locked",
+        "cargo build --workspace",
+        "cargo check --all-targets",
+    ] {
+        let mut input = fixture.codex_request(original);
+        let expected = json!({"hookSpecificOutput":{
+            "hookEventName":"PreToolUse","permissionDecision":"allow",
+            "updatedInput":{"command":format!("keel run --compact -- {original}")}
+        }});
+        assert_eq!(fixture.codex(input.clone()), expected);
+        input["permission_mode"] = json!("bypassPermissions");
+        input["agent_id"] = json!("fixture");
+        input["transcript_path"] = json!("not-read");
+        input["tool_target_is_remote"] = json!(false);
+        assert_eq!(fixture.codex(input), expected);
+    }
+    fixture.ok(&[CODEX_REMOVE, &["--dry-run"]].concat());
+    assert_eq!(before, fixture.snapshot());
+    fixture.ok(CODEX_REMOVE);
+    assert_eq!(fixture.codex(request), json!({}));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    fixture.ok(CODEX_INSTALL);
+    fixture.ok(&["hook", "uninstall", "--host", "all"]);
+    assert_eq!(fixture.ok(CODEX_STATUS)["targets"][0]["installed"], true);
+    fixture.ok(CODEX_REMOVE);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+        foreign
+    );
+}
+
+#[test]
+fn codex_developer_commands_are_parsed_not_prefix_matched() {
+    let fixture = Fixture::marked();
+    fixture.ok(CODEX_INSTALL);
+    for command in [
+        "git diff",
+        "git --no-pager diff --cached -- src/lib.rs",
+        "git log -n 12",
+        "git show HEAD",
+        "git grep -n needle src",
+        "cargo test --locked -p crate_name --test api -- --test-threads=1",
+        "cargo clippy --all-targets --all-features -- -D warnings",
+        "cargo check --workspace -j 2",
+        "cargo fmt --all --check",
+        "pytest -q tests/test_api.py::test_ok",
+        "python3 -m pytest -vv -k token",
+        "python -m unittest discover -v",
+        "node --test npm/test.mjs",
+        "rg -n \"needle\" src",
+        "rg -n 'read|write' -g '*.rs' src",
+        "rg -F -n 搜索 src",
+        "go test -v ./...",
+        "go build ./...",
+        "bun test",
+        "deno test",
+        "go vet ./...",
+        "dotnet build App.sln --no-restore",
+        "dotnet test -c Release --no-build",
+        "ruff check src",
+        "mypy src",
+        #[cfg(not(windows))]
+        "npm run build",
+    ] {
+        let reply = fixture.codex(fixture.codex_request(command));
         assert_eq!(
-            wire(fixture.command(), "codex", request.to_string().as_bytes()),
+            reply["hookSpecificOutput"]["updatedInput"]["command"],
+            format!("keel run --compact -- {command}")
+        );
+        assert_eq!(fixture.dispatch(payload(command)), json!({}));
+    }
+    for command in [
+        "git diff --output=bad",
+        "git log --exec=x",
+        "git grep -n --open-files-in-pager needle",
+        "cargo test --config other.toml",
+        "cargo check -p ../other",
+        "cargo fmt --all",
+        "cargo test -- --json",
+        "pytest -p plugin",
+        "node --test --watch",
+        "rg --pre other needle",
+        "rg -n \"$(whoami)\" src",
+        "go test -exec other",
+        "dotnet build @args",
+        "ruff check --fix src",
+        "npm run deploy",
+        "go test ./...;whoami",
+    ] {
+        assert_eq!(
+            fixture.codex(fixture.codex_request(command)),
+            json!({}),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn codex_never_answers_approval_requests_or_ambiguous_inputs() {
+    let fixture = Fixture::marked();
+    fixture.ok(CODEX_INSTALL);
+    let before = fixture.snapshot();
+    let original = fixture.codex_request("git status");
+    for (field, value) in [
+        ("hook_event_name", json!("PermissionRequest")),
+        ("hook_event_name", json!("PostToolUse")),
+        ("tool_name", json!("PowerShell")),
+        ("tool_name", json!("apply_patch")),
+        ("tool_name", json!("mcp__demo__Bash")),
+        ("tool_target_is_remote", json!(true)),
+        ("review_only", json!(true)),
+        ("permission_mode", json!("plan")),
+        ("permissionDecision", json!("allow")),
+        ("cwd", json!(fixture.home)),
+        ("turn_id", Value::Null),
+        (
+            "tool_input",
+            json!({"command":"git status","sandbox_permissions":"require_escalated"}),
+        ),
+        ("tool_input", json!({"command":"git status","timeout":100})),
+        ("tool_input", json!({"command":["git","status"]})),
+    ] {
+        let mut request = original.clone();
+        request[field] = value;
+        assert_eq!(fixture.codex(request), json!({}), "{field}");
+    }
+    let duplicate = original
+        .to_string()
+        .replace("\"command\":", "\"command\":\"other\", \"command\":");
+    for bytes in [duplicate, format!("{original}{}", " ".repeat(65536))] {
+        assert_eq!(
+            wire(fixture.command(), "codex", bytes.as_bytes()),
             json!({})
         );
     }
     assert_eq!(before, fixture.snapshot());
+}
+
+#[test]
+fn codex_checks_both_scopes_rtk_and_redirected_settings_without_blocking_rollback() {
+    let fixture = Fixture::marked();
+    let global = [CODEX_INSTALL, &["--global"]].concat();
+    fixture.ok(&global);
+    let request = fixture.codex_request("git status");
+    assert_ne!(fixture.codex(request.clone()), json!({}));
+    assert!(fixture.fail(CODEX_INSTALL).contains("already installed"));
+    let path = fixture.project.join(CODEX);
+    put(&path, rtk("rtk rewrite").to_string());
+    let before = fixture.snapshot();
+    assert!(fixture.fail(&global).contains("RTK"));
+    assert_eq!(fixture.codex(request.clone()), json!({}));
+    assert_eq!(before, fixture.snapshot());
+    fixture.ok(&[CODEX_REMOVE, &["--global"]].concat());
+    assert!(!fixture.home.join(CODEX).exists());
+    put(&path, "{}");
+    let user = fixture.home.join(".codex/config.toml");
+    put(&user, "[[hooks.PreToolUse]]\ncommand = 'rtk rewrite'");
+    assert!(fixture.fail(CODEX_INSTALL).contains("RTK"));
+    put(&user, "");
+    fixture.ok(CODEX_INSTALL);
+    let before = fixture.snapshot();
+    for args in [CODEX_INSTALL, CODEX_REMOVE, &global] {
+        let result = fixture
+            .command()
+            .env("CODEX_HOME", fixture.project.join(".codex"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+    }
+    assert_eq!(before, fixture.snapshot());
+    put(&fixture.home.join(CODEX), "{");
+    assert_eq!(fixture.codex(request), json!({}));
+    fixture.ok(CODEX_REMOVE);
 }
 
 #[test]
@@ -394,10 +626,10 @@ fn reminders_and_compact_have_independent_reversible_lifecycles() {
     assert_eq!(targets[0]["installed"], true);
     assert_eq!(targets[0]["event"], "PreToolUse");
     assert_eq!(targets[0]["command"], COMPACT);
-    assert_eq!(
-        fixture.ok(&["hook", "status", "--compact"])["targets"],
-        *targets
-    );
+    let all = fixture.ok(&["hook", "status", "--compact"]);
+    assert_eq!(all["targets"][0], targets[0]);
+    assert_eq!(all["targets"][1]["host"], "codex");
+    assert_eq!(all["targets"][1]["installed"], false);
     assert_eq!(fixture.ok(INSTALL)["skipped"], json!([SETTINGS]));
     assert_eq!(
         fixture.ok(&["doctor"])["hooks"].as_array().unwrap().len(),
@@ -706,6 +938,9 @@ fn migration_preserves_compact_and_ablation_restores_exact_bytes_only_after_conf
     let fixture = Fixture::new();
     fs::create_dir(fixture.project.join(".git")).unwrap();
     fixture.ok(&["init"]);
+    fixture.ok(CODEX_INSTALL);
+    let codex = fixture.project.join(CODEX);
+    let codex_bytes = fs::read(&codex).unwrap();
     fixture.ok(INSTALL);
     fixture.ok(&["hook", "install", "--target", "claude"]);
     let mut settings = fixture.settings();
@@ -719,6 +954,7 @@ fn migration_preserves_compact_and_ablation_restores_exact_bytes_only_after_conf
     let state = fixture.home.join("state");
     let state = state.to_str().unwrap();
     fixture.ok(&["migrate", "cleanup", "--state-dir", state]);
+    assert_eq!(fs::read(&codex).unwrap(), codex_bytes);
     let cleaned = fixture.settings();
     assert_eq!(cleaned["hooks"]["Stop"], json!([{"command":"keep"}]));
     assert_eq!(
@@ -728,6 +964,7 @@ fn migration_preserves_compact_and_ablation_restores_exact_bytes_only_after_conf
     let original = format!("  {cleaned}\r\n");
     put(&path, &original);
     let report = fixture.ok(&["ablate", "--state-dir", state]);
+    assert!(!codex.exists());
     let backup = Path::new(report["snapshotDir"].as_str().unwrap())
         .join("files")
         .join(SETTINGS);
@@ -746,4 +983,5 @@ fn migration_preserves_compact_and_ablation_restores_exact_bytes_only_after_conf
     put(&path, stripped);
     fixture.ok(&["restore", "--state-dir", state]);
     assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+    assert_eq!(fs::read(&codex).unwrap(), codex_bytes);
 }

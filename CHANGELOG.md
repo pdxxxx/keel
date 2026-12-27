@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.5.0 - 2026-12-27
+
+- Search while indexing. CLI and MCP combine remote results with local edits, check moved symbols against current files, and drop deleted or excluded paths. Temporary outages return labeled local matches; authorization failures remain errors.
+- Use `--lexical --no-sync` for exact lookups without uploading, or `--deep` (MCP `deep: true`) to allow more model time on a compatible server. Interrupted uploads can resume for the same manifest.
+- Preview opt-in Codex command compression with `keel hook install --host codex --compact --dry-run`. Review the updated command and hook trust in Codex. Keel never answers `PermissionRequest` or changes trust settings.
+- Expand supported developer commands across Git, Cargo, Python, Node, Go, .NET, Bun, Deno and ripgrep. Windows package-manager scripts are not automatically wrapped. Eligible output is stored locally in plain text by default; set `KEEL_COMPACT_STORAGE=off` for sensitive commands.
+
 ## 4.4.0 - 2026-12-26
 
 - Summarize noisy command output with `keel run --compact -- …` or filter stdin with `keel compact --format …`. Use `--compact` or `--failures-only` with `keel verify`, or set `outputMode` on the `keel_verify` MCP tool.

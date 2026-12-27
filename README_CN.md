@@ -118,7 +118,15 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 
 宿主捕获输出供人阅读时，用 `keel run --compact -- cargo test --locked`；管道或需要原始输出时，用 `keel run --full -- cargo test --locked`。用 `keel output list` 查找已保存的 ID，再用 `keel output show <id>` 读取，无需重跑。Compact 默认在本地明文保存符合条件的输出，包含其中的敏感信息。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。显式执行 `keel gain --sync` 只发送聚合计数。
 
-Codex 透明改写要求返回 `allow`。Keel 不代替宿主授权，请显式使用上述命令。仅 Claude Bash 支持[单独开启改写](docs/compact-hooks.md)，不做权限决策，不要与 RTK 自动改写叠加。
+Claude Code 和 Codex 均可[单独开启命令改写](docs/compact-hooks.md)，默认关闭。用 `keel hook install --host codex --compact --dry-run` 预览。仅命中白名单时，Keel 才在 Codex 的 `PreToolUse` 中同时返回 `allow` 和 `updatedInput`，不处理 `PermissionRequest`。请在宿主中检查 Hook 信任状态和包装命令的权限规则，不要与 RTK 自动改写叠加。
+
+## 持续编辑时检索
+
+`keel code search "登录重试在哪里处理"` 即使在 `indexing` 期间也查询远端并合并工作树的新增和修改。删除、改名和移动过的代码按本地内容校验。`availability` 表示检索范围，`semanticCoverage` 表示语义卡片覆盖率。索引进度不决定是否检索。
+
+- `keel code search retryLogin --lexical --no-sync`：不上传，仍搜索缓存快照和当前改动，不调用模型。
+- `keel code search "登录重试" --deep`：需要支持 `deep` 的新版服务端，允许更长的规划、重排时间，不能和 `--lexical` 同用。MCP 对应 `deep: true`。
+- 服务端超时、不可达或尚无快照时，查看 `warnings` 和 `availability`；本地文字检索无法保证跨语言语义召回。需要连续后台上传时使用 `keel index watch`。拒绝授权不会自动转本地。
 
 ## 意图对齐和可选提醒
 

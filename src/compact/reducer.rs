@@ -225,13 +225,15 @@ impl Reducer {
                 return;
             }
             Kind::Ordinary
-                if self.family == Family::Log && !text.is_empty() && text == self.previous =>
+                if matches!(self.family, Family::Log | Family::Developer)
+                    && !text.is_empty()
+                    && text == self.previous =>
             {
                 self.repeats += 1;
                 return;
             }
             Kind::Ordinary => {
-                if self.family == Family::Log {
+                if matches!(self.family, Family::Log | Family::Developer) {
                     self.previous.clone_from(&text);
                 }
                 if self.preceding.len() == 2 {
@@ -244,7 +246,7 @@ impl Reducer {
                 return;
             }
         };
-        if self.family == Family::Log {
+        if matches!(self.family, Family::Log | Family::Developer) {
             self.previous.clone_from(&text);
         }
         window.push(Line {

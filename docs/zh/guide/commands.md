@@ -59,7 +59,7 @@ keel gain --project --daily --json
 
 ## `keel hook`
 
-下方注册的是提醒。另可用 `keel hook install --host claude --compact --dry-run` 预览 [Claude Bash 改写](../../compact-hooks.md)，去掉 `--dry-run` 才会开启。查询或卸载用 `status` 或 `uninstall`，保留 `--host claude --compact`。不要与 RTK 自动改写叠加。Codex 改写输入必须返回 `allow`，Keel 不代为授权，请显式调用 `keel run --compact -- cargo test`。
+下方注册的是提醒。用 `keel hook install --host codex --compact --dry-run` 预览[命令改写](../../compact-hooks.md)，也可以把 `codex` 换成 `claude`。去掉 `--dry-run` 才会安装。查询或卸载用 `status` 或 `uninstall`，保留相同的 `--host` 和 `--compact`。Codex 仅在命中白名单时收到配对的 `PreToolUse` `allow` 和新输入，Keel 不处理 `PermissionRequest`。请检查宿主信任和包装命令权限，不要与 RTK 自动改写叠加。
 
 `init` 与 `update` 都不会安装 Hook。可先运行 `keel hook install --target codex --dry-run --json` 预览，去掉 `--dry-run` 才会写入。宿主需要能通过 PATH 找到 `keel`。
 

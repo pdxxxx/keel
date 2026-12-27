@@ -116,7 +116,7 @@ impl Host {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Registration {
     Reminder(Host),
-    Compact,
+    Compact(Host),
 }
 
 impl From<Host> for Registration {
@@ -128,15 +128,14 @@ impl From<Host> for Registration {
 impl Registration {
     fn host(self) -> Host {
         match self {
-            Self::Reminder(host) => host,
-            Self::Compact => Host::Claude,
+            Self::Reminder(host) | Self::Compact(host) => host,
         }
     }
 
     fn event(self) -> &'static str {
         match self {
             Self::Reminder(host) => host.event(),
-            Self::Compact => compact::EVENT,
+            Self::Compact(_) => compact::EVENT,
         }
     }
 
@@ -144,14 +143,14 @@ impl Registration {
         match self {
             Self::Reminder(Host::Gemini) => "*",
             Self::Reminder(_) => "",
-            Self::Compact => "^Bash$",
+            Self::Compact(_) => "^Bash$",
         }
     }
 
     fn command(self) -> String {
         match self {
             Self::Reminder(host) => format!("keel hook emit --host {}", host.name()),
-            Self::Compact => compact::COMMAND.to_owned(),
+            Self::Compact(host) => format!("keel hook emit --host {} --compact", host.name()),
         }
     }
 
@@ -177,18 +176,23 @@ impl Registration {
             granularity: match self {
                 Self::Reminder(Host::Cursor) => "session-start",
                 Self::Reminder(_) => "per-prompt",
-                Self::Compact => "per-shell-command",
+                Self::Compact(_) => "per-shell-command",
             },
-            scope_note: (host == Host::Cursor)
-                .then_some("Cursor adds context at session start only."),
+            scope_note: match self {
+                Self::Reminder(Host::Cursor) => Some("Cursor adds context at session start only."),
+                Self::Compact(Host::Codex) => Some(
+                    "Codex PreToolUse pairs allow with an allowlisted updatedInput only. Review hook trust and command policies in Codex; Keel never answers PermissionRequest.",
+                ),
+                _ => None,
+            },
         }
     }
 
     fn owns(self, entry: &Value) -> bool {
         match self {
             Self::Reminder(_) => reminder(entry),
-            Self::Compact => {
-                entry["command"] == compact::COMMAND
+            Self::Compact(_) => {
+                entry["command"] == self.command()
                     && entry.get("type").is_none_or(|kind| kind == "command")
                     && entry.get("args").is_none()
             }
@@ -218,14 +222,14 @@ fn resolved_directory(directory: &Path) -> Result<PathBuf> {
             && !directory
                 .components()
                 .any(|part| part == std::path::Component::ParentDir),
-        "Cannot safely resolve Claude user settings"
+        "Cannot safely resolve host user settings"
     );
     for ancestor in directory.ancestors() {
         if ancestor.try_exists()? {
             return Ok(paths::canonicalize(ancestor)?.join(directory.strip_prefix(ancestor)?));
         }
     }
-    anyhow::bail!("Cannot locate Claude user settings")
+    anyhow::bail!("Cannot locate host user settings")
 }
 
 pub(crate) fn user_settings(root: &Path, file: &str) -> Result<bool> {
@@ -240,17 +244,18 @@ pub(crate) fn user_settings(root: &Path, file: &str) -> Result<bool> {
 }
 
 fn redirected_settings(root: &Path, file: &str) -> Result<bool> {
-    if !file
-        .rsplit('/')
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case("settings.json"))
-    {
-        return Ok(false);
-    }
-    let Some(directory) = std::env::var_os("CLAUDE_CONFIG_DIR") else {
+    let filename = file.rsplit('/').next().unwrap_or_default();
+    let variable = if filename.eq_ignore_ascii_case("settings.json") {
+        "CLAUDE_CONFIG_DIR"
+    } else if filename.eq_ignore_ascii_case("hooks.json") {
+        "CODEX_HOME"
+    } else {
         return Ok(false);
     };
-    let user = resolved_directory(Path::new(&directory))?.join("settings.json");
+    let Some(directory) = std::env::var_os(variable) else {
+        return Ok(false);
+    };
+    let user = resolved_directory(Path::new(&directory))?.join(filename);
     let target = root.join(file);
     if cfg!(any(windows, target_os = "macos")) {
         let key = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
@@ -301,11 +306,17 @@ pub(crate) fn scope(
 // Match the command itself, never a quoted example, wrapper or shell pipeline.
 // A missing or outdated host can be repaired by installing again.
 pub(crate) fn managed(entry: &Value) -> bool {
-    reminder(entry) || Registration::Compact.owns(entry)
+    reminder(entry) || compact_entry(entry)
+}
+
+fn compact_entry(entry: &Value) -> bool {
+    compact::HOSTS
+        .iter()
+        .any(|host| Registration::Compact(*host).owns(entry))
 }
 
 fn reminder(entry: &Value) -> bool {
-    if Registration::Compact.owns(entry) {
+    if compact_entry(entry) {
         return false;
     }
     if entry["name"] == "keel-reminder" && entry.get("hooks").is_none() {
@@ -451,8 +462,8 @@ pub(crate) fn ablate(root: &Path, plan: &mut crate::snapshot::Plan) -> Result<()
         }
         if let Some((bytes, mut data)) = read(root, host)? {
             let mut changed = reconcile(host, &mut data, false).with_context(|| host.file())?;
-            if host == Host::Claude {
-                changed |= reconcile(Registration::Compact, &mut data, false)
+            if compact::HOSTS.contains(&host) {
+                changed |= reconcile(Registration::Compact(host), &mut data, false)
                     .with_context(|| host.file())?;
             }
             if changed {
@@ -516,8 +527,8 @@ pub(crate) fn diagnose(
                 continue;
             }
         };
-        for registration in [Registration::Reminder(host), Registration::Compact] {
-            if registration.host() != host {
+        for registration in [Registration::Reminder(host), Registration::Compact(host)] {
+            if matches!(registration, Registration::Compact(_)) && !compact::HOSTS.contains(&host) {
                 continue;
             }
             match installed(registration, &data) {
@@ -545,7 +556,11 @@ pub(crate) fn configure(
         ..Report::default()
     };
     let registrations = if compact_project.is_some() {
-        vec![Registration::Compact]
+        compact::HOSTS
+            .into_iter()
+            .filter(|host| target.0.is_none_or(|selected| selected == *host))
+            .map(Registration::Compact)
+            .collect::<Vec<_>>()
     } else {
         Host::ALL
             .into_iter()
@@ -563,7 +578,14 @@ pub(crate) fn configure(
                     "Global Claude hooks are unsupported with a redirected CLAUDE_CONFIG_DIR"
                 );
             }
-        } else if mode != Mode::Status {
+        } else if global && registration == Registration::Compact(Host::Codex) {
+            if let Some(directory) = std::env::var_os("CODEX_HOME") {
+                ensure!(
+                    Path::new(&directory) == root.path.join(".codex"),
+                    "Global Codex hooks are unsupported with a redirected CODEX_HOME"
+                );
+            }
+        } else if !global && mode != Mode::Status {
             ensure!(
                 !redirected_settings(&root.path, file)?,
                 "Refusing a project edit of user settings"
@@ -575,7 +597,7 @@ pub(crate) fn configure(
             read(&root.path, host)?
         };
         if let Some(project) = compact_project {
-            compact::preflight(project, mode, &mut report.notes)?;
+            compact::preflight(host, project, global, mode, &mut report.notes)?;
         }
         let mut data = original
             .as_ref()
@@ -629,7 +651,7 @@ pub(crate) fn configure(
 }
 
 const REMINDER: &str = "Lead with your judgment in the user's language. Skip pleasantries and templates. Flag faulty premises. When unclear, check code and Keel context first, then ask only about unresolved choices with recommended defaults. Sketch complex flows, architecture or tradeoffs (terminal ASCII, document Mermaid). State actual checks, results, gaps and risks.";
-const CODE_CONTEXT_REMINDER: &str = "Remote search enabled. For intent, cross-file or unfamiliar code, call keel_code_search (query, absolute root) before rg/grep/glob or bulk reads. No MCP? Use keel -C <repo> code search \"<query>\". Known symbol: lexical: true + noSync: true (--lexical --no-sync, still remote). Reserve rg for literals, regex, config, follow-up inspection or gaps when search is unavailable, disallowed or incomplete.";
+const CODE_CONTEXT_REMINDER: &str = "Remote search enabled. For intent, cross-file or unfamiliar code, call keel_code_search (query, absolute root) before rg/grep/glob or bulk reads. Always search during indexing; use hits now, never wait for ready. No MCP? Use keel -C <repo> code search \"<query>\". Known symbol: lexical: true + noSync: true (--lexical --no-sync, still remote). Reserve rg for literals, regex, config, follow-up inspection or gaps when search is unavailable, disallowed or incomplete.";
 
 fn code_context_enabled(root: &Path) -> bool {
     crate::context_client::settings::load(root).is_ok_and(|settings| settings.enabled)

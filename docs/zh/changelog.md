@@ -1,5 +1,12 @@
 # 更新日志
 
+## 4.5.0 - 2026-12-27
+
+- 索引未完成时照常搜索。CLI 和 MCP 合并远端结果与本地改动，按当前文件重新定位移动过的符号，剔除删除和排除的路径。服务暂时不可用时明确标记本地结果，权限拒绝仍报错。
+- 精确查找可用 `--lexical --no-sync` 避免上传；兼容的服务端支持 `--deep`（MCP `deep: true`）延长模型处理时间。文件清单未变化时可恢复中断的上传。
+- 用 `keel hook install --host codex --compact --dry-run` 预览可选的 Codex 自动压缩。请在 Codex 内核对改写命令和 Hook 信任状态；Keel 不处理 `PermissionRequest`，不修改信任设置。
+- 扩展 Git、Cargo、Python、Node、Go、.NET、Bun、Deno 和 ripgrep 开发命令。Windows 包管理器脚本不自动包装。符合条件的输出默认在本地明文保存，处理敏感信息时请设置 `KEEL_COMPACT_STORAGE=off`。
+
 ## 4.4.0 - 2026-12-26
 
 - 使用 `keel run --compact -- …` 精简命令输出，或用 `keel compact --format …` 处理标准输入。`keel verify` 支持 `--compact` 和 `--failures-only`，MCP 工具 `keel_verify` 可通过 `outputMode` 选择输出模式。

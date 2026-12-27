@@ -1,7 +1,9 @@
+mod developer;
 mod formats;
 mod reducer;
 mod runner;
 
+pub(crate) use developer::codex_command;
 pub use formats::Family;
 pub use reducer::{Outcome, Reducer, Summary, finish};
 pub use runner::{Completion, filter, run};
@@ -9,6 +11,29 @@ pub use runner::{Completion, filter, run};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn developer_progress_reduces_without_hiding_diagnostics_or_skip_evidence() {
+        for (command, success) in [
+            ("go test -v ./...", "--- PASS: TestTypical (0.01s)"),
+            ("python -m unittest -v", "test_run (example.TestRun) ... ok"),
+            ("dotnet test", "Passed example.TestRun [15 ms]"),
+            ("bun test", "(pass) handles ordinary inputs [0.17ms]"),
+        ] {
+            assert!(codex_command(command));
+            let family = Family::for_gate(command);
+            assert_eq!(family, Family::Developer);
+            let mut stdout = Reducer::new(family);
+            for _round in 0..100 {
+                stdout.push(format!("{success}\n").as_bytes());
+            }
+            stdout.push(b"SKIP missing fixture\nFAILED important test\n");
+            let summary = finish(stdout, Reducer::new(family), Outcome::default(), 16000);
+            assert!(summary.output.contains("SKIP missing fixture"));
+            assert!(summary.output.contains("FAILED important test"));
+            assert!(summary.output.contains("100 routine lines omitted"));
+        }
+    }
 
     #[test]
     fn successful_names_must_not_crowd_out_execution_or_totals() {

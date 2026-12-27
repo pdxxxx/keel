@@ -254,6 +254,8 @@ enum Code {
         paths: Vec<String>,
         #[arg(long)]
         lexical: bool,
+        #[arg(long, conflicts_with = "lexical", help = "Allow slow model planning and reranking")]
+        deep: bool,
         #[arg(long, help = "Query the cached snapshot without synchronizing first")]
         no_sync: bool,
     },
@@ -353,7 +355,10 @@ struct HookEdit {
         value_name = "claude|codex|gemini|cursor|all"
     )]
     target: hook::Target,
-    #[arg(long, help = "Manage the independent shell rewrite (Claude only)")]
+    #[arg(
+        long,
+        help = "Manage the independent shell rewrite (Claude or Codex; Codex pairs PreToolUse allow with an allowlisted rewrite)"
+    )]
     compact: bool,
     #[arg(long, help = "Use host settings in your home directory")]
     global: bool,
@@ -581,7 +586,7 @@ impl Cli {
     fn print_search(&self, result: &serde_json::Value) -> Result<()> {
         if self.json { return self.print(result); }
         let mut output = io::stdout().lock();
-        for field in ["mode", "freshness", "timingsMs", "indexingPending", "degradedReason", "truncated", "warnings", "skippedRepos"] {
+        for field in ["mode", "availability", "freshness", "semanticCoverage", "timingsMs", "clientTimingsMs", "indexingPending", "degradedReason", "truncated", "warnings", "skippedRepos"] {
             if let Some(value) = result.get(field).filter(|value| !value.is_null()) {
                 writeln!(output, "{field}: {}", value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()))?;
             }
@@ -838,8 +843,8 @@ pub(crate) fn run() -> Result<()> {
             cli.print(&result)?;
             status
         }
-        Action::Code(Code::Search { query, limit, max_chars, linked, paths, lexical, no_sync }) => cli.print_search(&context_client::search(root, linked.options(), context_client::Search {
-            query, scope: "code", limit: *limit, max_chars: *max_chars, paths, lexical: *lexical, catch_up: !*no_sync,
+        Action::Code(Code::Search { query, limit, max_chars, linked, paths, lexical, deep, no_sync }) => cli.print_search(&context_client::search(root, linked.options(), context_client::Search {
+            query, scope: "code", limit: *limit, max_chars: *max_chars, paths, lexical: *lexical, deep: *deep, catch_up: !*no_sync,
         })?),
         Action::Code(Code::Status) => cli.print(&context_client::status(root)?),
         Action::Index(Index::Sync { mem_only, code_only }) => cli.print_sync(&context_client::sync(root, *mem_only, *code_only)?),
@@ -1092,7 +1097,7 @@ pub(crate) fn run() -> Result<()> {
                 let options = filter.options();
                 if *semantic {
                     match context_client::search(root, options, context_client::Search {
-                        query, scope: "mem", limit: *limit, max_chars: None, paths: &[], lexical: false, catch_up: !*no_sync,
+                        query, scope: "mem", limit: *limit, max_chars: None, paths: &[], lexical: false, deep: false, catch_up: !*no_sync,
                     }) {
                         Ok(result) => return cli.print_search(&result),
                         Err(error) => eprintln!("keel: semantic search unavailable; using local streaming search: {error}"),

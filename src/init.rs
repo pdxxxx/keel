@@ -18,7 +18,7 @@ When remote semantic context is configured and permitted, **call `keel_code_sear
 - **Locate a known symbol:** `{"root":"/repo","query":"retryJob","lexical":true,"noSync":true}` or `keel -C /repo code search retryJob --lexical --no-sync`. `lexical` selects keyword search; `noSync` skips the usual pre-query sync. The query still goes to the server.
 - **Narrow results:** `paths` (repeat `--path`) filters hits by repo-relative globs, not what gets synced. `limit` (`--limit`, default 8) caps hits; `maxChars` (`--max-chars`) bounds response size. For cross-repo search use `includeLinked: true` (`--linked`) or `repos: ["api"]` (`--repo api`, repeatable).
 - **Verify locally:** inspect the returned paths, symbols and line ranges; pass these to any delegated agent. Use `rg` directly only for exact literals, regexes or non-code configuration. After discovery, use targeted reads and `rg` to inspect context and enumerate call sites.
-- **Handle gaps:** for `freshness: "indexing"` or stale hits, check `keel_code_status` (`keel code status`). If remote search is disabled, disallowed, unreachable or incomplete, state the reason and use targeted local search. An empty result is not proof of absence.
+- **Handle gaps:** always search during `freshness: "indexing"`; use valid hits immediately. Never poll or wait for `ready`. Check `keel_code_status` (`keel code status`) only to diagnose gaps. If remote search is disabled, disallowed, unreachable or incomplete, state the reason and supplement with targeted local search. An empty result is not proof of absence.
 
 ## Engineering workflow
 

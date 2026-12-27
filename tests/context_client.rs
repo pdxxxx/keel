@@ -124,6 +124,8 @@ struct Server {
     hits: Arc<Mutex<Vec<Value>>>,
     timings_ms: Arc<Mutex<Option<Value>>>,
     diff_responses: Arc<Mutex<VecDeque<(u16, Value)>>>,
+    retrieve_responses: Arc<Mutex<VecDeque<(u16, Value)>>>,
+    upload_responses: Arc<Mutex<VecDeque<(u16, Value)>>>,
     workspaces: Arc<Mutex<Vec<Value>>>,
     list_status: Arc<Mutex<u16>>,
     stop: Arc<AtomicBool>,
@@ -248,6 +250,10 @@ impl Server {
         let reply_hits = hits.clone();
         let reply_timings = timings_ms.clone();
         let reply_diff = diff_responses.clone();
+        let retrieve_responses = Arc::new(Mutex::new(VecDeque::<(u16, Value)>::new()));
+        let reply_retrieve = retrieve_responses.clone();
+        let upload_responses = Arc::new(Mutex::new(VecDeque::<(u16, Value)>::new()));
+        let reply_upload = upload_responses.clone();
         let stopped = stop.clone();
         let job = thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
@@ -329,21 +335,40 @@ impl Server {
                     }
                     _ => json!({"status":"ready"}),
                 };
-                let (status, response) = if route.starts_with("/v1/workspaces") && lower.starts_with("get ") {
-                    (*reply_list_status.lock().unwrap(), json!({"workspaces":reply_workspaces.lock().unwrap().clone()}))
-                } else if route.starts_with("/v1/workspaces/") && lower.starts_with("delete ") {
-                    let key = route.strip_prefix("/v1/workspaces/").unwrap();
-                    reply_workspaces.lock().unwrap().retain(|item| item["workspaceKey"] != key);
-                    (204, Value::Null)
-                } else if route == "/v1/sync/diff" {
-                    reply_diff
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .unwrap_or((200, response))
-                } else {
-                    (200, response)
-                };
+                let (status, response) =
+                    if route.starts_with("/v1/workspaces") && lower.starts_with("get ") {
+                        (
+                            *reply_list_status.lock().unwrap(),
+                            json!({"workspaces":reply_workspaces.lock().unwrap().clone()}),
+                        )
+                    } else if route.starts_with("/v1/workspaces/") && lower.starts_with("delete ") {
+                        let key = route.strip_prefix("/v1/workspaces/").unwrap();
+                        reply_workspaces
+                            .lock()
+                            .unwrap()
+                            .retain(|item| item["workspaceKey"] != key);
+                        (204, Value::Null)
+                    } else if route == "/v1/sync/blobs" {
+                        reply_upload
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or((200, response))
+                    } else if route == "/v1/retrieve" {
+                        reply_retrieve
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or((200, response))
+                    } else if route == "/v1/sync/diff" {
+                        reply_diff
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or((200, response))
+                    } else {
+                        (200, response)
+                    };
                 let body = response.to_string();
                 write!(stream, "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
             }
@@ -354,6 +379,8 @@ impl Server {
             hits,
             timings_ms,
             diff_responses,
+            retrieve_responses,
+            upload_responses,
             workspaces,
             list_status,
             stop,
@@ -402,7 +429,8 @@ fn mcp_calls(fixture: &Fixture, calls: &[(&str, Value)]) -> Vec<Value> {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let frames = replies.iter()
+    let frames = replies
+        .iter()
         .map(|line| {
             let frame: Value = serde_json::from_str(line).unwrap();
             assert_ne!(frame["result"]["isError"], true, "{frame}");
@@ -1215,6 +1243,144 @@ fn sync_mem_off_and_keel_only_never_upload_transcripts() {
 }
 
 #[test]
+fn interrupted_upload_resumes_only_for_an_identical_manifest() {
+    let fixture = Fixture::new();
+    let server = Server::new();
+    fixture.configure(&server, "  syncMem: off\n");
+    let path = fixture.root.join("live.rs");
+    fs::write(&path, "fn edited_now() {}\n").unwrap();
+    let fail_once = || {
+        server
+            .upload_responses
+            .lock()
+            .unwrap()
+            .push_back((503, json!({})))
+    };
+    fail_once();
+    let result = fixture.run(&["code", "search", "edited_now"]);
+    assert_eq!(result["hits"][0]["source"], "local");
+    assert!(!result["warnings"].as_array().unwrap().is_empty());
+    server.requests.lock().unwrap().clear();
+    fixture.run(&["index", "sync", "--code-only"]);
+    assert_eq!(server.requests.lock().unwrap()[0].route, "/v1/sync/blobs");
+    fs::write(&path, "fn replaced() {}\n").unwrap();
+    fail_once();
+    assert!(
+        !fixture
+            .command()
+            .args(["index", "sync", "--code-only"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::write(&path, "fn newest() {}\n").unwrap();
+    server.requests.lock().unwrap().clear();
+    fixture.run(&["index", "sync", "--code-only"]);
+    assert_eq!(server.requests.lock().unwrap()[0].route, "/v1/sync/diff");
+}
+
+#[test]
+fn indexing_search_overlays_moved_new_and_deleted_files_without_sync() {
+    let fixture = Fixture::new();
+    let server = Server::new();
+    fixture.configure(&server, "  syncMem: off\n  ignore: ['ignored.rs']\n");
+    let old = "first\nfn answer() {\n  42\n}\n";
+    for name in ["changed.rs", "removed.rs"] {
+        fs::write(fixture.root.join(name), old).unwrap();
+    }
+    fixture.run(&["index", "sync", "--code-only"]);
+    server.requests.lock().unwrap().clear();
+    fs::rename(
+        fixture.root.join("removed.rs"),
+        fixture.root.join("renamed.rs"),
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("changed.rs"),
+        "first\n\n\n\nfn answer() {\n  43\n}\n",
+    )
+    .unwrap();
+    for path in ["new.rs", "ignored.rs", "hidden.key", ".env", "filtered.txt"] {
+        fs::write(fixture.root.join(path), "fn answer() {}\n").unwrap();
+    }
+    let response = json!({"mode":"lexical","freshness":"indexing","indexingPending":13,"availability":"ready",
+        "searchable":true,"semanticCoverage":0.25,"jobs":{"pending":13},"hits":[code_hit("changed.rs",old),code_hit("removed.rs",old),code_hit("ignored.rs",old)]});
+    server
+        .retrieve_responses
+        .lock()
+        .unwrap()
+        .extend([(200, response.clone()), (200, response)]);
+    let cli = fixture.run(&["code", "search", "answer", "--no-sync", "--path", "*.rs"]);
+    let mcp = mcp_calls(
+        &fixture,
+        &[(
+            "keel_code_search",
+            json!({"query":"answer","paths":["*.rs"],"noSync":true}),
+        )],
+    );
+    for result in [&cli, &mcp[0]] {
+        assert_eq!(result["freshness"], "indexing");
+        assert_eq!(result["semanticCoverage"], 0.25);
+        assert_eq!(result["searchable"], true);
+        let hits = result["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 3, "{result}");
+        for name in ["new.rs", "renamed.rs", "changed.rs"] {
+            let hit = hits.iter().find(|hit| hit["path"] == name).unwrap();
+            assert_eq!(hit["source"], "local");
+            assert!(hit["text"].as_str().unwrap().contains("fn answer()"));
+            if name == "changed.rs" {
+                assert_eq!(hit["startLine"], 5);
+                assert!(hit["text"].as_str().unwrap().contains("43"));
+            }
+        }
+    }
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.route == "/v1/retrieve")
+    );
+}
+
+#[test]
+fn live_search_handles_missing_expired_and_offline_but_never_masks_denials() {
+    let fixture = Fixture::new();
+    let server = Server::new();
+    fixture.configure(&server, "  syncMem: off\n");
+    fs::write(fixture.root.join("file.rs"), "fn current_symbol() {}\n").unwrap();
+    let args = ["code", "search", "current_symbol", "--no-sync"];
+    server.retrieve_responses.lock().unwrap().push_back((
+        200,
+        json!({"availability":"no_snapshot","searchable":false,"hits":[]}),
+    ));
+    let cold = fixture.run(&args);
+    assert_eq!(cold["hits"][0]["path"], "file.rs");
+    assert_eq!(cold["availability"], "partial");
+    fixture.run(&["index", "sync", "--code-only"]);
+    server.retrieve_responses.lock().unwrap().extend([
+        (400, json!({"error":{"code":"invalid_snapshot"}})),
+        (200, json!({"mode":"lexical","hits":[]})),
+        (503, json!({"error":"temporary"})),
+        (403, json!({"error":"workspace_forbidden"})),
+    ]);
+    let rebased = fixture.run(&args);
+    assert_eq!(rebased["snapshotRebased"], true);
+    assert_eq!(rebased["hits"][0]["source"], "local");
+    let fallback = fixture.run(&args);
+    assert_eq!(fallback["hits"][0]["path"], "file.rs");
+    assert_eq!(fallback["mode"], "local");
+    let denied = fixture.command().args(args).output().unwrap();
+    assert!(!denied.status.success());
+    assert!(!String::from_utf8_lossy(&denied.stdout).contains("current_symbol"));
+    drop(server);
+    let offline = fixture.run(&args);
+    assert_eq!(offline["mode"], "local");
+    assert_eq!(offline["hits"][0]["path"], "file.rs");
+}
+
+#[test]
 fn hydration_staleness_invariants_budget_and_traversal() {
     let fixture = Fixture::new();
     let server = Server::new();
@@ -1398,7 +1564,8 @@ fn mcp_remote_tools_semantic_and_locked_root() {
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
-    let frames: Vec<Value> = replies.iter()
+    let frames: Vec<Value> = replies
+        .iter()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(frames.len(), 5);

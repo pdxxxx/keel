@@ -96,8 +96,9 @@ fn tools(policy: &str) -> Value {
             "sessionLimit":{"type":"integer","minimum":0,"default":5},
             "hotspotLimit":{"type":"integer","minimum":0,"default":5}
         }), &[]),
-        tool("keel_code_search", "Search opt-in remote context and hydrate code from local disk.", json!({
-            "noSync": {"type":"boolean","default":false,"description":"Skip pre-query synchronization and use the cached snapshot."},
+        tool("keel_code_search", "Always search during indexing. Merge the remote baseline with current worktree changes; never wait for ready.", json!({
+            "noSync": {"type":"boolean","default":false,"description":"Do not upload. Still query the cached snapshot and search local edits."},
+            "deep": {"type":"boolean","default":false,"description":"Allow slow model planning and reranking; mutually exclusive with lexical."},
             "query":{"type":"string"}, "limit":{"type":"integer","minimum":0,"default":8},
             "maxChars":{"type":"integer","minimum":0}, "includeLinked":include_linked, "repos":repos,
             "paths":{"type":"array","items":{"type":"string"}}, "lexical":{"type":"boolean"}
@@ -364,7 +365,7 @@ fn call(
             query: required(args, "query")?, scope: "code", limit: count_arg(args, "limit", 8)?,
             max_chars: args.get("maxChars").map(|_| count_arg(args, "maxChars", 12000)).transpose()?,
             paths: &strings(args, "paths").into_iter().map(str::to_owned).collect::<Vec<_>>(),
-            lexical: args["lexical"] == true, catch_up: !bool_arg(args, "noSync", false)?,
+            lexical: args["lexical"] == true, deep: bool_arg(args, "deep", false)?, catch_up: !bool_arg(args, "noSync", false)?,
         }, cancel)?, false),
         "keel_code_status" => payload(context_client::status_cancellable(root, cancel)?, false),
         "keel_rules_list" => payload(rules::list(root)?, false),
@@ -510,7 +511,7 @@ fn call(
             let options = options(scope == "linked" || !repo_refs.is_empty());
             if args["semantic"] == true {
                 match context_client::search_cancellable(root, options, context_client::Search {
-                    query, scope: "mem", limit: limit(args, 15), max_chars: None, paths: &[], lexical: false, catch_up: !bool_arg(args, "noSync", false)?,
+                    query, scope: "mem", limit: limit(args, 15), max_chars: None, paths: &[], lexical: false, deep: false, catch_up: !bool_arg(args, "noSync", false)?,
                 }, cancel) {
                     Ok(result) => return payload(result, false),
                     Err(error) => {
@@ -738,7 +739,7 @@ fn handle_request(
                 };
                 match resolve_call() {
                     Ok((selection, rebased)) => {
-                        if !selection.fallback && validate_arguments(name, args).is_ok()
+                        if !selection.fallback && args["noSync"] != true && validate_arguments(name, args).is_ok()
                             && let Some(watch_roots) = watch_roots {
                             let _ = watch_roots.send(selection.path.clone());
                         }

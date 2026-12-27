@@ -2,9 +2,9 @@ use super::{settings, sync_cancellable, workspace};
 use anyhow::Result;
 use notify::{RecursiveMode, Watcher};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{LazyLock, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -16,6 +16,60 @@ pub(crate) struct Watch {
 }
 
 const MAX_WATCHERS: usize = 8;
+const MAX_DIRTY: usize = 4096;
+static DIRTY: LazyLock<Mutex<HashMap<PathBuf, Changes>>> = LazyLock::new(Mutex::default);
+
+#[derive(Clone, Default)]
+pub(super) struct Changes {
+    paths: BTreeSet<PathBuf>,
+    rescan: bool,
+    generation: u64,
+}
+
+impl Changes {
+    pub(super) fn at(root: &Path) -> Self {
+        DIRTY
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(root)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn affects(&self, path: &Path) -> bool {
+        self.rescan || self.paths.contains(path)
+    }
+
+    fn record(root: &Path, event: &notify::Result<notify::Event>) {
+        let mut roots = DIRTY.lock().unwrap_or_else(|error| error.into_inner());
+        let changes = roots.entry(root.to_owned()).or_default();
+        changes.generation = changes.generation.wrapping_add(1);
+        if let Ok(event) = event
+            && !event.need_rescan()
+            && changes.paths.len() + event.paths.len() <= MAX_DIRTY
+        {
+            changes.paths.extend(
+                event
+                    .paths
+                    .iter()
+                    .filter(|path| path.starts_with(root))
+                    .cloned(),
+            );
+        } else {
+            changes.rescan = true;
+        }
+    }
+
+    pub(super) fn acknowledge(&self, root: &Path) {
+        let mut roots = DIRTY.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(current) = roots.get_mut(root)
+            && self.generation == current.generation
+        {
+            current.paths.clear();
+            current.rescan = false;
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct WatchPool {
@@ -101,16 +155,19 @@ impl Watch {
                     return;
                 }
                 let (events, received) = mpsc::sync_channel(1);
+                let observed = root.clone();
                 let Ok(mut watcher) =
                     notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                        if event.is_ok_and(|event| {
-                            matches!(
-                                event.kind,
-                                notify::EventKind::Create(_)
-                                    | notify::EventKind::Modify(_)
-                                    | notify::EventKind::Remove(_)
-                            )
+                        if event.as_ref().map_or(true, |event| {
+                            event.need_rescan()
+                                || matches!(
+                                    event.kind,
+                                    notify::EventKind::Create(_)
+                                        | notify::EventKind::Modify(_)
+                                        | notify::EventKind::Remove(_)
+                                )
                         }) {
+                            Changes::record(&observed, &event);
                             let _ = events.try_send(());
                         }
                     })
@@ -137,8 +194,10 @@ impl Watch {
                     if received.try_recv().is_ok() {
                         changed = Some(Instant::now());
                     }
-                    if changed.is_some_and(|time| time.elapsed() >= Duration::from_millis(200))
-                        || last.elapsed() >= Duration::from_secs(30)
+                    if changed.is_some_and(|time| {
+                        time.elapsed() >= Duration::from_millis(200)
+                            || last.elapsed() >= Duration::from_secs(3)
+                    }) || last.elapsed() >= Duration::from_secs(30)
                     {
                         if settings::load(&root).is_ok_and(|current| {
                             !current.enabled || (!foreground && !current.watch)
@@ -154,6 +213,11 @@ impl Watch {
                         last = Instant::now();
                     }
                 }
+                drop(watcher);
+                DIRTY
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&root);
             })?;
         Ok(Self {
             stop,

@@ -360,7 +360,7 @@ fn handshake_catalog_blank_lines_notifications_and_rpc_errors() {
             "sessionLimit",
             "task",
         ],
-        &["includeLinked", "lexical", "limit", "maxChars", "noSync", "paths", "query", "repos", "root"],
+        &["deep", "includeLinked", "lexical", "limit", "maxChars", "noSync", "paths", "query", "repos", "root"],
         &["root"],
     ];
     for (tool, keys) in tools.iter().zip(expected_keys) {

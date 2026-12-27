@@ -1,4 +1,4 @@
-use super::{Host, Mode, Target, strict};
+use super::{Host, Mode, Registration, Target, strict};
 use crate::paths;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -11,19 +11,16 @@ use std::{
 };
 
 pub(super) const EVENT: &str = "PreToolUse";
-pub(super) const COMMAND: &str = "keel hook emit --host claude --compact";
+pub(super) const HOSTS: [Host; 2] = [Host::Claude, Host::Codex];
 const INPUT_LIMIT: u64 = 64 * 1024;
 const OUTPUT_LIMIT: usize = 16 * 1024;
 const SETTINGS_LIMIT: u64 = 512 * 1024;
 
 pub(crate) fn validate_target(target: Target, mode: Mode) -> Result<()> {
     match target.0 {
-        Some(Host::Claude) => Ok(()),
+        Some(host) if HOSTS.contains(&host) => Ok(()),
         None if mode == Mode::Status => Ok(()),
-        Some(Host::Codex) => bail!(
-            "Codex compact hooks are unsupported: updatedInput requires permissionDecision=allow; Keel never grants approval"
-        ),
-        _ => bail!("Unsupported compact hook target; select --host claude explicitly"),
+        _ => bail!("Unsupported compact hook target; select --host claude or codex explicitly"),
     }
 }
 
@@ -82,10 +79,11 @@ fn shell_policy(settings: &Value) -> bool {
 struct Conflicts {
     rtk: Option<&'static str>,
     policy: bool,
+    codex_scope: Option<&'static str>,
 }
 
 impl Conflicts {
-    fn inspect(&mut self, root: &Path, file: &'static str, scope: &'static str) -> Result<()> {
+    fn read(root: &Path, file: &str, scope: &str) -> Result<Option<Vec<u8>>> {
         ensure!(root.is_absolute(), "Expected an absolute settings root");
         #[cfg(windows)]
         ensure!(
@@ -102,7 +100,7 @@ impl Conflicts {
         }
         paths::check_write(root, &path)?;
         if !path.try_exists()? {
-            return Ok(());
+            return Ok(None);
         }
         ensure!(path.is_file(), "Expected a file at {file}");
         let mut bytes = Vec::new();
@@ -113,8 +111,35 @@ impl Conflicts {
             bytes.len() as u64 <= SETTINGS_LIMIT,
             "Oversized {scope} settings"
         );
+        Ok(Some(bytes))
+    }
+
+    fn inspect(&mut self, root: &Path, file: &str, scope: &'static str, host: Host) -> Result<()> {
+        if host == Host::Codex {
+            let config = if file == "hooks.json" {
+                "config.toml"
+            } else {
+                ".codex/config.toml"
+            };
+            if let Some(bytes) = Self::read(root, config, scope)? {
+                let text = std::str::from_utf8(&bytes)?;
+                if text.contains(EVENT) && rtk_name(text) {
+                    self.rtk = Some(scope);
+                }
+            }
+        }
+        let Some(bytes) = Self::read(root, file, scope)? else {
+            return Ok(());
+        };
         let settings = strict::decode(&bytes).with_context(|| format!("Invalid JSON in {file}"))?;
         ensure!(settings.is_object(), "Expected a JSON object in {file}");
+        if host == Host::Codex && super::installed(Registration::Compact(host), &settings)? {
+            ensure!(
+                self.codex_scope.is_none(),
+                "Codex Compact is registered in multiple scopes"
+            );
+            self.codex_scope = Some(scope);
+        }
         self.policy |= shell_policy(&settings);
         if settings["enabledPlugins"]
             .as_object()
@@ -154,24 +179,48 @@ impl Conflicts {
     }
 }
 
-fn conflicts(project: &Path) -> Result<Conflicts> {
+fn conflicts(host: Host, project: &Path) -> Result<Conflicts> {
     let mut result = Conflicts::default();
-    result.inspect(project, Host::Claude.file(), "project")?;
-    result.inspect(project, ".claude/settings.local.json", "project-local")?;
-    if let Some(directory) = env::var_os("CLAUDE_CONFIG_DIR") {
-        result.inspect(Path::new(&directory), "settings.json", "user")?;
+    if host != Host::Codex || !super::user_settings(project, host.file())? {
+        result.inspect(project, host.file(), "project", host)?;
+    }
+    let (variable, filename) = if host == Host::Claude {
+        result.inspect(
+            project,
+            ".claude/settings.local.json",
+            "project-local",
+            host,
+        )?;
+        ("CLAUDE_CONFIG_DIR", "settings.json")
     } else {
-        let home = paths::home_dir().context("Cannot inspect Claude user settings without HOME")?;
-        result.inspect(&home, Host::Claude.file(), "user")?;
+        ("CODEX_HOME", "hooks.json")
+    };
+    if let Some(directory) = env::var_os(variable) {
+        result.inspect(Path::new(&directory), filename, "user", host)?;
+    } else {
+        let home = paths::home_dir().context("Cannot inspect user settings without HOME")?;
+        result.inspect(&home, host.file(), "user", host)?;
     }
     Ok(result)
 }
 
-pub(super) fn preflight(project: &Path, mode: Mode, notes: &mut Vec<&'static str>) -> Result<()> {
+pub(super) fn preflight(
+    host: Host,
+    project: &Path,
+    global: bool,
+    mode: Mode,
+    notes: &mut Vec<&'static str>,
+) -> Result<()> {
     if mode == Mode::Uninstall {
         return Ok(());
     }
-    let conflicts = conflicts(project)?;
+    let conflicts = conflicts(host, project)?;
+    if let Some(scope) = conflicts.codex_scope {
+        ensure!(
+            mode != Mode::Install || global == (scope == "user"),
+            "Codex Compact is already installed in the {scope} scope; do not stack rewrites"
+        );
+    }
     if let Some(scope) = conflicts.rtk {
         ensure!(
             mode != Mode::Install,
@@ -189,11 +238,41 @@ pub(super) fn preflight(project: &Path, mode: Mode, notes: &mut Vec<&'static str
     Ok(())
 }
 
-fn rewrite(bytes: &[u8]) -> Option<Vec<u8>> {
+fn codex_request(payload: &Value) -> bool {
+    matches!(
+        payload["permission_mode"].as_str(),
+        Some("default" | "bypassPermissions")
+    ) && ["session_id", "turn_id", "tool_use_id", "model", "cwd"]
+        .iter()
+        .all(|key| payload[key].as_str().is_some_and(|text| !text.is_empty()))
+        && payload.get("transcript_path").is_some()
+        && payload.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| match key.as_str() {
+                "hook_event_name" | "tool_name" | "permission_mode" | "tool_input" => true,
+                "session_id" | "turn_id" | "tool_use_id" | "model" | "cwd" | "agent_id"
+                | "agent_type" => value.is_string(),
+                "transcript_path" => value.is_null() || value.is_string(),
+                "tool_target_is_remote" | "review_only" => value == false,
+                _ => false,
+            })
+        })
+        && payload["tool_input"]
+            .as_object()
+            .is_some_and(|fields| fields.len() == 1)
+}
+
+fn rewrite(host: Host, bytes: &[u8]) -> Option<Vec<u8>> {
     let mut payload = strict::decode(bytes).ok()?;
-    if payload["hook_event_name"] != EVENT
-        || payload["tool_name"] != "Bash"
-        || payload["permission_mode"] != "default"
+    if payload["hook_event_name"] != EVENT || payload["tool_name"] != "Bash" {
+        return None;
+    }
+    if host == Host::Codex {
+        if !codex_request(&payload)
+            || Path::new(payload["cwd"].as_str()?) != env::current_dir().ok()?
+        {
+            return None;
+        }
+    } else if payload["permission_mode"] != "default"
         || !payload
             .as_object()?
             .iter()
@@ -219,26 +298,34 @@ fn rewrite(bytes: &[u8]) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let argv: Vec<_> = input["command"].as_str()?.splitn(4, ' ').collect();
-    match argv.as_slice() {
-        ["git", "status"]
-        | ["cargo", "build" | "test" | "check"]
-        | [
-            "cargo",
-            "build" | "test" | "check",
-            "--locked" | "--workspace" | "--all-targets",
-        ] => {}
-        _ => return None,
+    let command = input["command"].as_str()?;
+    if host == Host::Codex {
+        if !crate::compact::codex_command(command) {
+            return None;
+        }
+    } else {
+        let argv: Vec<_> = command.splitn(4, ' ').collect();
+        match argv.as_slice() {
+            ["git", "status"]
+            | ["cargo", "build" | "test" | "check"]
+            | [
+                "cargo",
+                "build" | "test" | "check",
+                "--locked" | "--workspace" | "--all-targets",
+            ] => {}
+            _ => return None,
+        }
     }
-    input["command"] = Value::String(format!("keel run --compact -- {}", argv.join(" ")));
-    let output = serde_json::to_vec(&json!({
-        "hookSpecificOutput": {"hookEventName": EVENT, "updatedInput": input}
-    }))
-    .ok()?;
+    input["command"] = Value::String(format!("keel run --compact -- {command}"));
+    let mut proposal = json!({"hookEventName": EVENT, "updatedInput": input});
+    if host == Host::Codex {
+        proposal["permissionDecision"] = json!("allow");
+    }
+    let output = serde_json::to_vec(&json!({"hookSpecificOutput": proposal})).ok()?;
     (output.len() < OUTPUT_LIMIT).then_some(output)
 }
 
-fn proposal() -> Option<Vec<u8>> {
+fn proposal(host: Host) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     io::stdin()
         .lock()
@@ -248,20 +335,31 @@ fn proposal() -> Option<Vec<u8>> {
     if bytes.len() as u64 > INPUT_LIMIT {
         return None;
     }
-    let output = rewrite(&bytes)?;
-    let project = env::var_os("CLAUDE_PROJECT_DIR")
-        .map(PathBuf::from)
-        .or_else(|| env::current_dir().ok())?;
-    let conflicts = conflicts(&project).ok()?;
-    (conflicts.rtk.is_none() && !conflicts.policy).then_some(output)
+    let output = rewrite(host, &bytes)?;
+    let project = match host {
+        Host::Claude => env::var_os("CLAUDE_PROJECT_DIR")
+            .map(PathBuf::from)
+            .or_else(|| env::current_dir().ok())?,
+        Host::Codex => {
+            paths::select_root(&env::current_dir().ok()?, false, false)
+                .ok()?
+                .path
+        }
+        _ => return None,
+    };
+    let conflicts = conflicts(host, &project).ok()?;
+    (conflicts.rtk.is_none()
+        && !conflicts.policy
+        && (host != Host::Codex || conflicts.codex_scope.is_some()))
+    .then_some(output)
 }
 
 pub(crate) fn emit(host: Host) {
-    let output = if host == Host::Claude && !io::stdin().is_terminal() {
+    let output = if HOSTS.contains(&host) && !io::stdin().is_terminal() {
         let (sender, receiver) = mpsc::channel();
         std::thread::Builder::new()
             .spawn(move || {
-                let _ = sender.send(proposal());
+                let _ = sender.send(proposal(host));
             })
             .ok()
             .and_then(|_| receiver.recv_timeout(Duration::from_millis(250)).ok())
