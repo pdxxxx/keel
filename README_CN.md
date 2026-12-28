@@ -43,6 +43,10 @@ cargo install --git https://github.com/pdxxxx/keel --locked
 
 Linux（`x86_64`、`aarch64`）、macOS（`arm64`、`x86_64`）与 Windows（`x86_64`）预编译单文件也可从 [GitHub Releases](https://github.com/pdxxxx/keel/releases) 直接下载。
 
+### Claude Desktop
+
+在 [GitHub Releases](https://github.com/pdxxxx/keel/releases) 中下载匹配系统和架构的 `.mcpb`，用 Claude Desktop 打开并选择可信仓库。也可以使用已安装的 CLI：先用 `keel -C <仓库> desktop install --global --dry-run` 预览，去掉 `--dry-run` 再写入。如果 Magpie 已管理 Keel，请不要重复安装。[桌面接入与验证](docs/zh/guide/commands.md#claude-desktop)。
+
 ### 从旧版升级
 
 原来通过 npm 安装的机器（Node.js 20+）：

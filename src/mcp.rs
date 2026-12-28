@@ -650,6 +650,25 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+pub(crate) fn desktop_probe(mut roots: McpRoots) -> Result<Value> {
+    let mut call = |id: u32, method: &str| {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}});
+        handle_request(&mut roots, &request, None, None)
+            .ok_or_else(|| anyhow!("Missing local MCP response"))
+    };
+    let init = call(1, "initialize")?;
+    let catalog = call(2, "tools/list")?;
+    let tools = catalog["result"]["tools"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Invalid tool list"))?;
+    let has = |name: &str| tools.iter().any(|tool| tool["name"] == name);
+    Ok(json!({
+        "kind":"in-process-stdio-check","version":init["result"]["serverInfo"]["version"],
+        "keelTools":tools.len(),"context":has("keel_context"),"codeSearch":has("keel_code_search"),
+        "codeStatus":has("keel_code_status"),"projectLocked":roots.locked_root().is_some()
+    }))
+}
+
 fn handle_request(
     roots: &mut McpRoots,
     request: &Value,
@@ -675,11 +694,23 @@ fn handle_request(
     let result = match method {
         "initialize" => {
             roots.initialize(&request["params"]);
-            json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
-                "serverInfo": {"name": env!("CARGO_PKG_NAME"), "version": env!("CARGO_PKG_VERSION")}})
+            let mut init = json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
+                "serverInfo": {"name": env!("CARGO_PKG_NAME"), "version": env!("CARGO_PKG_VERSION")}});
+            if roots.desktop {
+                init["instructions"] = json!(crate::desktop::INSTRUCTIONS);
+            }
+            init
         }
         "ping" => json!({}),
-        "tools/list" => tools(&roots.memory_scope),
+        "tools/list" => {
+            let mut catalog = tools(&roots.memory_scope);
+            if roots.desktop && let Some(entries) = catalog["tools"].as_array_mut() {
+                for entry in entries {
+                    entry["inputSchema"]["properties"]["root"]["description"] = json!(crate::desktop::ROOT_HINT);
+                }
+            }
+            catalog
+        }
         "tools/call" => {
             let params = &request["params"];
             let Some(name) = params["name"].as_str().filter(|name| !name.is_empty()) else {
@@ -740,7 +771,7 @@ fn handle_request(
                 };
                 match resolve_call() {
                     Ok((selection, rebased)) => {
-                        if !selection.fallback && args["noSync"] != true && validate_arguments(name, args).is_ok()
+                        if !roots.desktop && !selection.fallback && args["noSync"] != true && validate_arguments(name, args).is_ok()
                             && let Some(watch_roots) = watch_roots {
                             let _ = watch_roots.send(selection.path.clone());
                         }
@@ -951,7 +982,7 @@ pub fn serve_session(
         watchers.reap();
         for root in watch_rx.try_iter() { if !eof { watchers.touch(&root, roots.locked_root()); } }
         remote.poll(&flags, &mut output, &watch_tx, eof)?;
-        if !eof && let Ok(selected) = roots.for_call("keel_code_status", None, &[])
+        if !eof && !roots.desktop && let Ok(selected) = roots.for_call("keel_code_status", None, &[])
             && !selected.fallback
             && watched_root.as_ref() != Some(&selected.path)
         {

@@ -57,6 +57,29 @@ keel gain --project --daily --json
 
 [本地缓存](../../compact-storage.md)默认明文保存符合条件的完整输出，包含其中的敏感信息。文件沿用操作系统默认权限，大日志可能占满磁盘。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。用户已配置可信服务端时，默认在后台合并上报已注册项目的聚合计数，不发送输出原文。用 `KEEL_COMPACT_AUTO_SYNC=off` 关闭自动上报，或在用户配置的 `context` 下设置 `compactAutoSync: false`。`keel gain --sync` 立即上报当前项目，加 `--dry-run` 只预览。
 
+## Claude Desktop
+
+Chat 和本地 Cowork 可以调用桌面 MCP。使用 [GitHub 发布页](https://github.com/pdxxxx/keel/releases) 上匹配系统和架构的 `.mcpb`，在 Claude Desktop 中安装并选择一个可信项目。扩展自带可执行文件，不需要另装 CLI。也可用已有 CLI 直连。**扩展、直连和 Magpie 只选一种**，避免重复注册。
+
+```sh
+keel desktop status --probe --json
+keel -C <仓库> desktop install --global --dry-run
+keel -C <仓库> desktop install --global
+keel desktop uninstall --global --dry-run
+```
+
+直连与扩展都使用本机项目根目录，默认记忆范围为项目。Cowork 省略 `root` 或传 `.`，不要传虚拟机路径。云端 Cowork 不能使用本机配置。仅连接桌面 MCP 不会启动监听；调用检索仍遵循项目的远端配置。只有受信任的仓库才适合开放任务写入和执行验证。切换直连仓库前先核对 `status`，再用 `uninstall --global` 移除 Keel 管理的条目。不会删除其他服务器、CLI、扩展或项目数据。
+
+本地 Code 共用 Claude Code 配置。不为聊天或 Cowork 注册命令改写。以下预览会同时影响本地 CLI 和 Code 标签页，去掉 `--dry-run` 才写入：
+
+```sh
+keel hook install --host claude-desktop-code --compact --with-reminder --global --powershell --dry-run
+```
+
+`--powershell` 只在显式安装时将 PowerShell 加入 Bash 匹配范围。省略时保留已有选择。改回只用 Bash，先卸载该 Compact 注册，再不带 `--powershell` 重新安装。权限规则、沙箱和不支持的输入仍可能使改写不生效。
+
+完全退出并重新打开 Claude Desktop。在新对话中仅要求调用 `keel_context` 并核实实际返回的项目。配置文件、扩展清单或进程内自检都不能代替真实调用。[详细说明](../../claude-desktop.md)。
+
 ## `keel hook`
 
 用 `keel doctor --global` 查看当前客户端版本、MCP、提醒、自动压缩、Codex 信任记录和自动上报状态。

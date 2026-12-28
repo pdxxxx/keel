@@ -1,5 +1,12 @@
 # 更新日志
 
+## 4.10.0 - 2026-12-28
+
+- 新增 Claude Desktop 原生扩展，选择对应平台的 `.mcpb` 安装。也可运行 `keel -C <仓库> desktop install --global --dry-run` 预览直连配置。两种方式选一种即可。
+- 桌面启动器将 MCP 根目录锁定在所选的本机项目，记忆仅限项目。Chat 与本地 Cowork 可省略 `root`，无需传入虚拟机挂载路径。连接时不启动后台监听。
+- Desktop 本地 Code 与 Claude Code 共用 Hook。可用别名 `--host claude-desktop-code`；安装 Compact 时显式加 `--powershell` 可在 Bash 之外启用 PowerShell，不改变宿主信任和权限。
+- 新增 `keel desktop status --probe`，并在 `keel doctor --global --probe` 中区分桌面注册和诊断证据。进程内 stdio 自检不等于真实桌面会话已连接。
+
 ## 4.9.0 - 2026-12-28
 
 - 代码检索按模式分别设置客户端远程时限：Lexical 8 秒、Auto 50 秒、Deep 120 秒。显式设置更短的 `context.timeoutMs` 仍然生效。

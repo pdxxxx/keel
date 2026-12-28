@@ -29,6 +29,24 @@ keel hook install --host antigravity --compact --dry-run
 keel hook status --host antigravity --global --compact
 ```
 
+### Claude Desktop Code
+
+`--host claude-desktop-code` names the same registration as `--host claude`.
+It is not another file or another registered hook. For local Code sessions
+that use the PowerShell tool, preview the shared opt-in:
+
+```sh
+keel hook install --host claude-desktop-code --global --compact --powershell --dry-run
+keel hook status --host claude-desktop-code --global --compact --json
+```
+
+Omit `--dry-run` to apply. A plain install preserves existing PowerShell opt-in;
+to revert to Bash-only, uninstall and reinstall this Compact registration
+without the flag. Keel never changes trust or permission mode. PowerShell
+uses the same restricted command checks and requires a matching explicit
+registration. This does not add shell hooks to Chat or Cowork.
+See [Desktop setup](./claude-desktop.md).
+
 ### Check and repair several hosts
 
 ```sh

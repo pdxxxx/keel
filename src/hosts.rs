@@ -10,7 +10,7 @@ use std::{env, fs, io::Read, path::Path, time::Duration};
 
 const LIMIT: u64 = 4 * 1024 * 1024;
 
-fn read(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read(path: &Path) -> Result<Option<String>> {
     settings::no_links(path)?;
     if !path.try_exists()? {
         return Ok(None);
@@ -24,7 +24,7 @@ fn read(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-fn json_settings(path: &Path) -> Result<Value> {
+pub(crate) fn json_settings(path: &Path) -> Result<Value> {
     let Some(text) = read(path)? else {
         return Ok(json!({}));
     };
@@ -94,7 +94,7 @@ fn trust(
     "not-installed"
 }
 
-fn local_route(address: &str, host: Host) -> bool {
+fn local_route(address: &str, routes: &[&str]) -> bool {
     let Ok(url) = url::Url::parse(address) else {
         return false;
     };
@@ -104,15 +104,15 @@ fn local_route(address: &str, host: Host) -> bool {
         && url.query().is_none()
         && url.fragment().is_none()
         && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
-        && match host {
-            Host::Codex => url.path() == "/mcp/magpie/hub/codex",
-            Host::Claude => url.path() == "/mcp/magpie/hub/claude",
-            Host::Antigravity => matches!(
-                url.path(),
-                "/mcp/magpie/hub/agy" | "/mcp/magpie/hub/antigravity"
-            ),
-            _ => false,
-        }
+        && routes.contains(&url.path())
+}
+
+pub(crate) fn desktop_probe(address: &str) -> Result<Value> {
+    ensure!(
+        local_route(address, &["/mcp/magpie/hub/claude-desktop"]),
+        "Not a local Desktop route"
+    );
+    probe(address)
 }
 
 fn probe(address: &str) -> Result<Value> {
@@ -193,7 +193,13 @@ fn probe(address: &str) -> Result<Value> {
 fn mcp(host: Host, address: Option<&str>, direct: bool, live: bool) -> Value {
     let mut report = json!({"direct":direct,"magpie":address.is_some(),"probe":"not-requested"});
     if live {
-        report["probe"] = match address.filter(|url| local_route(url, host)) {
+        let routes: &[&str] = match host {
+            Host::Codex => &["/mcp/magpie/hub/codex"],
+            Host::Claude => &["/mcp/magpie/hub/claude"],
+            Host::Antigravity => &["/mcp/magpie/hub/agy", "/mcp/magpie/hub/antigravity"],
+            _ => &[],
+        };
+        report["probe"] = match address.filter(|url| local_route(url, routes)) {
             Some(url) => probe(url).unwrap_or_else(|_| json!({"reachable":false})),
             None => json!("no-supported-loopback-route"),
         };
@@ -265,9 +271,14 @@ pub(crate) fn check(root: &paths::RootSelection, live: bool) -> Result<Value> {
                 compact.then_some(root.path.as_path()),
             )?;
             let data = serde_json::to_value(report)?;
-            Ok(
-                json!({"installed":data["targets"][0]["installed"],"event":data["targets"][0]["event"],"notes":data["notes"]}),
-            )
+            let entry = &data["targets"][0];
+            let mut status = json!({
+                "installed":entry["installed"], "event":entry["event"], "notes":data["notes"]
+            });
+            if let Some(enabled) = entry.get("powershell") {
+                status["powershell"] = enabled.clone();
+            }
+            Ok(status)
         };
         let (mcp, trust) = integration(&global.path, host, live)
             .unwrap_or_else(|_| (json!("invalid-settings"), json!("unknown")));
@@ -277,6 +288,11 @@ pub(crate) fn check(root: &paths::RootSelection, live: bool) -> Result<Value> {
             "compact":status(true).unwrap_or_else(|_| json!({"error":"settings-unavailable"}))
         }));
     }
+    let claude = hosts
+        .iter()
+        .find(|entry| entry["host"] == "claude")
+        .context("Missing Claude host")?;
+    hosts.push(crate::desktop::diagnostic(claude, live));
     let enabled = !root.fallback && compact_store::automatic_reporting(&root.path);
     Ok(json!({
         "clientVersion": env!("CARGO_PKG_VERSION"), "executable":env::current_exe()?.display().to_string(),

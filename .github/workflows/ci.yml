@@ -38,6 +38,8 @@ jobs:
             --test compact_verify --test compact_hooks --test compact_store
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo build --release --locked
+      - name: Check Desktop bundles with the release binary
+        run: python -I .github/test-pack-desktop.py ${{ runner.os == 'Windows' && 'keel-windows-x86_64.exe' || 'keel-linux-x86_64' }}
       - name: Check this repository with the release binary
         shell: bash
         run: |

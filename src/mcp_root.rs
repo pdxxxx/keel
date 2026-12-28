@@ -48,6 +48,7 @@ fn file_uri(raw: &str) -> Option<PathBuf> {
 #[derive(Clone)]
 pub struct McpRoots {
     pub(crate) memory_scope: String,
+    pub(crate) desktop: bool,
     cwd: PathBuf,
     startup: Option<PathBuf>,
     locked: Option<PathBuf>,
@@ -75,6 +76,7 @@ impl McpRoots {
         };
         Ok(Self {
             memory_scope: if lock_root { "project" } else { "all" }.to_owned(),
+            desktop: false,
             cwd,
             startup,
             locked,
@@ -124,6 +126,9 @@ impl McpRoots {
     }
 
     pub(super) fn initialize(&mut self, params: &Value) {
+        if self.desktop {
+            return;
+        }
         self.client_roots = params["capabilities"]["roots"].is_object();
         self.workspaces = self.candidates(
             params["rootUri"].as_str().into_iter().chain(
@@ -203,6 +208,16 @@ impl McpRoots {
         );
         if let Some(raw) = raw.filter(|raw| !trim(raw).is_empty()) {
             let requested = Path::new(trim(raw));
+            if self.desktop && requested != Path::new(".") {
+                ensure!(
+                    requested.is_absolute()
+                        && !requested
+                            .components()
+                            .any(|part| part == std::path::Component::ParentDir),
+                    "Desktop uses the selected host repository; omit root instead of passing a guest path"
+                );
+                self.check_lock(requested, raw)?;
+            }
             let directory = if requested.is_absolute() {
                 requested.to_owned()
             } else {

@@ -57,6 +57,17 @@ keel gain --project --daily --json
 
 The [local cache](../compact-storage.md) saves complete eligible output as plain text by default, including secrets. Files use ordinary OS permissions. Large logs can fill the disk. Set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` to disable storage before sensitive work. For a trusted user-configured endpoint, registered projects automatically report aggregate counts (not transcripts) in the background. Disable it with `KEEL_COMPACT_AUTO_SYNC=off`. Use `keel gain --sync` for an immediate single-project upload, or add `--dry-run` to preview without sending.
 
+## Claude Desktop
+
+For Chat and local Cowork choose a native Desktop bundle or a single project-locked CLI entry. Local Code shares Claude Code settings. See [Claude Desktop](../claude-desktop.md) for paths, conflict checks and host testing.
+
+```sh
+keel desktop status [--probe] [--json]
+keel -C <repo> desktop install --global [--dry-run] [--json]
+keel desktop uninstall --global [--dry-run] [--json]
+keel hook install --host claude-desktop-code --compact --with-reminder --global --powershell --dry-run
+```
+
 ## `keel hook`
 
 Run `keel doctor --global` for local integration diagnostics. Add `--probe` to check

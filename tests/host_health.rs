@@ -9,6 +9,7 @@ fn command(home: &Path, project: &Path) -> Command {
         .env("USERPROFILE", home)
         .env("LOCALAPPDATA", home.join("state"))
         .env("APPDATA", home.join("app"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
         .env("KEEL_CEILING_DIRS", home.parent().unwrap())
         .env_remove("CODEX_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
@@ -80,8 +81,14 @@ fn explicit_three_host_repair_preflights_before_writes_and_never_grants_trust() 
     assert_eq!(report["autoSyncEnabled"], false);
     assert_eq!(report["hosts"][0]["trust"]["compact"], "not-recorded");
     let hosts = report["hosts"].as_array().unwrap();
-    assert_eq!(hosts.len(), 3);
-    for host in hosts {
+    assert_eq!(hosts.len(), 4);
+    let desktop = &hosts[3];
+    assert_eq!(desktop["host"], "claude-desktop");
+    assert_eq!(desktop["surfaces"]["code"]["compact"], hosts[1]["compact"]);
+    assert_eq!(desktop["surfaces"]["chat"]["shellHooks"], false);
+    assert_eq!(desktop["surfaces"]["cowork"]["cloudUsesLocalMcp"], false);
+    assert_eq!(desktop["mcp"]["configExists"], false);
+    for host in &hosts[..3] {
         assert_eq!(host["compact"]["installed"], true, "{host}");
         assert_eq!(host["reminder"]["installed"], true, "{host}");
     }

@@ -97,9 +97,11 @@ enum Action {
     Doctor {
         #[arg(long, help = "Inspect user integrations instead of repository health")]
         global: bool,
-        #[arg(long, requires = "global", help = "Also list tools on configured local Magpie routes")]
+        #[arg(long, requires = "global", help = "Check configured local Magpie routes and managed Desktop stdio")]
         probe: bool,
     },
+    #[command(subcommand, about = "Manage local Claude Desktop MCP for Chat and Cowork")]
+    Desktop(Desktop),
     #[command(
         subcommand,
         about = "Manage optional reminders and separately enabled shell compaction"
@@ -387,7 +389,12 @@ struct HookEdit {
 #[derive(Subcommand)]
 enum Hook {
     /// Register a command in the selected host settings
-    Install(HookEdit),
+    Install {
+        #[command(flatten)]
+        options: HookEdit,
+        #[arg(long, requires = "compact", help = "Also match PowerShell for the shared Claude Code Compact hook")]
+        powershell: bool,
+    },
     /// Remove only the selected Keel registration
     Uninstall(HookEdit),
     /// Check registrations without changing settings
@@ -396,7 +403,7 @@ enum Hook {
             long,
             visible_alias = "host",
             default_value = "all",
-            value_name = "claude|codex|antigravity|gemini|cursor|all"
+            value_name = "claude|claude-desktop-code|codex|antigravity|gemini|cursor|all"
         )]
         target: hook::Target,
         #[arg(long, help = "Check shell compaction instead of reminders")]
@@ -411,6 +418,32 @@ enum Hook {
         #[arg(long)]
         compact: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum Desktop {
+    #[command(about = "Inspect Claude Desktop MCP registration without modifying it")]
+    Status {
+        #[arg(long, help = "Check Keel's stdio handshake or a supported local Magpie route")]
+        probe: bool,
+    },
+    #[command(about = "Connect Claude Desktop to this marked repository only")]
+    Install(DesktopEdit),
+    #[command(about = "Remove only the Keel-managed Desktop entry")]
+    Uninstall(DesktopEdit),
+    #[command(about = "Serve local Desktop stdio locked to one host project")]
+    Serve {
+        #[arg(long, value_name = "ABSOLUTE_DIRECTORY")]
+        repo: PathBuf,
+    },
+}
+
+#[derive(Args)]
+struct DesktopEdit {
+    #[arg(long, required = true, help = "Explicitly target your user-level Desktop configuration")]
+    global: bool,
+    #[arg(long, help = "Preview changes without creating files")]
+    dry_run: bool,
 }
 
 #[derive(Subcommand)]
@@ -727,6 +760,33 @@ pub(crate) fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if let Action::Desktop(action) = &cli.command {
+        return match action {
+            Desktop::Serve { repo } => {
+                ensure!(cli.root.is_none() && !cli.json, "Desktop stdio uses only --repo");
+                let roots = crate::desktop::roots(repo)?;
+                let _interrupt = verify::install_interrupt_handler()?;
+                mcp::serve_session(
+                    roots,
+                    BufReader::new(io::stdin()),
+                    BufWriter::new(io::stdout().lock()),
+                )?;
+                Ok(())
+            }
+            Desktop::Status { probe } => cli.print(&crate::desktop::status(*probe)?),
+            Desktop::Install(opts) => {
+                ensure!(opts.global, "Desktop installation requires --global");
+                let cwd = env::current_dir()?;
+                let start = cli.root.as_ref().map_or_else(|| cwd.clone(), |dir| cwd.join(dir));
+                let selected = paths::select_root(&start, cli.root.is_some(), true)?;
+                cli.print(&crate::desktop::edit(Some(&selected.path), opts.dry_run)?)
+            }
+            Desktop::Uninstall(opts) => {
+                ensure!(opts.global, "Desktop removal requires --global");
+                cli.print(&crate::desktop::edit(None, opts.dry_run)?)
+            }
+        };
+    }
     let cwd = env::current_dir()?;
     if let Action::Mcp {
         lock_root,
@@ -750,9 +810,10 @@ pub(crate) fn run() -> Result<()> {
         .as_ref()
         .map_or_else(|| cwd.clone(), |path| cwd.join(path));
     if let Action::Hook(action) = &cli.command {
+        let powershell = matches!(action, Hook::Install { powershell: true, .. });
         let (targets, global, mode, dry_run, compact, with_reminder) = match action {
-            Hook::Install(opts) | Hook::Uninstall(opts) => {
-                let mode = if matches!(action, Hook::Install(_)) {
+            Hook::Install { options: opts, .. } | Hook::Uninstall(opts) => {
+                let mode = if matches!(action, Hook::Install { .. }) {
                     hook::Mode::Install
                 } else {
                     hook::Mode::Uninstall
@@ -766,6 +827,10 @@ pub(crate) fn run() -> Result<()> {
             } => (std::slice::from_ref(target), *global, hook::Mode::Status, false, *compact, false),
             Hook::Emit { .. } => unreachable!(),
         };
+        ensure!(
+            !powershell || targets == [hook::Target::single(hook::Host::Claude)],
+            "--powershell needs one Claude Code host"
+        );
         for (index, &target) in targets.iter().enumerate() {
             ensure!(!targets[..index].contains(&target), "Duplicate host selection");
             if compact {
@@ -792,7 +857,9 @@ pub(crate) fn run() -> Result<()> {
                 if with_reminder {
                     reports.push(hook::configure(&selection, target, global, mode, preview, None)?);
                 }
-                reports.push(hook::configure(&selection, target, global, mode, preview, compact_root)?);
+                reports.push(hook::configure_with_powershell(
+                    &selection, target, global, mode, preview, compact_root, powershell,
+                )?);
             }
             Ok(reports)
         };
@@ -1238,6 +1305,6 @@ pub(crate) fn run() -> Result<()> {
             opts.backup.dry_run,
             opts.force,
         )?),
-        Action::Mcp { .. } | Action::Hook(_) => Ok(()),
+        Action::Mcp { .. } | Action::Hook(_) | Action::Desktop(_) => Ok(()),
     }
 }

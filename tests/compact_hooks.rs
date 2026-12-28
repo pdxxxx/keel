@@ -15,6 +15,15 @@ const COMPACT: &str = "keel hook emit --host claude --compact";
 const INSTALL: &[&str] = &["hook", "install", "--host", "claude", "--compact"];
 const STATUS: &[&str] = &["hook", "status", "--host", "claude", "--compact"];
 const REMOVE: &[&str] = &["hook", "uninstall", "--host", "claude", "--compact"];
+const DESKTOP: &str = "claude-desktop-code";
+const POWERSHELL: &[&str] = &[
+    "hook",
+    "install",
+    "--host",
+    DESKTOP,
+    "--compact",
+    "--powershell",
+];
 const CODEX: &str = ".codex/hooks.json";
 const CODEX_INSTALL: &[&str] = &["hook", "install", "--host", "codex", "--compact"];
 const CODEX_STATUS: &[&str] = &["hook", "status", "--host", "codex", "--compact"];
@@ -220,6 +229,135 @@ fn claude_proposes_exact_argv_and_preserves_supported_input_without_execution_or
         listener.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+}
+
+fn powershell_payload(command: &str) -> Value {
+    let mut request = payload(command);
+    request["tool_name"] = json!("PowerShell");
+    request
+}
+
+#[test]
+fn desktop_code_shares_claude_hooks_and_only_upgrades_the_owned_entry() {
+    let fixture = Fixture::marked();
+    let reminder = fixture.ok(&["hook", "install", "--host", DESKTOP]);
+    assert_eq!(reminder["targets"][0]["host"], "claude");
+    assert!(reminder["targets"][0].get("powershell").is_none());
+    assert_eq!(fixture.ok(INSTALL)["targets"][0]["powershell"], false);
+    let foreign = json!({"type":"command","command":"audit"});
+    let mut settings = fixture.settings();
+    settings["hooks"]["PreToolUse"][0]["hooks"]
+        .as_array_mut()
+        .unwrap()
+        .push(foreign.clone());
+    put(&fixture.project.join(SETTINGS), settings.to_string());
+    let mut request = powershell_payload("git status");
+    request["tool_input"]["description"] = json!("status");
+    request["tool_input"]["timeout"] = json!(5000);
+    assert_eq!(fixture.dispatch(request.clone()), json!({}));
+    let before = fixture.snapshot();
+    let preview = fixture.ok(&[POWERSHELL, &["--dry-run"]].concat());
+    assert_eq!(preview["targets"][0]["powershell"], false);
+    assert_eq!(fixture.snapshot(), before);
+    let install = fixture.ok(POWERSHELL);
+    assert_eq!(install["targets"][0]["powershell"], true);
+    assert_eq!(fixture.ok(STATUS)["targets"], install["targets"]);
+    assert_eq!(fixture.ok(INSTALL)["skipped"], json!([SETTINGS]));
+    assert_eq!(fixture.ok(POWERSHELL)["skipped"], json!([SETTINGS]));
+    assert_eq!(
+        fixture.settings()["hooks"]["PreToolUse"],
+        json!([
+            {"matcher":"^Bash$","hooks":[foreign]},
+            {"matcher":"^(Bash|PowerShell)$","hooks":[{"type":"command","command":COMPACT}]}
+        ])
+    );
+    let expected = json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{
+        "command":"keel run --compact -- git status","description":"status","timeout":5000
+    }}});
+    assert_eq!(fixture.dispatch(request.clone()), expected);
+    assert_eq!(
+        wire(fixture.command(), DESKTOP, request.to_string().as_bytes()),
+        expected
+    );
+    assert_ne!(fixture.dispatch(payload("git status")), json!({}));
+    fixture.ok(REMOVE);
+    assert_eq!(fixture.dispatch(request), json!({}));
+    fixture.ok(&["hook", "uninstall", "--host", DESKTOP]);
+    assert_eq!(
+        fixture.settings(),
+        json!({"hooks":{"PreToolUse":[{"matcher":"^Bash$","hooks":[foreign]}]}})
+    );
+}
+
+#[test]
+fn powershell_requires_a_single_claude_compact_install_and_fails_open_on_uncertainty() {
+    let fixture = Fixture::marked();
+    let before = fixture.snapshot();
+    fixture.fail(&["hook", "install", "--host", DESKTOP, "--powershell"]);
+    fixture.fail(&[CODEX_INSTALL, &["--powershell"]].concat());
+    fixture.fail(&[REMOVE, &["--powershell"]].concat());
+    fixture.fail(&[
+        "hook",
+        "install",
+        "--host",
+        "claude,codex",
+        "--compact",
+        "--powershell",
+    ]);
+    assert_eq!(fixture.snapshot(), before);
+    fixture.ok(&[POWERSHELL, &["--global"]].concat());
+    let request = powershell_payload("cargo check");
+    assert_ne!(fixture.dispatch(request.clone()), json!({}));
+    for command in [
+        "git status | Out-File log",
+        "git status; whoami",
+        "git $(pwd)",
+        "git status `n",
+        "git --% status",
+        "pwsh -c git status",
+    ] {
+        assert_eq!(fixture.dispatch(powershell_payload(command)), json!({}));
+    }
+    for (field, value) in [
+        ("permission_mode", json!("plan")),
+        ("tool_name", json!("powershell")),
+        ("hook_event_name", json!("PermissionRequest")),
+        (
+            "tool_input",
+            json!({"command":"cargo check","unknown":true}),
+        ),
+        ("unknown", json!(false)),
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = value;
+        assert_eq!(fixture.dispatch(invalid), json!({}));
+    }
+    let local = fixture.project.join(LOCAL);
+    for kind in ["allow", "ask", "deny"] {
+        put(
+            &local,
+            json!({"permissions":{kind:["PowerShell(cargo *)"]}}).to_string(),
+        );
+        assert_eq!(fixture.dispatch(request.clone()), json!({}));
+    }
+    let mut conflict = rtk("rtk rewrite");
+    conflict["hooks"]["PreToolUse"][0]["matcher"] = json!("^PowerShell$");
+    put(&local, conflict.to_string());
+    assert_eq!(fixture.dispatch(request.clone()), json!({}));
+    assert!(
+        fixture
+            .fail(&[POWERSHELL, &["--global"]].concat())
+            .contains("RTK")
+    );
+    fixture.ok(&[
+        "hook",
+        "uninstall",
+        "--host",
+        DESKTOP,
+        "--compact",
+        "--global",
+    ]);
+    assert!(!fixture.home.join(SETTINGS).exists());
 }
 
 #[test]

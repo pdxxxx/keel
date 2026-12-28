@@ -5,6 +5,7 @@ mod compact_store;
 mod config;
 mod context;
 mod context_client;
+mod desktop;
 mod doctor;
 mod evidence;
 mod git;

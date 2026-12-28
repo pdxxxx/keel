@@ -43,6 +43,10 @@ cargo install --git https://github.com/pdxxxx/keel --locked
 
 Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) are also attached to [GitHub Releases](https://github.com/pdxxxx/keel/releases).
 
+### Claude Desktop
+
+Choose the [release](https://github.com/pdxxxx/keel/releases) `.mcpb` matching your OS and CPU, open it in Claude Desktop, and select a trusted Git or Keel project. Or use the installed CLI: `keel -C <repo> desktop install --global --dry-run`, then omit `--dry-run` to apply. Do not install a second copy if Magpie already manages Keel. [Setup, permissions and verification](docs/claude-desktop.md).
+
 ### Upgrading
 
 For an existing npm installation (Node.js 20+):
@@ -100,6 +104,7 @@ Global flags include `-C, --root <PATH>` and `--json`. Repository writes require
 | `keel init` | Creates `.keel/`, detects scripts, installs 6 skills including `keel-align`, and updates `AGENTS.md` and any existing `CLAUDE.md`. Pass `--claude` to create `CLAUDE.md` if missing; `--reset-config` to replace existing config. |
 | `keel update` | Refreshes managed blocks and templates; use `--dry-run` to preview. |
 | `keel doctor` | Validates `.keel/config.yaml`, managed `AGENTS.md` and `CLAUDE.md` markers, repository hook settings, `git`, and stale rules. |
+| `keel desktop` | Inspect, install, or remove a project-locked Claude Desktop MCP entry. Desktop Code shares Claude Code hooks. |
 | `keel hook` | `install`, `status`, `uninstall` and read-only `emit` for Claude, Codex, Antigravity, Gemini and Cursor. |
 | `keel run` / `compact` | [Run literal arguments once or reduce stdin](docs/compact-engine.md). For configured gates use [`keel verify --compact`](docs/compact-verify.md). |
 | `keel output` / `gain` | [List and recover local outputs, or summarize measured characters](docs/compact-storage.md). Automatic aggregate reporting is on for trusted user-configured destinations. |

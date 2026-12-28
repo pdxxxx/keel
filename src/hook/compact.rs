@@ -54,11 +54,15 @@ fn shell_matcher(matcher: Option<&Value>, tool: &str) -> bool {
             .map_or(true, |pattern| pattern.is_match(tool))
 }
 
-fn shell_policy(host: Host, settings: &Value) -> bool {
+fn shell_policy(host: Host, settings: &Value, powershell: bool) -> bool {
     if settings
         .get("disableAllHooks")
         .is_some_and(|flag| flag != false)
         || settings.get("sandbox").is_some()
+        || (powershell
+            && settings
+                .get("allowManagedHooksOnly")
+                .is_some_and(|flag| flag != false))
     {
         return true;
     }
@@ -75,7 +79,9 @@ fn shell_policy(host: Host, settings: &Value) -> bool {
                     rules.iter().any(|rule| {
                         rule.as_str().is_none_or(|text| {
                             let text = text.trim_start();
-                            text.starts_with("Bash") || text.starts_with('*')
+                            text.starts_with("Bash")
+                                || text.starts_with('*')
+                                || (powershell && text.starts_with("PowerShell"))
                         })
                     })
                 })
@@ -88,6 +94,7 @@ struct Conflicts {
     rtk: Option<&'static str>,
     policy: bool,
     compact_scope: Option<&'static str>,
+    powershell: bool,
 }
 
 fn local_root(root: &Path) -> Result<()> {
@@ -153,9 +160,15 @@ impl Conflicts {
         let Some(settings) = Self::settings(root, file, scope)? else {
             return Ok(());
         };
-        if matches!(host, Host::Codex | Host::Antigravity)
-            && super::installed(Registration::Compact(host), &settings)?
+        let registration = Registration::Compact(host);
+        if (matches!(host, Host::Codex | Host::Antigravity)
+            || (self.powershell && registration.has_powershell(&settings)))
+            && super::installed(registration, &settings)?
         {
+            ensure!(
+                scope != "project-local",
+                "Unexpected project-local Compact registration"
+            );
             ensure!(
                 self.compact_scope.is_none(),
                 "{host:?} Compact is registered in multiple scopes"
@@ -165,7 +178,7 @@ impl Conflicts {
         if host == Host::Antigravity {
             return antigravity::inspect_hooks(self, &settings, scope);
         }
-        self.policy |= shell_policy(host, &settings);
+        self.policy |= shell_policy(host, &settings, self.powershell);
         if settings["enabledPlugins"]
             .as_object()
             .is_some_and(|plugins| {
@@ -186,7 +199,11 @@ impl Conflicts {
                     .as_array()
                     .context("Expected an array of PreToolUse groups")?;
                 for group in groups {
-                    if mentions_rtk(group) && shell_matcher(group.get("matcher"), "Bash") {
+                    let matcher = group.get("matcher");
+                    if mentions_rtk(group)
+                        && (shell_matcher(matcher, "Bash")
+                            || (self.powershell && powershell_matcher(matcher)))
+                    {
                         self.rtk = Some(scope);
                         continue;
                     }
@@ -204,9 +221,21 @@ impl Conflicts {
     }
 }
 
-fn conflicts(host: Host, project: &Path) -> Result<Conflicts> {
-    let mut result = Conflicts::default();
-    if host == Host::Claude || !super::user_settings(project, host.file())? {
+fn powershell_matcher(matcher: Option<&Value>) -> bool {
+    shell_matcher(matcher, "PowerShell")
+        || matcher.and_then(Value::as_str).is_some_and(|pattern| {
+            pattern
+                .split([',', '|'])
+                .any(|tool| matches!(tool.trim(), "Bash" | "PowerShell"))
+        })
+}
+
+fn conflicts(host: Host, project: &Path, powershell: bool) -> Result<Conflicts> {
+    let mut result = Conflicts {
+        powershell,
+        ..Conflicts::default()
+    };
+    if (host == Host::Claude && !powershell) || !super::user_settings(project, host.file())? {
         result.inspect(project, host.file(), "project", host)?;
     }
     if host == Host::Antigravity {
@@ -240,12 +269,13 @@ pub(super) fn preflight(
     project: &Path,
     global: bool,
     mode: Mode,
+    powershell: bool,
     notes: &mut Vec<&'static str>,
 ) -> Result<()> {
     if mode == Mode::Uninstall {
         return Ok(());
     }
-    let conflicts = conflicts(host, project)?;
+    let conflicts = conflicts(host, project, powershell)?;
     if let Some(scope) = conflicts.compact_scope {
         ensure!(
             mode != Mode::Install || global == (scope == "user"),
@@ -296,10 +326,15 @@ fn wrapped_command(command: &str) -> Option<String> {
     crate::compact::codex_command(command).then(|| format!("keel run --compact -- {command}"))
 }
 
-fn bash_rewrite(host: Host, mut payload: Value) -> Option<Value> {
-    if payload["hook_event_name"] != EVENT || payload["tool_name"] != "Bash" {
+fn shell_rewrite(host: Host, mut payload: Value) -> Option<(Value, bool)> {
+    if payload["hook_event_name"] != EVENT {
         return None;
     }
+    let powershell = match payload["tool_name"].as_str()? {
+        "Bash" => false,
+        "PowerShell" if host == Host::Claude => true,
+        _ => return None,
+    };
     if host == Host::Codex {
         if !codex_request(&payload)
             || Path::new(payload["cwd"].as_str()?) != env::current_dir().ok()?
@@ -318,8 +353,14 @@ fn bash_rewrite(host: Host, mut payload: Value) -> Option<Value> {
             | "agent_type" | "session_name" | "prompt_id" | "scratchpad_dir" | "model" => {
                 value.is_string()
             }
-            "effort" => value["level"].is_string(),
-            "context_window" => value["context_window_size"].is_u64(),
+            "effort" => {
+                value["level"].is_string()
+                    && value.as_object().is_some_and(|fields| fields.len() == 1)
+            }
+            "context_window" => {
+                value["context_window_size"].is_u64()
+                    && value.as_object().is_some_and(|fields| fields.len() == 1)
+            }
             _ => false,
         })
     {
@@ -343,7 +384,7 @@ fn bash_rewrite(host: Host, mut payload: Value) -> Option<Value> {
     if host == Host::Codex {
         proposal["permissionDecision"] = json!("allow");
     }
-    Some(json!({"hookSpecificOutput": proposal}))
+    Some((json!({"hookSpecificOutput": proposal}), powershell))
 }
 
 fn proposal(host: Host) -> Option<Vec<u8>> {
@@ -359,7 +400,7 @@ fn proposal(host: Host) -> Option<Vec<u8>> {
     let payload = strict::decode(&bytes).ok()?;
     let (conflicts, response) = match host {
         Host::Claude | Host::Codex => {
-            let response = bash_rewrite(host, payload)?;
+            let (response, powershell) = shell_rewrite(host, payload)?;
             let project = if host == Host::Claude {
                 env::var_os("CLAUDE_PROJECT_DIR")
                     .map(PathBuf::from)
@@ -369,11 +410,23 @@ fn proposal(host: Host) -> Option<Vec<u8>> {
                     .ok()?
                     .path
             };
-            (conflicts(host, &project).ok()?, response)
+            let conflicts = conflicts(host, &project, powershell).ok()?;
+            if powershell && conflicts.compact_scope == Some("project") {
+                if paths::nearest_repo(&project)? != project {
+                    return None;
+                }
+                let marker = if project.join(".keel/config.yaml").is_file() {
+                    ".keel/config.yaml"
+                } else {
+                    ".git"
+                };
+                paths::check_write(&project, &project.join(marker)).ok()?;
+            }
+            (conflicts, response)
         }
         Host::Antigravity => {
             let (root, response) = antigravity::rewrite(&payload)?;
-            let conflicts = conflicts(host, &root.path).ok()?;
+            let conflicts = conflicts(host, &root.path, false).ok()?;
             if root.fallback && conflicts.compact_scope != Some("user") {
                 return None;
             }
@@ -383,7 +436,7 @@ fn proposal(host: Host) -> Option<Vec<u8>> {
     };
     if conflicts.rtk.is_some()
         || conflicts.policy
-        || (host != Host::Claude && conflicts.compact_scope.is_none())
+        || ((host != Host::Claude || conflicts.powershell) && conflicts.compact_scope.is_none())
     {
         return None;
     }

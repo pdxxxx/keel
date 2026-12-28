@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.10.0 - 2026-12-28
+
+- Install a native Claude Desktop extension from the matching `.mcpb` release asset, or preview direct setup with `keel -C <repo> desktop install --global --dry-run`. Use one method per installation.
+- The desktop launcher locks MCP to the chosen host project with project-scoped memory. In Chat and local Cowork, omit `root` instead of passing a guest mount path. No background watcher starts on connection.
+- Local Desktop Code uses the shared Claude Code hook configuration. Select `--host claude-desktop-code` for that alias; add `--powershell` on an explicit Compact install to opt into PowerShell alongside Bash without changing trust.
+- Check `keel desktop status --probe` or `keel doctor --global --probe` for registration and diagnostic evidence. An in-process stdio check does not establish an active desktop session.
+
 ## 4.9.0 - 2026-12-28
 
 - Code search now gives Lexical, Auto and Deep distinct remote deadlines of 8, 50 and 120 seconds. Shorter explicit `context.timeoutMs` settings still apply.

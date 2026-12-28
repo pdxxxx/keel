@@ -16,6 +16,7 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Host {
+    #[value(alias = "claude-desktop-code")]
     Claude,
     Codex,
     Gemini,
@@ -42,6 +43,8 @@ pub(crate) struct Status {
     event: &'static str,
     command: String,
     installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    powershell: Option<bool>,
     granularity: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope_note: Option<&'static str>,
@@ -144,6 +147,8 @@ enum Registration {
     Compact(Host),
 }
 
+const CLAUDE_POWERSHELL: &str = "^(Bash|PowerShell)$";
+
 impl From<Host> for Registration {
     fn from(host: Host) -> Self {
         Self::Reminder(host)
@@ -181,13 +186,30 @@ impl Registration {
         Ok(true)
     }
 
-    fn matcher(self) -> &'static str {
+    fn matcher(self, powershell: bool) -> &'static str {
         match self {
             Self::Reminder(Host::Gemini) => "*",
             Self::Reminder(_) => "",
             Self::Compact(Host::Antigravity) => "run_command",
+            Self::Compact(Host::Claude) if powershell => CLAUDE_POWERSHELL,
             Self::Compact(_) => "^Bash$",
         }
+    }
+
+    fn has_powershell(self, data: &Value) -> bool {
+        self == Self::Compact(Host::Claude)
+            && data[self.key()][self.event()]
+                .as_array()
+                .is_some_and(|groups| {
+                    let desired = self.entry();
+                    groups.iter().any(|group| {
+                        group["matcher"] == CLAUDE_POWERSHELL
+                            && group.as_object().is_some_and(|fields| fields.len() == 2)
+                            && group["hooks"]
+                                .as_array()
+                                .is_some_and(|entries| entries.contains(&desired))
+                    })
+                })
     }
 
     fn command(self) -> String {
@@ -208,7 +230,7 @@ impl Registration {
         entry
     }
 
-    fn status(self, root: &Path, file: &str, installed: bool) -> Status {
+    fn status(self, root: &Path, file: &str, installed: bool, powershell: bool) -> Status {
         let host = self.host();
         Status {
             host: host.name(),
@@ -216,6 +238,7 @@ impl Registration {
             event: self.event(),
             command: self.command(),
             installed,
+            powershell: (self == Self::Compact(Host::Claude)).then_some(installed && powershell),
             granularity: match self {
                 Self::Reminder(Host::Cursor | Host::Antigravity) => "session-start",
                 Self::Reminder(_) => "per-prompt",
@@ -394,14 +417,24 @@ fn reminder(entry: &Value) -> bool {
     host.is_some_and(|name| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
-// Keep the first correctly placed entry in its original position. Never
-// change a shared matcher or prune an unrelated, already empty group.
 fn reconcile(
     registration: impl Into<Registration>,
     data: &mut Value,
     install: bool,
 ) -> Result<bool> {
     let registration = registration.into();
+    let matcher = registration.matcher(registration.has_powershell(data));
+    reconcile_matcher(registration, data, install, matcher)
+}
+
+// Keep the first correctly placed entry in its original position. Never
+// change a shared matcher or prune an unrelated, already empty group.
+fn reconcile_matcher(
+    registration: Registration,
+    data: &mut Value,
+    install: bool,
+    matcher: &str,
+) -> Result<bool> {
     let host = registration.host();
     let key = registration.key();
     if !install && !registration.mentioned(&data[key]) {
@@ -469,10 +502,10 @@ fn reconcile(
         let count = groups.len();
         groups.retain_mut(|group| {
             let right_event = event == registration.event();
-            let matcher = group["matcher"] == registration.matcher();
+            let matches = group["matcher"] == matcher;
             if let Some(entries) = group.get_mut("hooks").and_then(Value::as_array_mut) {
                 let before = entries.len();
-                entries.retain_mut(|entry| keep(entry, right_event && !direct && matcher));
+                entries.retain_mut(|entry| keep(entry, right_event && !direct && matches));
                 before == 0 || !entries.is_empty()
             } else {
                 keep(group, right_event && direct)
@@ -489,7 +522,7 @@ fn reconcile(
         groups.push(if direct {
             desired
         } else {
-            json!({"matcher":registration.matcher(), "hooks":[desired]})
+            json!({"matcher":matcher, "hooks":[desired]})
         });
     }
     if found && events.is_empty() {
@@ -615,7 +648,12 @@ pub(crate) fn diagnose(
                 continue;
             }
             match installed(registration, &data) {
-                Ok(true) => hooks.push(registration.status(root, file, true)),
+                Ok(true) => hooks.push(registration.status(
+                    root,
+                    file,
+                    true,
+                    registration.has_powershell(&data),
+                )),
                 Ok(false) => {}
                 Err(e) => errors.push(format!("{file}: {e}")),
             }
@@ -632,6 +670,25 @@ pub(crate) fn configure(
     dry_run: bool,
     compact_project: Option<&Path>,
 ) -> Result<Report> {
+    configure_with_powershell(root, target, global, mode, dry_run, compact_project, false)
+}
+
+pub(crate) fn configure_with_powershell(
+    root: &paths::RootSelection,
+    target: Target,
+    global: bool,
+    mode: Mode,
+    dry_run: bool,
+    compact_project: Option<&Path>,
+    powershell: bool,
+) -> Result<Report> {
+    ensure!(
+        !powershell
+            || (mode == Mode::Install
+                && target.0 == Some(Host::Claude)
+                && compact_project.is_some()),
+        "--powershell requires hook install --host claude --compact"
+    );
     let mut changes = Vec::new();
     let mut report = Report {
         global,
@@ -683,17 +740,28 @@ pub(crate) fn configure(
         } else {
             read(&root.path, file)?
         };
-        if let Some(project) = compact_project {
-            compact::preflight(host, project, global, mode, &mut report.notes)?;
-        }
         let mut data = original
             .as_ref()
             .map_or_else(|| json!({}), |(_, value)| value.clone());
+        let previous_powershell = registration.has_powershell(&data);
+        let use_powershell = powershell || previous_powershell;
+        if let Some(project) = compact_project {
+            compact::preflight(
+                host,
+                project,
+                global,
+                mode,
+                use_powershell,
+                &mut report.notes,
+            )?;
+        }
         let state = if mode == Mode::Status {
             installed(registration, &data).with_context(|| file)?
         } else {
             let install = mode == Mode::Install;
-            let found = reconcile(registration, &mut data, install).with_context(|| file)?;
+            let matcher = registration.matcher(use_powershell);
+            let found = reconcile_matcher(registration, &mut data, install, matcher)
+                .with_context(|| file)?;
             if (!install && !found) || original.as_ref().is_some_and(|(_, v)| *v == data) {
                 report.skipped.push(file);
             } else {
@@ -709,7 +777,16 @@ pub(crate) fn configure(
             }
             if dry_run { found } else { install }
         };
-        let row = registration.status(&root.path, file, state);
+        let row = registration.status(
+            &root.path,
+            file,
+            state,
+            if dry_run {
+                previous_powershell
+            } else {
+                use_powershell
+            },
+        );
         if let Some(note) = row.scope_note {
             report.notes.push(note);
         }

@@ -56,8 +56,29 @@ jobs:
           path: release-assets/${{ matrix.asset }}
           if-no-files-found: error
 
-  github-release:
+  pack-desktop:
     needs: [build-binaries, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: keel-*
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+      - name: Pack native Claude Desktop extensions
+        run: python3 -I .github/pack-desktop.py "$RUNNER_TEMP/release-assets" --tag "$TAG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keel-desktop
+          path: ${{ runner.temp }}/release-assets/*.mcpb
+          if-no-files-found: error
+
+  github-release:
+    needs: [pack-desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -73,7 +94,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          assets=(keel-linux-aarch64 keel-linux-x86_64 keel-macos-arm64 keel-macos-x86_64 keel-windows-x86_64.exe)
+          assets=(
+            keel-linux-aarch64 keel-linux-x86_64 keel-macos-arm64 keel-macos-x86_64 keel-windows-x86_64.exe
+            keel-linux-aarch64.mcpb keel-linux-x86_64.mcpb keel-macos-arm64.mcpb keel-macos-x86_64.mcpb keel-windows-x86_64.mcpb
+          )
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
