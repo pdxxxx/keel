@@ -4,11 +4,11 @@ Keel 是一个单文件纯 Rust 可执行程序（`keel`），CLI 与提供 17 �
 
 ## 设计边界
 
-Keel 假设你正在使用的编码工具（Claude Code、Codex、Cursor、OpenCode、Antigravity）本身擅长规划、代码搜索和原生子 Agent 调度，因此刻意不做以下事情：
+Keel 假设你正在使用的编码工具（Claude Code、Codex、Antigravity、OpenCode、Cursor）本身擅长规划、代码搜索和原生子 Agent 调度，因此刻意不做以下事情：
 
 - 不定义自定义子 Agent 角色或派发规则。
 - 不自动安装 Hook，不接管审批。[可选提醒](./commands.md#keel-hook)只读上下文，退出码始终为 0。`PreToolUse` 的唯一例外是[单独开启的 Claude Code、Codex 或 Antigravity 命令改写](../../compact-hooks.md)。只有 Codex 需要随新输入一起返回 `allow`，改写后的命令仍由宿主检查。
-- 核心运行不依赖 Python 或 Node.js（npm 上的 `@pdxxxx/keel` 是零依赖极薄启动器，安装时从 GitHub Releases 下载并校验 SHA-256）。
+- 核心运行不依赖 Python 或 Node.js（npm 上的 `@pdxxxx/keel` 是无依赖的轻量启动器，安装时从 GitHub Releases 下载并校验 SHA-256）。
 - 不内置任何大模型 API 密钥依赖。
 - 不强制为小改动创建任务目录。
 
@@ -63,7 +63,7 @@ repos:
 
 ### 跨仓契约 {#contracts}
 
-在主仓的 `.keel/config.yaml` 声明哪些变更必须检查消费方。下面的 `contract` 是 SDK 仓库自己定义的门禁名。
+在主仓的 `.keel/config.yaml` 声明哪些变更必须检查消费方。下面的 `contract` 是 SDK 仓库自己定义的检查项名称。
 
 ```yaml
 version: 1
@@ -78,10 +78,10 @@ contracts:
     verify: ["self:producer", "sdk:contract"]
 ```
 
-修改 `openapi/model.json` 后先执行 `keel verify --git --plan`。即使 SDK 的工作区没有改动，计划也应列出 `sdk` 的 `contract`。去掉 `--plan` 后，主仓先执行。SDK 的测试应读取 `KEEL_CONTRACT_ROOT` 下的 `openapi/model.json`；若用生成文件，主仓门禁要先产出该文件，消费方不要改用旧的已发布版本。
+修改 `openapi/model.json` 后先执行 `keel verify --git --plan`。即使 SDK 的工作区没有改动，计划也应列出 `sdk` 的 `contract`。去掉 `--plan` 后，主仓先执行。SDK 的测试应读取 `KEEL_CONTRACT_ROOT` 下的 `openapi/model.json`；若用生成文件，主仓检查要先产出该文件，消费方不要改用旧的已发布版本。
 
-- 全量验证检查全部契约；增量验证按主仓路径触发。只因契约被加入的仓库仅运行指定门禁和其必需门禁。显式 `--gate` 是局部检查，不自动引入契约仓库。
-- 缺少已触发的契约仓库、门禁，或平台不满足时，验证失败。普通可选关联仍可跳过。仓库项可加 `required: true`，使其在常规验证中始终必需；门禁项的 `required: true` 让它不受路径筛选影响。
+- 全量验证检查全部契约；增量验证按主仓路径触发。只因契约被加入的仓库仅运行指定检查和其必跑检查。显式 `--gate` 是局部检查，不自动引入契约仓库。
+- 缺少已触发的契约仓库、检查项，或平台不满足时，验证失败。普通可选关联仍可跳过。仓库项可加 `required: true`，使其在常规验证中始终必需；检查项的 `required: true` 让它不受路径筛选影响。
 - `self` 指主仓，其他名称是主仓配置里的直接别名。不会递归执行消费方的契约。仍遵守根目录边界、配置顺序和取消。只在受信任的仓库执行配置中的命令。
 
 ### 本机私有配置
@@ -100,7 +100,7 @@ memory:
 
 只允许 `repos`、`verify.jobs`、`memory.sources` 和 `hooks`。Hook 设置逐字段覆盖。同名仓库覆盖路径，新别名追加；并发度覆盖项目配置；记忆目录追加去重。`keel doctor` 会报告非法字段，并在 Git 工作树未忽略该文件时发出警告。只有本机配置不是仓库根标记，也不能绕过 `--lock-root`。它只留本机，不提交、不归档；`ablate` 和 `restore` 不迁移、归档或覆盖它。
 
-### 校验门禁（`.keel/config.yaml`）
+### 检查命令（`.keel/config.yaml`）
 
 ```yaml
 version: 1
@@ -118,9 +118,9 @@ memory:
   sources: []
 ```
 
-非法字段或类型错误会由 `keel doctor` 报出，并在执行门禁前 fail-closed 拦截。
+非法字段或类型错误会由 `keel doctor` 报出，并在执行检查前直接拦截失败。
 
-`env` 为单个门禁注入字符串环境变量；键不能为空，且不得含 `=` 或 NUL。`os` 可列 `windows`、`macos`、`linux` 或 `unix`（匹配 macOS 和 Linux）。平台不匹配的门禁列到 `skipped`；必需门禁被跳过会失败。
+`env` 为单个检查项注入字符串环境变量；键不能为空，且不得含 `=` 或 NUL。`os` 可列 `windows`、`macos`、`linux` 或 `unix`（匹配 macOS 和 Linux）。平台不匹配的检查项列到 `skipped`；必跑检查被跳过会失败。
 
 ### 记忆检索（`src/mem.rs`）
 

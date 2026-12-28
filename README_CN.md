@@ -4,7 +4,7 @@
 
 # keel
 
-**面向 Claude Code、Codex 与 Cursor 的按变更路径规则、本地会话记忆与精准验证门禁工具。**
+**面向 Claude Code、Codex、Antigravity 与 Cursor 的按路径规则、本地会话记忆、命令输出压缩、语义代码检索与定向检查工具。**
 
 <p>
   <a href="https://www.npmjs.com/package/@pdxxxx/keel"><img src="https://img.shields.io/npm/v/%40pdxxxx%2Fkeel?style=flat-square&color=cb3837" alt="npm version" /></a>
@@ -28,13 +28,14 @@
   <img src="./assets/demo.gif" width="840" alt="keel 演示：修改文件后用 keel rules match --git 命中路径规则，再用 keel verify --git 精准运行校验" />
 </div>
 
-### 为什么不只写一份 `CLAUDE.md` / `AGENTS.md`？
+### 为什么不把所有规范都塞进 `CLAUDE.md` / `AGENTS.md`？
 
-- **只加载当前改动命中的规则**：堆进单一 Markdown 的规则越长越容易被模型忽略；`keel rules match --git` 按当前 git diff 只召回你实际改到路径的约束。
-- **精准跑门禁，不再靠口头承诺**：Agent 要么跳过测试、要么慢跑全量套件；`keel verify --git` 只跑命中变更路径的检查，并明确报告 `coverage` 与 `gaps`。
-- **跨会话与跨工具记住踩过的坑**：换对话或切工具后上下文就断了；`keel mem search` 直接在本地检索 Claude Code、Codex、OpenCode、Antigravity、Gemini、`.keel/` 及自定义目录的历史会话。
+- **只加载当前改动命中的规则**：单一 Markdown 越写越长，模型很容易忽略关键条目；`keel rules match --git` 按当前 git diff 只拉取改到路径对应的约束。
+- **只跑相关检查，结果一目了然**：改一行代码不用等全量测试，也不用猜 Agent 有没有漏跑；`keel verify --git` 只跑命中变更路径的检查，并给出 `executed`、`coverage` 和 `gaps`。
+- **换会话或换工具也能找回记录**：`keel mem search` 直接在本地检索 Claude Code、Codex、Antigravity、OpenCode、Gemini、`.keel/` 及自定义目录的历史会话。
+- **压缩冗长终端输出，并支持语义搜代码**：`keel run --compact`（及面向 Claude Code、Codex、Antigravity 的可选 Hook）自动压缩冗长的测试、构建、Git 和运维输出，原文存本地随时用 `keel output show` 调回；可选的 `keel code search` 支持边改代码边做语义检索。
 
-Keel 是一个单文件纯 Rust 可执行程序，把项目规则、可选任务文档和校验命令以纯文本存在 `.keel/` 下，跨 7 类本地数据源检索历史会话，并通过 stdio MCP 暴露 17 个工具。[可选的远程上下文](docs/remote-context.md)还支持语义检索与本地磁盘水合。
+Keel 是一个单文件纯 Rust 可执行程序，把项目规则、可选任务文档和检查命令以纯文本存在 `.keel/` 下，支持跨 7 类本地数据源检索会话、压缩终端输出、通过 stdio MCP 暴露 17 个工具，并提供 Claude Desktop 一键 `.mcpb` 扩展。[可选的远程上下文](docs/remote-context.md)支持语义代码与记忆检索，命中后直接从本地文件读取源码片段。
 
 子 Agent 由宿主调度。Keel 默认不安装私有 Hook。可选提醒直接调用同一个二进制程序，只读上下文，不拦截操作。
 
@@ -75,7 +76,7 @@ keel rules match --git
 # 4. 检索当前项目相关的历史会话和 .keel/ 文档
 keel mem search "refresh token" --scope project
 
-# 5. 只运行命中当前变更的检查门禁（去掉 --git 跑全量）
+# 5. 只运行命中当前变更的检查（去掉 --git 跑全量）
 keel verify --git --plan
 keel verify --git
 ```
@@ -87,11 +88,11 @@ keel verify --git
 ## 老仓库接入与迁移
 
 ```sh
-keel hotspots                    # 找出高频修复文件，优先给暗坑补规则
+keel hotspots                    # 找出高频返工文件，优先补充关键规则
 keel doctor                      # 检查配置、托管标记、git 与失效规则
 keel doctor --global             # 检查宿主集成；--probe 探测本机 MCP 工具可用性
 keel update --dry-run            # 预览托管块和 skills 的更新
-keel migrate scan                # 盘点 Trellis、.cursorrules、CLAUDE.md 等旧配置
+keel migrate scan                # 扫描 Trellis、.cursorrules、CLAUDE.md 等旧配置
 keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel migrate rollback` 回滚）
 ```
 
@@ -116,11 +117,11 @@ npm install -g @pdxxxx/keel@latest && keel --version
 | `keel doctor` | 检查 `.keel/config.yaml`、`AGENTS.md` 和 `CLAUDE.md` 的托管标记、仓库级 Hook 配置、`git` 及过期规则；加 `--global` 检查宿主集成，加 `--global --probe` 探测本机 MCP 工具可用性。 |
 | `keel desktop` | 检查、安装或移除锁定到指定项目的 Claude Desktop MCP 入口。Desktop Code 共享 Claude Code 的 Hook。 |
 | `keel hook` | 为 Claude、Codex、Antigravity、Gemini 和 Cursor 提供 `install`、`status`、`uninstall` 和只读的 `emit`。 |
-| `keel run` / `compact` | [按原参数执行一次或压缩标准输入](docs/compact-engine.md)。已配置的门禁可用 [`keel verify --compact`](docs/compact-verify.md)。 |
+| `keel run` / `compact` | [按原参数执行一次或压缩标准输入](docs/compact-engine.md)。已配置的检查项可用 [`keel verify --compact`](docs/compact-verify.md)。 |
 | `keel output` / `gain` | [列出、恢复本地输出或汇总实测字符数](docs/compact-storage.md)。可信用户配置默认开启聚合用量上报。 |
 | `keel rules` | `list`、`match [paths...] [--body] [--git \| --staged \| --base <ref>]`、`show <id>`、`add <id>`、`check [--stale \| --strict]`。 |
-| `keel task` | `create`、`list`、`show`、`link`、`unlink`、`done`、`reopen`、`archive`。任务 ID 用当天日期替换 slug 自带的日期前缀；`done` 提示补门禁或规则，有交集时列出 Git 热点。 |
-| `keel verify` | 用 `--plan` 预览、`--task <id> --record` 留存结果。运行 `.keel/config.yaml` 中的门禁（支持 `--gate`、`--git`、`--staged`、`--base <ref>`、`--jobs N\|auto`、`--fail-fast`），自带超时强杀与输出截断。 |
+| `keel task` | `create`、`list`、`show`、`link`、`unlink`、`done`、`reopen`、`archive`。任务 ID 用当天日期替换 slug 自带的日期前缀；`done` 提示补充检查项或规则，有交集时列出 Git 热点。 |
+| `keel verify` | 用 `--plan` 预览、`--task <id> --record` 留存结果。运行 `.keel/config.yaml` 中配置的检查（支持 `--gate`、`--git`、`--staged`、`--base <ref>`、`--jobs N\|auto`、`--fail-fast`），自带超时终止与输出截断。 |
 | `keel context` | 一次只读返回开放任务、当前变更、完整命中规则、相关会话与 Git 热点。 |
 | `keel hotspots` | 按近期改动与 bugfix 频率列出高风险现存文件（`--commits`、`--limit`）。 |
 | `keel mem` | `sources`、`sessions`、`search`、`show`（支持 `--scope project \| linked \| all`），跨 `.keel/`、Claude Code、Codex、OpenCode、Antigravity、Gemini 与自定义目录流式检索。 |
@@ -130,7 +131,7 @@ npm install -g @pdxxxx/keel@latest && keel --version
 
 `keel mem search` 支持中英文词边界、标识符和引号短语，默认每会话返回一条，可用 `--per-session`、`--since`、`--role` 调整；`--scope all` 给所有本仓库命中统一加权。查 `.keel/` 下的任务和规则用 `--source keel`，无效来源会报错。检索会跳过命令回显，并根据 `KEEL_MEM_EXCLUDE_SESSION`、`CLAUDE_SESSION_ID`、`CODEX_THREAD_ID` 排除当前会话。用 `--include-active` 关闭自动排除，用可重复的 `--exclude-session <ID>` 手动排除。查看会话原文用 `keel mem show <ID>`。
 
-新会话可先运行 `keel context`。门禁可配置 `env` 和 `os`；机器专属的仓库路径、并发度、记忆目录放在 `.keel/config.local.yaml`，并加入 `.gitignore`。项目记忆默认包含同一仓库的其他 Git worktree 会话，不重复读取它们的规则或任务；用 `--no-worktrees` 仅看当前检出。
+新会话可先运行 `keel context`。检查项可配置 `env` 和 `os`；机器专属的仓库路径、并发度、记忆目录放在 `.keel/config.local.yaml`，并加入 `.gitignore`。项目记忆默认包含同一仓库的其他 Git worktree 会话，不重复读取它们的规则或任务；用 `--no-worktrees` 仅看当前检出。
 
 宿主捕获输出供人阅读时，用 `keel run --compact -- cargo test --locked`；管道或需要原始输出时，用 `keel run --full -- cargo test --locked`。用 `keel output list` 查找已保存的 ID，再用 `keel output show <id>` 读取，无需重跑。Compact 默认在本地明文保存符合条件的输出，包含其中的敏感信息。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。已注册项目默认自动向用户配置的可信服务端上报聚合计数，不上传输出原文。用 `KEEL_COMPACT_AUTO_SYNC=off` 关闭；手动执行 `keel gain --sync` 仍只同步当前项目。
 
@@ -159,7 +160,7 @@ keel hook status
 keel hook uninstall --target codex
 ```
 
-宿主直接调用 `keel hook emit`，无需脚本。Claude、Codex、Gemini 每轮提醒，Cursor 和 Antigravity 仅在会话开始时提醒。可在 `.keel/config.yaml` 或 `.keel/config.local.yaml` 中配置 `hooks.reminder` 和 `hooks.repoSignals`，两者默认开启。`hooks.gitTimeoutMs` 默认 200 毫秒，设为 0 可跳过 Git。[查看宿主路径、作用范围和示例](https://pdxxxx.github.io/keel/zh/guide/commands#keel-hook)。
+宿主直接调用 `keel hook emit`，无需脚本。Claude、Codex、Gemini 每轮提醒，Antigravity 和 Cursor 仅在会话开始时提醒。可在 `.keel/config.yaml` 或 `.keel/config.local.yaml` 中配置 `hooks.reminder` 和 `hooks.repoSignals`，两者默认开启。`hooks.gitTimeoutMs` 默认 200 毫秒，设为 0 可跳过 Git。[查看宿主路径、作用范围和示例](https://pdxxxx.github.io/keel/zh/guide/commands#keel-hook)。
 
 ## 跨仓库使用
 
@@ -178,7 +179,7 @@ keel -C app mem search "接口变更计划" --scope linked
 
 ## MCP 接入
 
-单个常驻 `keel mcp` 进程即可安全服务多个仓库（完美适配 MCP 聚合服务）。全部 17 个工具均支持最高优先级可选参数 `root`。
+单个常驻 `keel mcp` 进程即可安全服务多个仓库（兼容各类 MCP 聚合服务）。全部 17 个工具均支持最高优先级可选参数 `root`。
 
 **Codex CLI 全局安装**
 
@@ -186,7 +187,7 @@ keel -C app mem search "接口变更计划" --scope linked
 codex mcp add keel -- keel mcp
 ```
 
-**通用 `mcpServers` JSON**（Claude Code / Cursor / OpenCode / Antigravity）
+**通用 `mcpServers` JSON**（Claude Code / Antigravity / OpenCode / Cursor）
 
 ```json
 {
@@ -218,7 +219,7 @@ codex mcp add keel -- keel mcp
 
 ```text
 .keel/
-  config.yaml        # 校验门禁（支持 paths、timeoutMs、maxOutputChars）与额外记忆目录
+  config.yaml        # 检查命令（支持 paths、timeoutMs、maxOutputChars）与额外记忆目录
   rules/             # 带 YAML frontmatter 的按路径规则
   tasks/             # 可选任务目录（meta.json + spec.md）
 AGENTS.md            # 托管块（<!-- KEEL:START --> ... <!-- KEEL:END -->）

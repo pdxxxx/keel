@@ -24,7 +24,7 @@ export default defineConfig({
       {
         property: "og:image:alt",
         content:
-          "Keel — Git-diff scoped repo rules, local session memory, and verification gates for coding agents",
+          "Keel — Path-scoped rules, session memory, output compaction, semantic code search, and targeted checks for coding agents",
       },
     ],
     ["meta", { name: "twitter:card", content: "summary_large_image" }],
@@ -35,9 +35,9 @@ export default defineConfig({
     root: {
       label: "English",
       lang: "en-US",
-      title: "Keel — Repo Rules, Session Memory & Verification for Coding Agents",
+      title: "Keel — Repo Rules, Session Memory & Targeted Checks for Coding Agents",
       description:
-        "Git-diff scoped rules, local session memory across 7 sources, and targeted verification gates for Claude Code, Codex, Cursor, and Claude Desktop. Single Rust binary + 17 MCP tools.",
+        "Path-scoped rules, local session memory, output compaction, semantic code search, and targeted checks for Claude Code, Codex, Antigravity, Claude Desktop, and Cursor. Single Rust binary + 17 MCP tools.",
       head: [
         ["meta", { property: "og:locale", content: "en_US" }],
         ["meta", { property: "og:url", content: `${SITE_URL}/` }],
@@ -46,7 +46,7 @@ export default defineConfig({
           {
             property: "og:title",
             content:
-              "Keel — Repo Rules, Session Memory & Verification for Coding Agents",
+              "Keel — Repo Rules, Session Memory & Targeted Checks for Coding Agents",
           },
         ],
         [
@@ -54,7 +54,7 @@ export default defineConfig({
           {
             property: "og:description",
             content:
-              "Git-diff scoped rules, local session memory, and targeted verification gates for Claude Code, Codex, Cursor, and Claude Desktop. Single Rust binary + 17 MCP tools.",
+              "Path-scoped rules, local session memory, output compaction, semantic code search, and targeted checks for Claude Code, Codex, Antigravity, Claude Desktop, and Cursor.",
           },
         ],
         [
@@ -62,7 +62,7 @@ export default defineConfig({
           {
             name: "twitter:title",
             content:
-              "Keel — Repo Rules, Session Memory & Verification for Coding Agents",
+              "Keel — Repo Rules, Session Memory & Targeted Checks for Coding Agents",
           },
         ],
         [
@@ -70,7 +70,7 @@ export default defineConfig({
           {
             name: "twitter:description",
             content:
-              "Git-diff scoped rules, local session memory, and targeted verification gates for Claude Code, Codex, Cursor, and Claude Desktop.",
+              "Path-scoped rules, session memory, output compaction, semantic code search, and targeted checks for Claude Code, Codex, Antigravity, and Cursor.",
           },
         ],
       ],
@@ -116,9 +116,9 @@ export default defineConfig({
       label: "简体中文",
       lang: "zh-CN",
       link: "/zh/",
-      title: "Keel — 面向 AI 编程的仓库规则、会话记忆与验证门禁",
+      title: "Keel — 面向 AI 编程的仓库规则、会话记忆与自动检查",
       description:
-        "面向 Claude Code、Codex、Cursor 与 Claude Desktop 的按变更路径规则、本地跨工具会话记忆与精准验证门禁。单文件 Rust 二进制，内置 17 个 MCP 工具。",
+        "面向 Claude Code、Codex、Antigravity、Claude Desktop 和 Cursor 的按路径规则、本地会话记忆、命令输出压缩、语义代码检索与定向检查。单文件 Rust 二进制，内置 17 个 MCP 工具。",
       head: [
         ["meta", { property: "og:locale", content: "zh_CN" }],
         ["meta", { property: "og:url", content: `${SITE_URL}/zh/` }],
@@ -126,7 +126,7 @@ export default defineConfig({
           "meta",
           {
             property: "og:title",
-            content: "Keel — 面向 AI 编程的仓库规则、会话记忆与验证门禁",
+            content: "Keel — 面向 AI 编程的仓库规则、会话记忆与自动检查",
           },
         ],
         [
@@ -134,14 +134,14 @@ export default defineConfig({
           {
             property: "og:description",
             content:
-              "按 git diff 召回路径规则、本地检索 7 类会话记忆、精准运行验证门禁。单文件 Rust 二进制，内置 17 个 MCP 工具，支持 Claude Desktop .mcpb 一键安装。",
+              "按 git diff 加载规则、跨 7 源本地会话记忆、压缩冗长终端输出、语义代码检索与定向检查。单文件 Rust 二进制，17 个 MCP 工具，支持 Claude Desktop .mcpb 一键安装。",
           },
         ],
         [
           "meta",
           {
             name: "twitter:title",
-            content: "Keel — 面向 AI 编程的仓库规则、会话记忆与验证门禁",
+            content: "Keel — 面向 AI 编程的仓库规则、会话记忆与自动检查",
           },
         ],
         [
@@ -149,7 +149,7 @@ export default defineConfig({
           {
             name: "twitter:description",
             content:
-              "按 git diff 召回路径规则、本地检索跨工具会话记忆、精准运行验证门禁。单文件 Rust 二进制，17 个 MCP 工具。",
+              "按路径规则、本地会话记忆、命令输出压缩、语义代码检索与定向检查。单文件 Rust 二进制，内置 17 个 MCP 工具。",
           },
         ],
       ],

@@ -62,7 +62,7 @@ MCP `keel_task_update` actions `link` and `unlink` require a nonempty `repos` ar
 codex mcp add keel -- keel mcp
 ```
 
-### Standard `mcpServers` JSON (Claude Code, Cursor, OpenCode, Antigravity)
+### Standard `mcpServers` JSON (Claude Code, Antigravity, OpenCode, Cursor)
 
 ```json
 {

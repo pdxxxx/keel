@@ -59,7 +59,7 @@ keel gain --project --daily --json
 
 ## Claude Desktop
 
-Chat 和本地 Cowork 可以调用桌面 MCP。使用 [GitHub 发布页](https://github.com/pdxxxx/keel/releases) 上匹配系统和架构的 `.mcpb`，在 Claude Desktop 中安装并选择一个可信项目。扩展自带可执行文件，不需要另装 CLI。也可用已有 CLI 直连。**扩展、直连和 Magpie 只选一种**，避免重复注册。
+Chat 和本地 Cowork 可以调用桌面 MCP。使用 [GitHub 发布页](https://github.com/pdxxxx/keel/releases) 上匹配系统和架构的 `.mcpb`，在 Claude Desktop 中安装并选择一个可信项目。扩展自带可执行文件，不需要另装 CLI。也可用已有 CLI 直连。**扩展、直连或其他 MCP 聚合器只选一种**，避免重复注册。
 
 ```sh
 keel desktop status --probe --json
@@ -83,7 +83,7 @@ keel hook install --host claude-desktop-code --compact --with-reminder --global 
 ## `keel hook`
 
 用 `keel doctor --global` 查看当前客户端版本、MCP、提醒、自动压缩、Codex 信任记录和自动上报状态。
-加 `--probe` 可实查已配置的本机 Magpie 路由工具列表，不调用具体工具。信任记录不代表运行中的宿主一定接受该命令。
+加 `--probe` 可探测已配置的本机 MCP 工具列表，不调用具体工具。信任记录不代表运行中的宿主一定接受该命令。
 
 ```sh
 keel hook install --global --host codex,claude,antigravity --compact --with-reminder --dry-run
@@ -162,7 +162,7 @@ keel rules check [--stale] [--strict]
 
 `rules match --body`（MCP `includeBody: true`）返回去掉 YAML frontmatter 和首尾空白的规则正文，跨仓分组也适用。省略时保持简短摘要。`rules show <id>` 按精确 ID 返回元数据和正文，找不到或 ID 不唯一时报错。
 
-`match` 和 `context` 只返回生效规则，省略 `status` 表示生效。旧决策可设置 `status: superseded` 和 `supersededBy: new-rule-id`，指向仍生效的规则。`verifiedBy: [test]` 声明对应的本仓门禁，不能代替本次验证。可选的 `reviewedAt: YYYY-MM-DD` 超过 365 天后提醒复核。
+`match` 和 `context` 只返回生效规则，省略 `status` 表示生效。旧决策可设置 `status: superseded` 和 `supersededBy: new-rule-id`，指向仍生效的规则。`verifiedBy: [test]` 声明对应的本仓检查项，不能代替本次验证。可选的 `reviewedAt: YYYY-MM-DD` 超过 365 天后提醒复核。
 
 把 `paths` 写成 `path` 等未知字段会导致校验和匹配报错。`--stale` 还检查空白、占位和重复正文。新建规则时可用 `--body "原因…"` 写明依据。`index` 是保留名称；已有带 frontmatter 的同名规则不会被模板更新覆盖。
 
@@ -179,7 +179,7 @@ keel task link <id> --repo <name|path> [--repo <name|path>]...
 keel task unlink <id> --repo <name|path> [--repo <name|path>]...
 ```
 
-`create` 用当天日期生成 ID。归一化后的 slug 若已有日期前缀，先剥离，再把正文截到 48 字符；只有日期则回退为 `task`。`done` 返回 `distillHint`，提示如何把本次经验固化成门禁或规则，有交集时附上最多三个 Git 热点路径。归档任务位于 `.keel/tasks/archive/<id>/`，可用 `keel task show archive/<id>` 读取。
+`create` 用当天日期生成 ID。归一化后的 slug 若已有日期前缀，先剥离，再把正文截到 48 字符；只有日期则回退为 `task`。`done` 返回 `distillHint`，提示如何把本次经验整理成检查项或规则，有交集时附上最多三个 Git 热点路径。归档任务位于 `.keel/tasks/archive/<id>/`，可用 `keel task show archive/<id>` 读取。
 
 `link` 和 `unlink` 都需要至少一个 `--repo`。关联时验证仓库、遵守 MCP 的锁定根，并按规范仓库路径去重。解除关联可按已保存的别名或匹配路径执行，即使本机已没有该检出。二者只更新 `meta.json`，不改用户编辑的 `spec.md`。
 
@@ -203,7 +203,7 @@ keel task unlink <id> --repo <name|path> [--repo <name|path>]...
 
 `## 待决问题` 或 `## Open Questions` 下的 `- [ ]`、`- [x]`、`- [X]` 会被解析，普通列表项和代码围栏里的示例会跳过。有问题时，`task show` 与 `context --task` 会在 `openQuestions` 中返回 `text` 和 `resolved`。未勾选的条目会让 `done` 返回 `openQuestionsHint`，不阻止完成，也不会把提示写进元数据。
 
-也支持 `## Acceptance Criteria` 和 `## Handoff`。`verify --task <id>` 逐项显示本次结果。标记了门禁时以实际执行结果为准，没有仓库前缀表示本仓；未勾选的人工项是 `pending`。加 `--record` 将最近一次结果和时间写入任务目录的 `keel-verification.json`，不保存命令输出或环境变量。`task show` 和 `context --task` 分开展示当前清单与 `lastVerification`。历史结果不能替代本次验证。`task done` 用于改变状态并提示待核对事项，不代表验收通过。
+也支持 `## Acceptance Criteria` 和 `## Handoff`。`verify --task <id>` 逐项显示本次结果。标记了检查项（`[gate:...]`）时以实际执行结果为准，没有仓库前缀表示本仓；未勾选的人工项是 `pending`。加 `--record` 将最近一次结果和时间写入任务目录的 `keel-verification.json`，不保存命令输出或环境变量。`task show` 和 `context --task` 分开展示当前清单与 `lastVerification`。历史结果不能替代本次验证。`task done` 用于改变状态并提示待核对事项，不代表验收通过。
 
 ## `keel verify`
 
@@ -211,24 +211,24 @@ keel task unlink <id> --repo <name|path> [--repo <name|path>]...
 keel verify [--compact | --full | --failures-only] [--plan | --record] [-g | --gate <name...>] [--git] [--staged] [--base <ref>] [--fail-fast] [-j | --jobs <N|auto>] [--linked] [--repo <name|path>]... [--task <id>]
 ```
 
-指定[输出模式](../../compact-verify.md)后，每个已启动的门禁计量一次。`--full` 保留原有尾部限制，`--compact` 在截断前提取证据，`--failures-only` 还会省略常规成功信息。不指定时沿用原有输出，不写入 Compact。仅成功缓存的门禁返回 `outputId`。
+指定[输出模式](../../compact-verify.md)后，每个已启动的检查项计量一次。`--full` 保留原有尾部限制，`--compact` 在截断前提取关键信息，`--failures-only` 还会省略常规成功信息。不指定时沿用原有输出，不写入 Compact。仅成功缓存的检查项返回 `outputId`。
 
-以有界并发运行已选门禁。命令行 `-j, --jobs <N|auto>` 优先于 `.keel/config.yaml` 中的 `verify.jobs`。默认 `auto` 取可用 CPU 数和选中门禁数的较小值；`--jobs 1` 恢复串行。
+以有界并发运行选中的检查。命令行 `-j, --jobs <N|auto>` 优先于 `.keel/config.yaml` 中的 `verify.jobs`。默认 `auto` 取可用 CPU 数和选中检查项数的较小值；`--jobs 1` 恢复串行。
 
-`serial: true` 让单个门禁按配置顺序独占执行；同一 `group` 的门禁在一次验证内不会重叠。`--fail-fast` 在发现失败后停止启动新门禁，并取消当前仍运行的其他门禁进程组。取消项标记为 `cancelled: true`、`passed: false`。
+`serial: true` 让单个检查项按配置顺序独占执行；同一 `group` 的检查项在一次验证内不会重叠。`--fail-fast` 在发现失败后停止启动新检查，并取消当前仍运行的其他检查进程组。取消项标记为 `cancelled: true`、`passed: false`。
 
-结果仍按配置顺序排列，并报告 `jobs`、`wallMs` 和每项的 `startedAtMs`。原有 `paths` 增量筛选（`--git` / `--staged` / `--base`）、门禁 `timeoutMs`（默认 120s，结束该进程组并返回 `exitCode: 124`）以及 `maxOutputChars`（默认 16,000，保留日志末尾）仍适用。
+结果仍按配置顺序排列，并报告 `jobs`、`wallMs` 和每项的 `startedAtMs`。原有 `paths` 增量筛选（`--git` / `--staged` / `--base`）、单检查超时 `timeoutMs`（默认 120s，结束该进程组并返回 `exitCode: 124`）以及 `maxOutputChars`（默认 16,000，保留日志末尾）仍适用。
 
-`env` 为单个门禁注入字符串环境变量；键不能为空，且不得含 `=` 或 NUL。`os` 可列 `windows`、`macos`、`linux` 或 `unix`（匹配 macOS 和 Linux）。平台不匹配的门禁列到 `skipped`，不算失败。
+`env` 为单个检查项注入字符串环境变量；键不能为空，且不得含 `=` 或 NUL。`os` 可列 `windows`、`macos`、`linux` 或 `unix`（匹配 macOS 和 Linux）。平台不匹配的检查项列到 `skipped`，不算失败。
 
 ### 判断实际验证范围
 
-`keel verify --git --plan` 仅预览选中的门禁、命中文件、跳过原因和缺口，不启动门禁。预览返回 `ready`、`plannedCoverage`，不返回 `passed`。去掉 `--plan` 才执行。
+`keel verify --git --plan` 仅预览选中的检查项、命中文件、跳过原因和缺口，不实际执行。预览返回 `ready`、`plannedCoverage`，不返回 `passed`。去掉 `--plan` 才执行。
 
-- `passed` 反映执行结果和必需检查；另看 `executed`、`coverage`（`none`、`partial`、`complete`）和 `gaps`。没有适用门禁也可能退出成功。跳过可选仓库或不适用的平台会影响覆盖情况。
-- `uncovered` 列出没有命中已选本仓专项门禁的路径。全局门禁仍执行；这不是代码测试覆盖率。
+- `passed` 反映执行结果和必跑检查；另看 `executed`、`coverage`（`none`、`partial`、`complete`）和 `gaps`。没有适用检查项也可能退出成功。跳过可选仓库或不适用的平台会影响覆盖情况。
+- `uncovered` 列出没有命中已选本仓专项检查的路径。全局检查仍会执行；这不是代码测试覆盖率。
 - `--staged` 按暂存路径筛选，命令实际读取**工作区**，报告含 `staged_filter_only`。`--base X` 取 `X...HEAD` 加未暂存的已跟踪差异。显式 `--gate` 优先于 Git 筛选，不自动扩展到其他仓库。
-- 门禁的 `required: true` 优先于路径筛选，遗漏该门禁或平台不匹配会失败。常规验证会自动加入必需仓库，且它必须至少执行一项检查。详见[跨仓契约](./architecture#contracts)。
+- 检查项的 `required: true` 优先于路径筛选，遗漏该检查或平台不匹配会失败。常规验证会自动加入必需仓库，且它必须至少执行一项检查。详见[跨仓契约](./architecture#contracts)。
 
 ## `keel hotspots`
 
@@ -265,7 +265,7 @@ keel context [--paths <files...>] [--task <id>] [--git | --staged | --base <ref>
 
 只读开局摘要包括 `openTasks`、`changedFiles`、`matchedRules`、`recentSessions`、`hotspots`，以及 `root` / `rootFallback` 和关联仓的跳过信息或警告。默认取工作树变更并带规则正文；`--no-body` 只返回摘要。最近会话和热点默认各 5 条，热点只属于本仓。联动时 `changedFiles` 以 `{root, files}` 分组，`matchedRules` 与 `rules match` 同形。有仓库标记但不在 Git 工作树内，Git 结果为空。无仓库标记时按只读回退返回 `rootFallback: true` 和空集合，不扫描 transcript。
 
-`keel context --paths src/model.rs --task <id>` 把计划修改的文件纳入规则匹配和门禁建议，单独保留真实 Git 变更。热点优先显示计划文件；重复修复时会列出相关规则与门禁。规则重叠只提示人工复核，不推断语义冲突。开放任务的元数据超过 14 天未更新时会提示确认状态。
+`keel context --paths src/model.rs --task <id>` 把计划修改的文件纳入规则匹配和检查建议，单独保留真实 Git 变更。热点优先显示计划文件；重复修复时会列出相关规则与检查项。规则重叠只提示人工复核，不推断语义冲突。开放任务的元数据超过 14 天未更新时会提示确认状态。
 
 ## `keel migrate`
 
@@ -276,7 +276,7 @@ keel migrate cleanup [--dry-run] [--state-dir <dir>]
 keel migrate rollback [--dry-run] [--force] [--state-dir <dir>]
 ```
 
-盘点并安全清理冲突旧框架配置（完整覆盖 Trellis 的 `.trellis/`、`AGENTS.md`、`CLAUDE.md`、`.agents/skills/trellis-*`、`.claude/`、`.codex/`、`.cursor/`、`.gemini/`，以及 `.cursorrules`、Windsurf、Spec-Kit、BMAD），外部 SHA-256 备份保护、支持无损回滚。 迁移会保留配置文件中已有的 Keel 提醒。
+扫描并安全清理冲突的旧框架配置（完整覆盖 Trellis 的 `.trellis/`、`AGENTS.md`、`CLAUDE.md`、`.agents/skills/trellis-*`、`.claude/`、`.codex/`、`.cursor/`、`.gemini/`，以及 `.cursorrules`、Windsurf、Spec-Kit、BMAD），外部 SHA-256 备份保护、支持无损回滚。迁移会保留配置文件中已有的 Keel 提醒。
 
 ## `keel ablate` 与 `keel restore`
 

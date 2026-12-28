@@ -30,11 +30,11 @@ keel --version
 keel init
 ```
 
-这会创建纯文本、Git 友好的极简目录：
+这会创建纯文本、Git 友好的目录结构：
 
 ```text
 .keel/
-  config.yaml        # 自动探测的校验门禁（typecheck / lint / test）与记忆源
+  config.yaml        # 自动探测的检查命令（typecheck / lint / test）与记忆源
   rules/
     index.md         # 规则格式说明
   tasks/             # 可选的单文档任务目录
@@ -52,10 +52,10 @@ AGENTS.md            # 托管块（<!-- KEEL:START --> ... <!-- KEEL:END -->）
 请使用本机已安装的 `keel`（先确认 `keel --version` 为 4.x）为当前项目初始化 Keel。全程自主完成，不要执行 `git commit` 或 `git push`：
 
 1. 执行 `keel init`。
-2. 核查 `.keel/config.yaml`：对照项目构建脚本与 CI 配置补全真实有效的 `verify.gates`（Monorepo 为模块门禁加上 `paths`）。如果是刚建好的空白仓库，保持 `verify.gates: []`，不要编造假命令。如有长期文档目录（如 `docs/adr`），加入 `memory.sources`。
-3. 规则宁缺毋滥：不要写通用风格规范或目录说明；能进门禁的都进 `verify.gates`；只用 `keel rules add --paths` 记录读附近代码猜不出来的暗坑、明确禁令或外部怪癖（每条 10–20 行）。新项目保持 0 条自定义规则完全合理。
-4. 执行 `keel doctor`、`keel rules check --strict`，若已配置门禁则执行 `keel verify`。
-5. 简要汇报初始化的文件、门禁列表、新增规则及验收结果。
+2. 核查 `.keel/config.yaml`：对照项目构建脚本与 CI 配置补全真实有效的 `verify.gates`（Monorepo 为模块检查项加上 `paths`）。如果是刚建好的空白仓库，保持 `verify.gates: []`，不要编造假命令。如有长期文档目录（如 `docs/adr`），加入 `memory.sources`。
+3. 规则宁缺毋滥：不要写通用风格规范或目录说明；能跑命令自动检查的都进 `verify.gates`；只用 `keel rules add --paths` 记录读附近代码猜不出来的隐蔽坑、明确禁令或外部怪癖（每条 10–20 行）。新项目保持 0 条自定义规则完全合理。
+4. 执行 `keel doctor`、`keel rules check --strict`，若已配置检查项则执行 `keel verify`。
+5. 简要汇报初始化的文件、检查项列表、新增规则及验收结果。
 ```
 
 ### 跨多个仓库协作
@@ -105,7 +105,7 @@ keel rules check --strict
 keel verify --plan
 ```
 
-`update` 会刷新托管块、规则索引和标准 Skills，保留项目配置、用户规则和任务。若团队已提交这些模板更新，其他机器拉取后只需检查。确认门禁命令可信再执行 `keel verify`，同时查看 `coverage` 与 `gaps`。
+`update` 会刷新托管块、规则索引和标准 Skills，保留项目配置、用户规则和任务。若团队已提交这些模板更新，其他机器拉取后只需检查。确认检查命令可信再执行 `keel verify`，同时查看 `coverage` 与 `gaps`。
 
 从 4.0 升级后，`keel update` 会新增 `keel-align` 并刷新托管指引。原有任务可以继续使用，按需加入 `## 待决问题`。[宿主提醒](./commands.md#keel-hook)需单独启用。
 
@@ -127,4 +127,4 @@ keel verify --plan
 - 需求还不清楚时，先用 `keel-align` 查事实、确认选择，对齐期间不会创建文件。需要跨步骤跟进时，再由 `keel-plan` 记录任务。[每轮或会话提醒](./commands.md#keel-hook)按需安装。
 - **小改动**：改前跑 `keel context --paths <file>`，改完跑 `keel verify --git`，不需要建任务目录。
 - **跨会话复杂任务**：`keel task create "Refactor session refresh" --slug session-refresh`，在单份 `spec.md` 里维护目标和验收标准，完成后 `keel task archive <id>`。
-- **沉淀踩坑**：能跑命令的进 `.keel/config.yaml` 的 `verify.gates`，代码卡不住的用 `keel rules add <id> --summary "..." --paths "..." --body "..."` 记一条短规则。
+- **把踩过的坑记下来**：能跑命令的写进 `.keel/config.yaml` 的 `verify.gates`，代码检查拦不住的用 `keel rules add <id> --summary "..." --paths "..." --body "..."` 记一条短规则。

@@ -4,7 +4,7 @@
 
 # keel
 
-**Git-diff scoped rules, local session memory, and verification gates for Claude Code, Codex, and Cursor.**
+**Path-scoped rules, session memory, output compaction, semantic code search, and targeted checks for Claude Code, Codex, Antigravity, and Cursor.**
 
 <p>
   <a href="https://www.npmjs.com/package/@pdxxxx/keel"><img src="https://img.shields.io/npm/v/%40pdxxxx%2Fkeel?style=flat-square&color=cb3837" alt="npm version" /></a>
@@ -28,13 +28,14 @@
   <img src="./assets/demo.gif" width="840" alt="keel demo: edit a file, match path-scoped rules with keel rules match --git, and run targeted gates with keel verify --git" />
 </div>
 
-### Why not just a giant `CLAUDE.md` / `AGENTS.md`?
+### Why not put everything in `CLAUDE.md` or `AGENTS.md`?
 
-- **Only relevant rules load**: a flat markdown file dumps every rule into every prompt until the model ignores it; `keel rules match --git` pulls only the constraints tied to files you actually touched.
-- **Targeted checks, not trust-me**: agents skip tests or run the whole slow suite; `keel verify --git` runs only the gates matching your diff and explicitly reports `coverage` and `gaps`.
-- **Memory survives across sessions and tools**: chat context vanishes when you start fresh or switch tools; `keel mem search` queries local session logs across Claude Code, Codex, OpenCode, Antigravity, Gemini, `.keel/`, and custom dirs.
+- **Load only rules for changed files**: long instruction files get skimmed or ignored; `keel rules match --git` returns only the rules matching your current git diff.
+- **Run matching checks and report coverage**: `keel verify --git` runs only the checks tied to edited paths and prints `executed`, `coverage`, and `gaps`.
+- **Search past sessions locally**: when you start a new session or switch tools, `keel mem search` searches local logs across Claude Code, Codex, Antigravity, OpenCode, Gemini, `.keel/`, and custom dirs.
+- **Shrink noisy command output & search code semantically**: `keel run --compact` (and opt-in hooks for Claude Code, Codex, and Antigravity) trims verbose build, test, git, and ops logs while saving full output locally for `keel output show`; opt-in `keel code search` adds semantic retrieval merged with live local edits.
 
-Keel is a single Rust binary that stores project rules, optional task specs, and check commands under `.keel/`, searches local session logs across seven sources, and exposes 17 tools over stdio MCP. [Opt-in remote context](docs/remote-context.md) adds semantic retrieval with local disk hydration.
+Keel is a single Rust binary that stores project rules, optional task specs, and check commands under `.keel/`, searches local session logs across seven sources, compresses shell output locally, exposes 17 tools over stdio MCP, and ships a one-click `.mcpb` extension for Claude Desktop. [Opt-in remote context](docs/remote-context.md) adds semantic code and memory search while reading matched excerpts directly from local files.
 
 Your coding tool controls sub-agents. Keel installs no hooks by default. Optional reminders run the same binary, read context and never block a turn.
 
@@ -75,7 +76,7 @@ keel rules match --git
 # 4. Search past sessions and .keel/ docs
 keel mem search "refresh token" --scope project
 
-# 5. Run checks matching your current git diff (drop --git for all gates)
+# 5. Run checks matching your current git diff (drop --git to run all)
 keel verify --git --plan
 keel verify --git
 ```
@@ -155,7 +156,7 @@ keel hook status
 keel hook uninstall --target codex
 ```
 
-Each registration calls `keel hook emit` directly. Claude, Codex and Gemini get prompt reminders. Cursor and Antigravity get one at session start. In `.keel/config.yaml` or `.keel/config.local.yaml`, `hooks.reminder` and `hooks.repoSignals` default to true. `hooks.gitTimeoutMs` defaults to 200. Use 0 to skip Git. [See host paths, scope and examples](https://pdxxxx.github.io/keel/guide/commands#keel-hook).
+Each registration calls `keel hook emit` directly. Claude, Codex and Gemini get prompt reminders. Antigravity and Cursor get one at session start. In `.keel/config.yaml` or `.keel/config.local.yaml`, `hooks.reminder` and `hooks.repoSignals` default to true. `hooks.gitTimeoutMs` defaults to 200. Use 0 to skip Git. [See host paths, scope and examples](https://pdxxxx.github.io/keel/guide/commands#keel-hook).
 
 ## Across repositories
 
@@ -182,7 +183,7 @@ A single `keel mcp` process can serve multiple repositories safely (including be
 codex mcp add keel -- keel mcp
 ```
 
-**Standard `mcpServers` JSON** (Claude Code, Cursor, OpenCode, Antigravity)
+**Standard `mcpServers` JSON** (Claude Code, Antigravity, OpenCode, Cursor)
 
 ```json
 {
