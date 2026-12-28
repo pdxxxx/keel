@@ -1,6 +1,6 @@
 # Architecture & Formats
 
-Keel is a single pure-Rust executable (`keel`) serving both the CLI and the 15-tool stdio MCP server from one codebase.
+Keel is a single pure-Rust executable (`keel`) serving both the CLI and the 17-tool stdio MCP server from one codebase.
 
 ## Design boundaries
 

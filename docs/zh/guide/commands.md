@@ -294,4 +294,4 @@ keel restore [--dry-run] [--force] [--state-dir <dir>]
 keel mcp [--root <path>] [--lock-root] [--memory-scope project|linked|all]
 ```
 
-启动内置 stdio JSON-RPC 2.0 MCP 服务，暴露全部 15 个工具。
+启动内置 stdio JSON-RPC 2.0 MCP 服务，暴露全部 17 个工具。

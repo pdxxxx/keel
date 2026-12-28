@@ -266,4 +266,4 @@ Temporarily removes Keel surfaces into a SHA-256 verified external snapshot for 
 keel mcp [--root <path>] [--lock-root] [--memory-scope project|linked|all]
 ```
 
-Starts the stdio JSON-RPC 2.0 MCP server exposing all 15 tools.
+Starts the stdio JSON-RPC 2.0 MCP server exposing all 17 tools.

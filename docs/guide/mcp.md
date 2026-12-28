@@ -20,7 +20,7 @@ Set [`outputMode`](../compact-verify.md) to `compact`, `full` or `failures-only`
 
 The tool's JSON text payload retains `root` and `rootFallback`; former arrays are in `items`. The outer MCP tool result exposes those fields only inside its standard `_meta` object (for example, `"_meta": {"root": "/path/to/project", "rootFallback": false}`). If root resolution fails, the tool error returns `"_meta": {"root": null}`. Cancel verification with `notifications/cancelled`; only the gate process trees started for that verification are stopped.
 
-## Exposed tools (15)
+## Exposed tools (17)
 
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
@@ -39,6 +39,8 @@ The tool's JSON text payload retains `root` and `rootFallback`; former arrays ar
 | `keel_mem_search` | `{ query, intent?, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, includeWorktrees?, root? }` | Find the best match per session across 7 local sources |
 | `keel_mem_sessions` | `{ source?, scope?, repos?, limit?, includeWorktrees?, root? }` | List recent local sessions sorted by mtime |
 | `keel_mem_show` | `{ sessionId, limit?, around?, before?, after?, scope?, includeWorktrees?, root? }` | Read turns from a specific memory session |
+| `keel_code_search` | `{ query, paths?, limit?, maxChars?, lexical?, deep?, noSync?, includeLinked?, repos?, root? }` | Semantic/lexical code search merging opt-in remote index with local worktree edits |
+| `keel_code_status` | `{ root? }` | Read opt-in remote context indexing status and freshness |
 
 Linked `keel` and `custom` hits and sessions include an owning `root`. Pass it with the returned ID to `keel_mem_show`, including when the custom memory file lives outside that repository.
 

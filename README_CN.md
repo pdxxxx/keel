@@ -4,7 +4,7 @@
 
 # keel
 
-**面向 AI 编程的仓库规范、任务记录、会话检索与验证门禁工具。**
+**面向 Claude Code、Codex 与 Cursor 的按变更路径规则、本地会话记忆与精准验证门禁工具。**
 
 <p>
   <a href="https://www.npmjs.com/package/@pdxxxx/keel"><img src="https://img.shields.io/npm/v/%40pdxxxx%2Fkeel?style=flat-square&color=cb3837" alt="npm version" /></a>
@@ -24,7 +24,17 @@
 
 ---
 
-Keel 是一个单文件纯 Rust 可执行程序，把项目规则、可选任务文档和校验命令以纯文本存在 `.keel/` 下，跨 7 类本地数据源检索历史会话，并通过 stdio MCP 暴露 15 个工具。
+<div align="center">
+  <img src="./assets/demo.gif" width="840" alt="keel 演示：修改文件后用 keel rules match --git 命中路径规则，再用 keel verify --git 精准运行校验" />
+</div>
+
+### 为什么不只写一份 `CLAUDE.md` / `AGENTS.md`？
+
+- **只加载当前改动命中的规则**：堆进单一 Markdown 的规则越长越容易被模型忽略；`keel rules match --git` 按当前 git diff 只召回你实际改到路径的约束。
+- **精准跑门禁，不再靠口头承诺**：Agent 要么跳过测试、要么慢跑全量套件；`keel verify --git` 只跑命中变更路径的检查，并明确报告 `coverage` 与 `gaps`。
+- **跨会话与跨工具记住踩过的坑**：换对话或切工具后上下文就断了；`keel mem search` 直接在本地检索 Claude Code、Codex、OpenCode、Antigravity、Gemini、`.keel/` 及自定义目录的历史会话。
+
+Keel 是一个单文件纯 Rust 可执行程序，把项目规则、可选任务文档和校验命令以纯文本存在 `.keel/` 下，跨 7 类本地数据源检索历史会话，并通过 stdio MCP 暴露 17 个工具。[可选的远程上下文](docs/remote-context.md)还支持语义检索与本地磁盘水合。
 
 子 Agent 由宿主调度。Keel 默认不安装私有 Hook。可选提醒直接调用同一个二进制程序，只读上下文，不拦截操作。
 
@@ -45,17 +55,7 @@ Linux（`x86_64`、`aarch64`）、macOS（`arm64`、`x86_64`）与 Windows（`x8
 
 ### Claude Desktop
 
-在 [GitHub Releases](https://github.com/pdxxxx/keel/releases) 中下载匹配系统和架构的 `.mcpb`，用 Claude Desktop 打开并选择可信仓库。也可以使用已安装的 CLI：先用 `keel -C <仓库> desktop install --global --dry-run` 预览，去掉 `--dry-run` 再写入。如果 Magpie 已管理 Keel，请不要重复安装。[桌面接入与验证](docs/zh/guide/commands.md#claude-desktop)。
-
-### 从旧版升级
-
-原来通过 npm 安装的机器（Node.js 20+）：
-
-```sh
-npm install -g @pdxxxx/keel@4.1.0 && keel --version
-```
-
-输出应为 `keel 4.1.0`。升级后重启常驻 MCP，运行 `keel update --dry-run` 预览新版指引与 `keel-align` 技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
+在 [GitHub Releases](https://github.com/pdxxxx/keel/releases) 中下载匹配系统和架构的 `.mcpb`，用 Claude Desktop 打开并选择可信仓库。也可以使用已安装的 CLI：先用 `keel -C <仓库> desktop install --global --dry-run` 预览，去掉 `--dry-run` 再写入。如果已有其他 MCP 聚合器或管理器托管了 Keel，请不要重复安装。[桌面接入与验证](docs/zh/guide/commands.md#claude-desktop)。
 
 ## 快速开始
 
@@ -84,15 +84,26 @@ keel verify --git
 
 改前用 `keel context --paths src/auth/session.rs` 查约束，用 `keel mem search "刷新" --scope project --intent current` 优先看生效规则。`keel mem show <id> --around <turn>` 打开命中附近的对话。`keel verify --task <id> --record` 保存本次验证摘要，`keel context --task <id>` 继续交接。
 
-## 老仓库接入、升级与迁移
+## 老仓库接入与迁移
 
 ```sh
 keel hotspots                    # 找出高频修复文件，优先给暗坑补规则
 keel doctor                      # 检查配置、托管标记、git 与失效规则
+keel doctor --global             # 检查宿主集成；--probe 探测本机 MCP 工具可用性
 keel update --dry-run            # 预览托管块和 skills 的更新
 keel migrate scan                # 盘点 Trellis、.cursorrules、CLAUDE.md 等旧配置
 keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel migrate rollback` 回滚）
 ```
+
+## 从旧版升级
+
+原来通过 npm 安装的机器（Node.js 20+）：
+
+```sh
+npm install -g @pdxxxx/keel@latest && keel --version
+```
+
+确认输出匹配最新版本（当前为 `keel 4.10.0`）。升级后重启常驻 MCP，运行 `keel update --dry-run` 预览新版托管指引与技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
 
 ## 命令一览
 
@@ -102,7 +113,8 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 | --- | --- |
 | `keel init` | 创建 `.keel/`、探测脚本、安装 含 `keel-align` 的 6 个技能，更新 `AGENTS.md` 和已有的 `CLAUDE.md`。用 `--claude` 创建缺失的 `CLAUDE.md`，用 `--reset-config` 替换已有配置。 |
 | `keel update` | 刷新托管块和模板，可用 `--dry-run` 预览。 |
-| `keel doctor` | 加 `--global` 检查宿主集成，加 `--global --probe` 实查本机 Magpie 工具。 严格检查 `.keel/config.yaml`、`AGENTS.md` 和 `CLAUDE.md` 的托管标记、仓库级 Hook 配置、`git` 及过期规则。 |
+| `keel doctor` | 检查 `.keel/config.yaml`、`AGENTS.md` 和 `CLAUDE.md` 的托管标记、仓库级 Hook 配置、`git` 及过期规则；加 `--global` 检查宿主集成，加 `--global --probe` 探测本机 MCP 工具可用性。 |
+| `keel desktop` | 检查、安装或移除锁定到指定项目的 Claude Desktop MCP 入口。Desktop Code 共享 Claude Code 的 Hook。 |
 | `keel hook` | 为 Claude、Codex、Antigravity、Gemini 和 Cursor 提供 `install`、`status`、`uninstall` 和只读的 `emit`。 |
 | `keel run` / `compact` | [按原参数执行一次或压缩标准输入](docs/compact-engine.md)。已配置的门禁可用 [`keel verify --compact`](docs/compact-verify.md)。 |
 | `keel output` / `gain` | [列出、恢复本地输出或汇总实测字符数](docs/compact-storage.md)。可信用户配置默认开启聚合用量上报。 |
@@ -114,7 +126,7 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 | `keel mem` | `sources`、`sessions`、`search`、`show`（支持 `--scope project \| linked \| all`），跨 `.keel/`、Claude Code、Codex、OpenCode、Antigravity、Gemini 与自定义目录流式检索。 |
 | `keel migrate` | `scan`、`plan`、`cleanup [--dry-run]`、`rollback`，由外部 SHA-256 快照保护。 |
 | `keel ablate` / `restore` | 临时剥离 Keel 文件、托管块及仓库级 Keel Hook，随后逐字节恢复。 |
-| `keel mcp` | 启动 stdio MCP 服务（15 个工具，支持按次 `root` 切换多仓库与 `--lock-root`）。 |
+| `keel mcp` | 启动 stdio MCP 服务（17 个工具，支持按次 `root` 切换多仓库与 `--lock-root`）。 |
 
 `keel mem search` 支持中英文词边界、标识符和引号短语，默认每会话返回一条，可用 `--per-session`、`--since`、`--role` 调整；`--scope all` 给所有本仓库命中统一加权。查 `.keel/` 下的任务和规则用 `--source keel`，无效来源会报错。检索会跳过命令回显，并根据 `KEEL_MEM_EXCLUDE_SESSION`、`CLAUDE_SESSION_ID`、`CODEX_THREAD_ID` 排除当前会话。用 `--include-active` 关闭自动排除，用可重复的 `--exclude-session <ID>` 手动排除。查看会话原文用 `keel mem show <ID>`。
 
@@ -166,7 +178,7 @@ keel -C app mem search "接口变更计划" --scope linked
 
 ## MCP 接入
 
-单个常驻 `keel mcp` 进程即可安全服务多个仓库（完美适配 MCP 聚合服务）。全部 15 个工具均支持最高优先级可选参数 `root`。
+单个常驻 `keel mcp` 进程即可安全服务多个仓库（完美适配 MCP 聚合服务）。全部 17 个工具均支持最高优先级可选参数 `root`。
 
 **Codex CLI 全局安装**
 
@@ -192,12 +204,13 @@ codex mcp add keel -- keel mcp
 `keel_mem_search` 支持 `excludeSession` 和 `includeActive`。`keel_task_update` 的 `action: "done"` 响应含 `distillHint`，有未决问题时还会返回 `openQuestionsHint`。两项都不会写入 `meta.json`。
 
 <details>
-<summary>暴露的 MCP 工具（15 个）</summary>
+<summary>暴露的 MCP 工具（17 个）</summary>
 
 - `keel_rules_list` · `keel_rules_match` · `keel_rules_show` · `keel_rules_add` · `keel_rules_check`
 - `keel_task_list` · `keel_task_create` · `keel_task_show` · `keel_task_update`
 - `keel_verify` · `keel_hotspots` · `keel_context`
 - `keel_mem_search` · `keel_mem_sessions` · `keel_mem_show`
+- `keel_code_search` · `keel_code_status`
 
 </details>
 

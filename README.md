@@ -4,7 +4,7 @@
 
 # keel
 
-**Repo rules, task specs, session memory, and verification gates for coding agents.**
+**Git-diff scoped rules, local session memory, and verification gates for Claude Code, Codex, and Cursor.**
 
 <p>
   <a href="https://www.npmjs.com/package/@pdxxxx/keel"><img src="https://img.shields.io/npm/v/%40pdxxxx%2Fkeel?style=flat-square&color=cb3837" alt="npm version" /></a>
@@ -24,7 +24,17 @@
 
 ---
 
-Keel is a single Rust binary that stores project rules, optional task specs, and check commands under `.keel/`, searches local session logs across seven tools, and exposes 17 tools over stdio MCP. [Opt-in remote context](docs/remote-context.md) adds semantic retrieval with local disk hydration.
+<div align="center">
+  <img src="./assets/demo.gif" width="840" alt="keel demo: edit a file, match path-scoped rules with keel rules match --git, and run targeted gates with keel verify --git" />
+</div>
+
+### Why not just a giant `CLAUDE.md` / `AGENTS.md`?
+
+- **Only relevant rules load**: a flat markdown file dumps every rule into every prompt until the model ignores it; `keel rules match --git` pulls only the constraints tied to files you actually touched.
+- **Targeted checks, not trust-me**: agents skip tests or run the whole slow suite; `keel verify --git` runs only the gates matching your diff and explicitly reports `coverage` and `gaps`.
+- **Memory survives across sessions and tools**: chat context vanishes when you start fresh or switch tools; `keel mem search` queries local session logs across Claude Code, Codex, OpenCode, Antigravity, Gemini, `.keel/`, and custom dirs.
+
+Keel is a single Rust binary that stores project rules, optional task specs, and check commands under `.keel/`, searches local session logs across seven sources, and exposes 17 tools over stdio MCP. [Opt-in remote context](docs/remote-context.md) adds semantic retrieval with local disk hydration.
 
 Your coding tool controls sub-agents. Keel installs no hooks by default. Optional reminders run the same binary, read context and never block a turn.
 
@@ -45,17 +55,7 @@ Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), an
 
 ### Claude Desktop
 
-Choose the [release](https://github.com/pdxxxx/keel/releases) `.mcpb` matching your OS and CPU, open it in Claude Desktop, and select a trusted Git or Keel project. Or use the installed CLI: `keel -C <repo> desktop install --global --dry-run`, then omit `--dry-run` to apply. Do not install a second copy if Magpie already manages Keel. [Setup, permissions and verification](docs/claude-desktop.md).
-
-### Upgrading
-
-For an existing npm installation (Node.js 20+):
-
-```sh
-npm install -g @pdxxxx/keel@4.1.0 && keel --version
-```
-
-Expect `keel 4.1.0`. Restart persistent MCP servers and run `keel update --dry-run` to preview the new guidance and `keel-align` skill. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
+Choose the [release](https://github.com/pdxxxx/keel/releases) `.mcpb` matching your OS and CPU, open it in Claude Desktop, and select a trusted Git or Keel project. Or use the installed CLI: `keel -C <repo> desktop install --global --dry-run`, then omit `--dry-run` to apply. Avoid installing a second copy if another MCP hub or manager already registers Keel. [Setup, permissions and verification](docs/claude-desktop.md).
 
 ## Quick Start
 
@@ -89,11 +89,21 @@ Before editing, use `keel context --paths src/auth/session.rs` for constraints. 
 ```sh
 keel hotspots                    # rank existing files by recent bugfix churn
 keel doctor                      # check config, managed markers, git, and stale rules
-keel doctor --global             # inspect host integrations; --probe lists local Magpie tools
+keel doctor --global             # inspect host integrations; --probe checks MCP tool discovery
 keel update --dry-run            # preview updates to managed blocks and skills
 keel migrate scan                # inventory Trellis, .cursorrules, CLAUDE.md, etc.
 keel migrate cleanup --dry-run   # preview safe removal (backed up; undo with `keel migrate rollback`)
 ```
+
+## Upgrading
+
+For an existing npm installation (Node.js 20+):
+
+```sh
+npm install -g @pdxxxx/keel@latest && keel --version
+```
+
+Confirm the printed version matches the latest release (currently `keel 4.10.0`). Restart persistent MCP servers and run `keel update --dry-run` to preview updated managed guidance and skills. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
 
 ## Commands
 
@@ -190,12 +200,13 @@ Use `--root <path> --lock-root` to fence repository access and default memory to
 `keel_mem_search` accepts `excludeSession` and `includeActive`. `keel_task_update` with `action: "done"` returns `distillHint` and, when needed, `openQuestionsHint`. Neither hint goes into `meta.json`.
 
 <details>
-<summary>Exposed MCP tools (15)</summary>
+<summary>Exposed MCP tools (17)</summary>
 
 - `keel_rules_list` · `keel_rules_match` · `keel_rules_show` · `keel_rules_add` · `keel_rules_check`
 - `keel_task_list` · `keel_task_create` · `keel_task_show` · `keel_task_update`
 - `keel_verify` · `keel_hotspots` · `keel_context`
 - `keel_mem_search` · `keel_mem_sessions` · `keel_mem_show`
+- `keel_code_search` · `keel_code_status`
 
 </details>
 

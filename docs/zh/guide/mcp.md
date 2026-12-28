@@ -1,10 +1,10 @@
 # MCP 服务
 
-`keel mcp` 直接运行在单文件 Rust `keel` 二进制中，通过 stdio JSON-RPC 2.0（`protocolVersion: "2024-11-05"`）暴露 **15 个工具**，零外部运行时依赖。
+`keel mcp` 直接运行在单文件 Rust `keel` 二进制中，通过 stdio JSON-RPC 2.0（`protocolVersion: "2024-11-05"`）暴露 **17 个工具**，零外部运行时依赖。可选的远程上下文提供 `keel_code_search`、`keel_code_status`，以及 `keel_mem_search` 的 `semantic: true`；详见[配置与隐私说明](../../remote-context.md)。
 
 ## 多仓库与 MCP 聚合服务支持
 
-单个常驻 `keel mcp` 进程即可安全并发服务多个仓库（完美适配 Magpie、MetaMCP、OneMCP 等 MCP 聚合器或全局 Codex 配置）。全部 15 个工具均接受可选参数 `root`。
+单个常驻 `keel mcp` 进程即可安全并发服务多个仓库（完美适配各类 MCP 聚合器或全局 Codex 配置）。全部 17 个工具均接受可选参数 `root`。
 
 根目录优先级：单次 `arguments.root` > 启动 `--root` > 路径推断（未指定根的绝对规则路径） > MCP 会话候选 > 向上发现。客户端声明 roots 能力时，服务在初始化后及收到变更通知时发送 `roots/list`。不支持的客户端仍可通过初始化提供 `rootUri` 与所有 `workspaceFolders`。
 
@@ -20,7 +20,7 @@
 
 工具的 JSON 文本正文继续返回 `root` 和 `rootFallback`；原数组仍在 `items` 中。外层 MCP 工具结果只在标准 `_meta` 对象里携带这些字段，例如 `"_meta": {"root": "/path/to/project", "rootFallback": false}`。根解析失败时，工具错误返回 `"_meta": {"root": null}`。取消验证请发送 `notifications/cancelled`，只终止该请求启动的门禁进程树。
 
-## 暴露的 15 个工具
+## 暴露的 17 个工具
 
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
@@ -39,6 +39,8 @@
 | `keel_mem_search` | `{ query, intent?, source?, scope?, repos?, limit?, excludeSession?, includeActive?, since?, role?, perSession?, includeWorktrees?, root? }` | 检索 7 类本地记忆源，每个会话返回最佳命中 |
 | `keel_mem_sessions` | `{ source?, scope?, repos?, limit?, includeWorktrees?, root? }` | 按修改时间倒序列出最近会话摘要 |
 | `keel_mem_show` | `{ sessionId, limit?, around?, before?, after?, scope?, includeWorktrees?, root? }` | 读取会话开头或命中附近的轮次 |
+| `keel_code_search` | `{ query, paths?, limit?, maxChars?, lexical?, deep?, noSync?, includeLinked?, repos?, root? }` | 融合可选远端语义索引与本地工作区改动的代码检索 |
+| `keel_code_status` | `{ root? }` | 查看可选远程上下文的索引状态与新鲜度 |
 
 跨仓 `keel` 和 `custom` 命中及会话携带所属仓库的 `root`。调用 `keel_mem_show` 时将它与结果中的 ID 一并传入，仓库外的自定义记忆文件也适用。
 

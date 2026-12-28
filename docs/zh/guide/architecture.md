@@ -1,6 +1,6 @@
 # 架构与磁盘格式
 
-Keel 是一个单文件纯 Rust 可执行程序（`keel`），CLI 与 提供 15 个工具的 stdio MCP 服务共用同一套源码。
+Keel 是一个单文件纯 Rust 可执行程序（`keel`），CLI 与提供 17 个工具的 stdio MCP 服务共用同一套源码。
 
 ## 设计边界
 
