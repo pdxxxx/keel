@@ -126,6 +126,8 @@ Claude Code、Codex 和 Antigravity 均可[单独开启命令改写](docs/compac
 
 - `keel code search retryLogin --lexical --no-sync`：不上传，仍搜索缓存快照和当前改动，不调用模型。
 - `keel code search "登录重试" --deep`：需要支持 `deep` 的新版服务端，允许更长的规划、重排时间，不能和 `--lexical` 同用。MCP 对应 `deep: true`。
+
+客户端远程时限分别为 Lexical 8 秒、Auto 50 秒、Deep 120 秒，显式配置的更短超时仍生效。Auto 默认启用规划和重排，规划超时也会尝试重排已有候选。查看 JSON 中的 `stageOutcomes` 区分各阶段失败原因，`planCacheHit` 表示规划缓存命中，并非复用搜索结果。
 - 服务端超时、不可达或尚无快照时，查看 `warnings` 和 `availability`；本地文字检索无法保证跨语言语义召回。需要连续后台上传时使用 `keel index watch`。拒绝授权不会自动转本地。
 
 ## 意图对齐和可选提醒

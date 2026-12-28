@@ -94,6 +94,7 @@ struct HttpStatus {
     status: u16,
     invalid_base_snapshot: bool,
     invalid_snapshot: bool,
+    search_reason: Option<String>,
 }
 
 impl std::fmt::Display for HttpStatus {
@@ -105,9 +106,9 @@ impl std::fmt::Display for HttpStatus {
 impl std::error::Error for HttpStatus {}
 
 impl HttpStatus {
-    fn from_response(status: u16, response: ureq::Response) -> Self {
+    fn from_response(status: u16, response: ureq::Response, code_search: bool) -> Self {
         let mut bytes = Vec::new();
-        let code = if status == 400
+        let code = if (status == 400 || (code_search && matches!(status, 408 | 429 | 500..=599)))
             && response
                 .into_reader()
                 .take(16_385)
@@ -129,8 +130,19 @@ impl HttpStatus {
         };
         Self {
             status,
-            invalid_base_snapshot: code.as_deref() == Some("invalid_base_snapshot"),
-            invalid_snapshot: code.as_deref() == Some("invalid_snapshot"),
+            invalid_base_snapshot: status == 400
+                && code.as_deref() == Some("invalid_base_snapshot"),
+            invalid_snapshot: status == 400 && code.as_deref() == Some("invalid_snapshot"),
+            search_reason: code.filter(|reason| {
+                matches!(
+                    reason.as_str(),
+                    "search_timeout"
+                        | "database_timeout"
+                        | "database_error"
+                        | "llm_timeout"
+                        | "llm_capacity"
+                )
+            }),
         }
     }
 }
@@ -141,8 +153,16 @@ impl<'a> Client<'a> {
     }
 
     fn cancellable(root: &Path, cancel: Option<&'a AtomicBool>) -> Result<Self> {
+        Self::with_budget(root, cancel, None)
+    }
+
+    fn with_budget(
+        root: &Path,
+        cancel: Option<&'a AtomicBool>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self> {
         check_cancel(cancel)?;
-        let settings = settings::load(root)?;
+        let settings = settings::load_with_budget(root, budget_ms)?;
         ensure!(
             settings.enabled,
             "Remote context is not configured or is disabled"
@@ -194,7 +214,9 @@ impl<'a> Client<'a> {
         check_cancel(self.cancel)?;
         let response = response.map_err(|error| match error {
             ureq::Error::Status(status, response) => {
-                anyhow::Error::new(HttpStatus::from_response(status, response))
+                let code_search = route == "/v1/retrieve"
+                    && body.is_some_and(|payload| payload["scope"] == "code");
+                anyhow::Error::new(HttpStatus::from_response(status, response, code_search))
             }
             _ => anyhow::anyhow!("Remote context unavailable (network or timeout)"),
         })?;
@@ -697,6 +719,18 @@ pub(crate) struct Search<'a> {
     pub catch_up: bool,
 }
 
+impl Search<'_> {
+    fn mode_and_budget(&self) -> Result<(&'static str, Option<u64>)> {
+        let (mode, budget_ms) = match (self.lexical, self.deep) {
+            (true, true) => bail!("deep and lexical cannot be combined"),
+            (true, false) => ("lexical", 8_000),
+            (false, true) => ("deep", 120_000),
+            (false, false) => ("auto", 50_000),
+        };
+        Ok((mode, (self.scope == "code").then_some(budget_ms)))
+    }
+}
+
 pub(crate) fn search(
     root: &Path,
     options: linked::Options<'_>,
@@ -711,17 +745,17 @@ pub(crate) fn search_cancellable(
     request: Search<'_>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Value> {
-    ensure!(
-        !(request.lexical && request.deep),
-        "deep and lexical cannot be combined"
-    );
+    let (mode, budget_ms) = request.mode_and_budget()?;
     let started = Instant::now();
-    let mut client = Client::cancellable(root, cancel)?;
+    let mut client = Client::with_budget(root, cancel, budget_ms)?;
+    let code = request.scope == "code";
+    if code {
+        client.deadline = Some(started + Duration::from_millis(client.settings.timeout_ms));
+    }
     let selection = options.resolve(root)?;
     let mut targets = Vec::new();
     let mut local = BTreeMap::new();
     let mut warnings = Vec::new();
-    let code = request.scope == "code";
     let mut views = BTreeMap::new();
     let mut refresh = Vec::new();
     let mut filters = globset::GlobSetBuilder::new();
@@ -729,7 +763,7 @@ pub(crate) fn search_cancellable(
         filters.add(globset::Glob::new(pattern)?);
     }
     let filters = filters.build()?;
-    let sync_deadline = started + Duration::from_millis(400);
+    let sync_deadline = started + Duration::from_millis(client.settings.timeout_ms.min(400));
     let mut sync_ms = 0;
     for target in &selection.targets {
         check_cancel(cancel)?;
@@ -765,11 +799,8 @@ pub(crate) fn search_cancellable(
     }
     let mut payload = json!({
         "targets": targets, "query": request.query, "scope": request.scope, "maxResults": request.limit,
-        "pathGlobs": (!request.paths.is_empty()).then_some(request.paths), "mode": if request.lexical { "lexical" } else if request.deep {"deep"} else { "auto" }
+        "pathGlobs": (!request.paths.is_empty()).then_some(request.paths), "mode": mode
     });
-    if code && !request.deep {
-        client.deadline = Some(started + Duration::from_millis(2400));
-    }
     let remote = std::thread::scope(|scope| -> Result<_> {
         let retrieve = scope.spawn(|| {
             let result = client.request("POST", "/v1/retrieve", Some(&payload), false);
@@ -827,7 +858,11 @@ pub(crate) fn search_cancellable(
             warnings.push(format!(
                 "Remote search unavailable; local results only: {error}"
             ));
-            json!({"hits":[],"mode":"local","availability":"partial","freshness":"unknown","degradedReason":"remote_unavailable"})
+            let reason = error
+                .downcast_ref::<HttpStatus>()
+                .and_then(|status| status.search_reason.as_deref())
+                .unwrap_or("remote_unavailable");
+            json!({"hits":[],"mode":"local","availability":"partial","freshness":"unknown","degradedReason":reason})
         }
         Err(error) => return Err(error),
     };
@@ -906,7 +941,7 @@ pub(crate) fn search_cancellable(
             Err(_) => warnings.push("Skipped unavailable or unsafe local hit".to_owned()),
         }
     }
-    let mut output = json!({"mode": response["mode"], "degradedReason": response["degradedReason"],
+    let mut output = json!({"mode": response["mode"],
         "freshness": response["freshness"], "indexingPending": response["indexingPending"], "hits": hits,
         "warnings": warnings, "truncated": remaining == 0});
     for field in [
@@ -928,9 +963,12 @@ pub(crate) fn search_cancellable(
             output["availability"] = json!("partial");
         }
         output["clientTimingsMs"] = json!({"syncMs":sync_ms,"hydrateMs":hydrate_started.elapsed().as_millis(),"totalMs":started.elapsed().as_millis()});
-    }
-    if let Some(timings) = response.get("timingsMs") {
-        output["timingsMs"] = timings.clone();
+        add_search_diagnostics(&mut output, &response);
+    } else {
+        output["degradedReason"] = response["degradedReason"].clone();
+        if let Some(timings) = response.get("timingsMs") {
+            output["timingsMs"] = timings.clone();
+        }
     }
     linked::note_skips(&mut output, &selection);
     output["root"] = json!(paths::display(root));
@@ -938,6 +976,59 @@ pub(crate) fn search_cancellable(
     check_cancel(cancel)?;
     fit_budget(&mut output, max_chars)?;
     Ok(output)
+}
+
+fn diagnostic_code(value: &Value) -> Option<&str> {
+    value.as_str().filter(|code| {
+        !code.is_empty()
+            && code.len() <= 48
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    })
+}
+
+fn stage_outcome(entry: &Value) -> Option<Value> {
+    let stage = entry["stage"].as_str()?;
+    if !matches!(stage, "validation" | "planner" | "recall" | "rerank") {
+        return None;
+    }
+    let outcome = diagnostic_code(&entry["outcome"])?;
+    let mut result = json!({
+        "stage": stage, "outcome": outcome, "durationMs": entry["durationMs"].as_u64(),
+        "reason": diagnostic_code(&entry["reason"])
+    });
+    if let Some(tokens) = entry["requestedOutputTokens"]
+        .as_u64()
+        .and_then(|number| u32::try_from(number).ok())
+    {
+        result["requestedOutputTokens"] = json!(tokens);
+    }
+    if let Some(consumed) = entry["possiblyConsumed"].as_bool() {
+        result["possiblyConsumed"] = json!(consumed);
+    }
+    Some(result)
+}
+
+fn add_search_diagnostics(output: &mut Value, response: &Value) {
+    output["degradedReason"] = json!(diagnostic_code(&response["degradedReason"]));
+    output["planCacheHit"] = json!(response["planCacheHit"] == true);
+    if let Some(stages) = response["stageOutcomes"].as_array() {
+        output["stageOutcomes"] =
+            Value::Array(stages.iter().take(4).filter_map(stage_outcome).collect());
+    }
+    if let Some(timings) = response["timingsMs"].as_object() {
+        let mut safe = json!({});
+        for field in ["planMs", "rawRecallMs", "recallMs", "rerankMs", "totalMs"] {
+            if let Some(value) = timings
+                .get(field)
+                .filter(|value| value.is_null() || value.is_u64())
+            {
+                safe[field] = value.clone();
+            }
+        }
+        output["timingsMs"] = safe;
+    }
 }
 
 fn fit_budget(output: &mut Value, budget: usize) -> Result<()> {
@@ -953,6 +1044,15 @@ fn fit_budget(output: &mut Value, budget: usize) -> Result<()> {
             .find(|field| output.get(*field).is_some())
         {
             output.as_object_mut().unwrap().remove(field);
+        } else if output.get("stageOutcomes").is_some()
+            && output["hits"]
+                .as_array()
+                .is_some_and(|hits| hits.len() <= 1)
+            && output["hits"][0]["text"]
+                .as_str()
+                .is_none_or(|text| text.chars().count() <= excess)
+        {
+            output.as_object_mut().unwrap().remove("stageOutcomes");
         } else if let Some(hit) = output["hits"]
             .as_array_mut()
             .and_then(|hits| hits.last_mut())
@@ -1073,6 +1173,96 @@ fn hydrate(root: &Path, pointer: &Value, scope: &str, budget: usize) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_deadlines_cap_configured_timeouts_without_changing_memory_defaults() {
+        let mode = |scope, lexical, deep| {
+            Search {
+                query: "needle",
+                scope,
+                limit: 8,
+                max_chars: None,
+                paths: &[],
+                lexical,
+                deep,
+                catch_up: false,
+            }
+            .mode_and_budget()
+        };
+        for (lexical, deep, name, expected) in [
+            (true, false, "lexical", 8_000),
+            (false, false, "auto", 50_000),
+            (false, true, "deep", 120_000),
+        ] {
+            let (actual, budget) = mode("code", lexical, deep).unwrap();
+            assert_eq!(actual, name);
+            assert_eq!(budget, Some(expected));
+            for configured in [None, Some(250), Some(60_000), Some(120_000)] {
+                assert_eq!(
+                    settings::request_timeout_ms(configured, budget).unwrap(),
+                    configured.unwrap_or(expected).min(expected)
+                );
+            }
+            for invalid in [0, 120_001] {
+                assert!(settings::request_timeout_ms(Some(invalid), budget).is_err());
+            }
+        }
+        assert!(mode("code", true, true).is_err());
+        let (_, budget) = mode("mem", false, false).unwrap();
+        assert_eq!(budget, None);
+        assert_eq!(settings::request_timeout_ms(None, budget).unwrap(), 60_000);
+        assert_eq!(
+            settings::request_timeout_ms(Some(90_000), budget).unwrap(),
+            90_000
+        );
+    }
+
+    #[test]
+    fn diagnostics_only_copy_bounded_stage_fields_and_numeric_timings() {
+        let mut output = json!({});
+        let response = json!({
+            "stageOutcomes": [
+                {"stage":"planner","outcome":"degraded","reason":"llm_timeout","durationMs":15000,
+                 "requestedOutputTokens":512,"possiblyConsumed":false,"message":"private"},
+                {"stage":"recall","outcome":"degraded","reason":"database_timeout","durationMs":5},
+                {"stage":"rerank","outcome":"ok","reason":"a".repeat(49),"durationMs":-1,
+                 "requestedOutputTokens":-1,"possiblyConsumed":"false"},
+                {"stage":"other","outcome":"ok"},
+                {"stage":"validation","outcome":"ok"}
+            ],
+            "timingsMs":{"planMs":null,"rawRecallMs":2,"rerankMs":"private","totalMs":{},"extra":5},
+            "degradedReason":"private\nmessage", "planCacheHit":"true"
+        });
+        add_search_diagnostics(&mut output, &response);
+        assert_eq!(
+            output,
+            json!({
+                "stageOutcomes": [
+                    {"stage":"planner","outcome":"degraded","reason":"llm_timeout","durationMs":15000,
+                     "requestedOutputTokens":512,"possiblyConsumed":false},
+                    {"stage":"recall","outcome":"degraded","reason":"database_timeout","durationMs":5},
+                    {"stage":"rerank","outcome":"ok","reason":null,"durationMs":null}
+                ],
+                "timingsMs":{"planMs":null,"rawRecallMs":2},
+                "degradedReason":null, "planCacheHit":false
+            })
+        );
+    }
+
+    #[test]
+    fn optional_stages_do_not_displace_the_only_hit_in_a_small_budget() {
+        let mut output = json!({
+            "hits":[{"text":"needle"}], "warnings":[], "truncated":false, "planCacheHit":true
+        });
+        let budget = output.to_string().chars().count();
+        output["stageOutcomes"] = json!([{"stage":"recall","outcome":"ok","durationMs":9}]);
+        fit_budget(&mut output, budget).unwrap();
+        assert!(output.to_string().chars().count() <= budget);
+        assert!(output.get("stageOutcomes").is_none());
+        assert_eq!(output["planCacheHit"], true);
+        assert_eq!(output["hits"][0]["text"], "needle");
+        assert_eq!(output["truncated"], true);
+    }
 
     #[test]
     fn redaction_preserves_prose_and_removes_multiline_keys() {

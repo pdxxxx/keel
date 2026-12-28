@@ -251,6 +251,7 @@ enum Output {
 
 #[derive(Subcommand)]
 enum Code {
+    #[command(about = "Search code during indexing, merging local edits (Auto: up to 50s)")]
     Search {
         query: String,
         #[arg(long, default_value_t = 8)]
@@ -261,9 +262,13 @@ enum Code {
         linked: LinkedArgs,
         #[arg(long = "path")]
         paths: Vec<String>,
-        #[arg(long)]
+        #[arg(long, help = "Skip model planning and reranking (up to 8s)")]
         lexical: bool,
-        #[arg(long, conflicts_with = "lexical", help = "Allow slow model planning and reranking")]
+        #[arg(
+            long,
+            conflicts_with = "lexical",
+            help = "Allow longer model planning and reranking (up to 120s)"
+        )]
         deep: bool,
         #[arg(long, help = "Query the cached snapshot without synchronizing first")]
         no_sync: bool,
@@ -599,7 +604,21 @@ impl Cli {
     fn print_search(&self, result: &serde_json::Value) -> Result<()> {
         if self.json { return self.print(result); }
         let mut output = io::stdout().lock();
-        for field in ["mode", "availability", "freshness", "semanticCoverage", "timingsMs", "clientTimingsMs", "indexingPending", "degradedReason", "truncated", "warnings", "skippedRepos"] {
+        for field in [
+            "mode",
+            "availability",
+            "freshness",
+            "semanticCoverage",
+            "timingsMs",
+            "clientTimingsMs",
+            "stageOutcomes",
+            "planCacheHit",
+            "indexingPending",
+            "degradedReason",
+            "truncated",
+            "warnings",
+            "skippedRepos",
+        ] {
             if let Some(value) = result.get(field).filter(|value| !value.is_null()) {
                 writeln!(output, "{field}: {}", value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()))?;
             }

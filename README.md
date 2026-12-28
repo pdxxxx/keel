@@ -123,7 +123,9 @@ Claude Code, Codex and Antigravity support [separate opt-in shell rewrites](docs
 
 ## Search while editing
 
-Use `keel code search "where is login retried?"` even during `indexing`. Remote candidates are checked against current files and merged with local edits. `availability` and `semanticCoverage` are independent. `--lexical --no-sync` queries without uploading or calling a model; `--deep` (MCP `deep: true`) requires a compatible server and allows slow planning and reranking instead. Network failure or a missing snapshot can yield partial local matches, not a proof of absence. Authorization errors remain errors. Use `keel index watch` for continuous background uploads.
+Use `keel code search "where is login retried?"` even during `indexing`. Remote candidates are checked against current files and merged with local edits. `availability` and `semanticCoverage` are independent. `--lexical --no-sync` queries without uploading or calling a model. Auto (default) and `--deep` (MCP `deep: true`) can plan and rerank with a compatible server.
+
+Remote search deadlines are 8 seconds for Lexical, 50 for Auto and 120 for Deep, subject to shorter explicit timeouts. Inspect `stageOutcomes` and `planCacheHit` in JSON for stage-level failures and plan reuse. Network failure or a missing snapshot can yield partial local matches, not a proof of absence. Authorization errors remain errors. Use `keel index watch` for continuous background uploads.
 
 ## Intent and optional reminders
 

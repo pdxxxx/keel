@@ -457,6 +457,12 @@ fn cli_no_sync_uses_cached_snapshot_and_keeps_optional_timings() {
     ] {
         let result = fixture.run(args);
         assert_eq!(result["timingsMs"], timings);
+        assert!(result.get("stageOutcomes").is_none());
+        if args[0] == "code" {
+            assert_eq!(result["planCacheHit"], false);
+        } else {
+            assert!(result.get("planCacheHit").is_none());
+        }
     }
     {
         let requests = server.requests.lock().unwrap();
@@ -485,6 +491,68 @@ fn cli_no_sync_uses_cached_snapshot_and_keeps_optional_timings() {
             .iter()
             .any(|request| request.route == "/v1/sync/mem")
     );
+}
+
+#[test]
+fn code_search_reports_stage_times_reasons_and_plan_cache_in_cli_and_mcp() {
+    let fixture = Fixture::new();
+    let server = Server::new();
+    fixture.configure(&server, "  syncMem: off\n");
+    let timings = json!({"planMs":0,"rawRecallMs":6,"recallMs":9,"rerankMs":2,"totalMs":12});
+    let stages = json!([
+        {"stage":"validation","outcome":"ok","durationMs":1,"reason":null},
+        {"stage":"planner","outcome":"ok","durationMs":0,"reason":null},
+        {"stage":"recall","outcome":"degraded","durationMs":9,"reason":"database_error"},
+        {"stage":"rerank","outcome":"degraded","durationMs":2,"reason":"llm_capacity"}
+    ]);
+    let response = json!({
+        "mode":"semantic","freshness":"indexing","hits":[],"degradedReason":"llm_capacity",
+        "timingsMs":timings,"stageOutcomes":stages,"planCacheHit":true
+    });
+    server.retrieve_responses.lock().unwrap().extend([
+        (200, response.clone()),
+        (200, response.clone()),
+        (200, response),
+    ]);
+    let args = ["code", "search", "needle", "--deep", "--no-sync"];
+    let cli = fixture.run(&args);
+    let mcp = mcp_calls(
+        &fixture,
+        &[(
+            "keel_code_search",
+            json!({"query":"needle","deep":true,"noSync":true}),
+        )],
+    );
+    for result in [&cli, &mcp[0]] {
+        assert_eq!(result["timingsMs"], timings);
+        assert_eq!(result["stageOutcomes"], stages);
+        assert_eq!(result["degradedReason"], "llm_capacity");
+        assert_eq!(result["planCacheHit"], true);
+        assert_eq!(result["freshness"], "indexing");
+        assert!(result["clientTimingsMs"]["totalMs"].is_u64());
+    }
+    let human = fixture
+        .command_with_json(false)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let text = String::from_utf8(human.stdout).unwrap();
+    for expected in [
+        "stageOutcomes:",
+        "database_error",
+        "llm_capacity",
+        "planCacheHit: true",
+        "rawRecallMs",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in requests.iter() {
+        assert_eq!(request.route, "/v1/retrieve");
+        assert_eq!(request.body["mode"], "deep");
+    }
 }
 
 #[test]
@@ -1371,6 +1439,7 @@ fn live_search_handles_missing_expired_and_offline_but_never_masks_denials() {
     let fallback = fixture.run(&args);
     assert_eq!(fallback["hits"][0]["path"], "file.rs");
     assert_eq!(fallback["mode"], "local");
+    assert_eq!(fallback["degradedReason"], "remote_unavailable");
     let denied = fixture.command().args(args).output().unwrap();
     assert!(!denied.status.success());
     assert!(!String::from_utf8_lossy(&denied.stdout).contains("current_symbol"));
@@ -1378,6 +1447,30 @@ fn live_search_handles_missing_expired_and_offline_but_never_masks_denials() {
     let offline = fixture.run(&args);
     assert_eq!(offline["mode"], "local");
     assert_eq!(offline["hits"][0]["path"], "file.rs");
+}
+
+#[test]
+fn local_fallback_distinguishes_search_and_database_failures_without_echoing_errors() {
+    let fixture = Fixture::new();
+    let server = Server::new();
+    fixture.configure(&server, "  syncMem: off\n");
+    fs::write(fixture.root.join("file.rs"), "fn current_symbol() {}\n").unwrap();
+    for (status, code) in [
+        (504, "search_timeout"),
+        (504, "database_timeout"),
+        (500, "database_error"),
+    ] {
+        server.retrieve_responses.lock().unwrap().push_back((
+            status,
+            json!({"error":{"code":code,"message":"private detail"}}),
+        ));
+        let result = fixture.run(&["code", "search", "current_symbol", "--no-sync"]);
+        assert_eq!(result["mode"], "local");
+        assert_eq!(result["degradedReason"], code);
+        assert_eq!(result["planCacheHit"], false);
+        assert_eq!(result["hits"][0]["path"], "file.rs");
+        assert!(!result.to_string().contains("private detail"));
+    }
 }
 
 #[test]

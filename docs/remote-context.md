@@ -25,8 +25,13 @@ context:
   enabled: true
   syncMem: project
   watch: true
-  timeoutMs: 60000
 ```
+
+`timeoutMs` is optional in user or repository-local settings (1–120000 ms).
+Omit it to use the code-search deadlines below and the 60s default for other
+requests, including semantic memory search. An explicit value can shorten but
+never extend a code-search deadline. In particular, `timeoutMs: 60000` caps Deep
+at 60s; it is **not** the same as omitting the setting.
 
 With a user-configured URL and key, [Compact aggregate reporting](./compact-storage.md#automatic-and-manual-sync)
 defaults to on for registered workspaces. Add `compactAutoSync: false` under
@@ -54,6 +59,7 @@ is not a repository marker and is not managed by ablation or migration.
 
 ```text
 keel code search "where are authorization decisions made" --limit 8 --max-chars 12000
+keel code search "how does retry state survive a restart" --deep
 keel code search "retry policy" --linked --repo other --path 'src/**' --lexical
 keel code status
 keel index sync --code-only
@@ -66,6 +72,23 @@ keel mem search "previous retry decision" --semantic --no-sync
 
 MCP adds `keel_code_search` and `keel_code_status`; `keel_mem_search` accepts
 `semantic: true`. Root locks and linked selection apply before network access.
+
+| Code search | CLI / MCP | Client deadline | Service total (default) | Planner / rerank (defaults) |
+| --- | --- | ---: | ---: | ---: |
+| Lexical | `--lexical` / `lexical: true` | 8s | 5s | No model calls |
+| Auto | Neither flag | 50s | 45s | 15s / 25s |
+| Deep | `--deep` / `deep: true` | 120s | 110s | 40s / 60s |
+
+Lexical and Deep are mutually exclusive. The client deadline runs from search
+start through remote retrieval, including any retry without an expired snapshot.
+Local matching and hydration can still finish after that deadline. Server limits
+are tenant-configurable. Auto and Deep start recall for the original query in
+parallel with planning. A planner timeout does not rule out reranking.
+
+Search immediately even when `freshness` is `indexing`. With a cached snapshot,
+code retrieval starts alongside a best-effort refresh. Without one, the client
+first attempts a sync. Code catch-up shares a 400 ms budget across repositories,
+not the full retrieval deadline. Local edits are searched in either case.
 CLI and MCP searches attempt catch-up and continue with warnings if syncing fails.
 `--no-sync` (CLI) or `noSync: true` (MCP, default false) skips only this query's
 catch-up and sends the cached snapshot ID immediately. It does not disable a
@@ -76,11 +99,24 @@ Semantic memory search falls back to streaming local search when unconfigured
 or offline. MCP fallback includes `mode: local` and `degradedReason`; CLI warns
 on stderr. Remote memory results are repository-attributed, never global sessions.
 
-Search results include optional server `timingsMs` (`recallMs`, `rerankMs`,
-`totalMs`) when supplied, and omit the field on older services. Human-readable
-search output shows mode, freshness, timing, file/line ranges, symbol, reason,
-active invariant IDs, local excerpts and stale-index warnings. JSON keeps its
-structured result and character budget. Index sync preserves the server's optional
+Code-search JSON, MCP and human output report `planCacheHit` (false when
+unavailable). Plans are cached on the service for 300s by default, unless the
+tenant changes the TTL or disables caching with zero. When available, results
+include server `timingsMs` (`planMs`, `rawRecallMs`,
+`recallMs`, `rerankMs`, `totalMs`) and `stageOutcomes`. The latter is an array
+of validation, planner, recall and rerank records with `stage`, `outcome`,
+`durationMs` and `reason`. Skipped stages can have null durations. Overlapping
+stages do not add up to wall time. `clientTimingsMs` measures sync, hydration
+and total time on the client.
+
+Inspect stage reasons to distinguish `llm_timeout` from `llm_capacity`, or
+`database_timeout` from `database_error` during recall. A service-wide request
+deadline is reported as `search_timeout` in `degradedReason` on local fallback;
+an unreachable service or client-side timeout reports `remote_unavailable`.
+Older services can omit timings and stages. Human output also shows mode,
+freshness, file/line ranges, symbol, reason, active invariant IDs, local excerpts
+and stale-index warnings. JSON keeps its structured result and character budget.
+Index sync preserves the server's optional
 `code.unchanged` flag and prints an explicit unchanged-snapshot summary.
 
 `keel code status` / `keel_code_status` include `configSource: {url, key}` using
@@ -137,8 +173,8 @@ blocking pings, local tools or verification. Responses may arrive out of order;
 clients must correlate JSON-RPC IDs. Cancellation skips queued work and checks
 between scanning, sync, retrieval and hydration steps; cancelled responses are
 discarded. EOF cancels outstanding remote calls and joins their workers. A request
-already inside synchronous HTTP can take up to `timeoutMs` to finish; cancellation
-does not undo uploads the service already accepted.
+already inside synchronous HTTP can take up to its effective timeout to finish;
+cancellation does not undo uploads the service already accepted.
 
 A hub launched outside any repository attaches watchers dynamically for valid
 per-call roots as well as its default root. The eight-root LRU pool refreshes
@@ -152,7 +188,8 @@ only query catch-up, not these independent watchers.
 
 Hydration rejects absolute, parent, drive, and linked paths, reads exact line
 ranges, marks changed blobs stale, and caps the compact JSON result at maxChars,
-including root metadata. Excerpts are shortened and trailing hits dropped to fit;
+including root metadata. Excerpts are shortened and trailing hits dropped to fit.
+Optional diagnostics can be omitted to preserve space for a hit. Character
 budgets smaller than the response metadata produce an explicit error. Human-readable
 YAML formatting and MCP transport framing are not included. Missing or unsafe hits
 are skipped with warnings. No server-provided text is used as local source.

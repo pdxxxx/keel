@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.9.0 - 2026-12-28
+
+- Code search now gives Lexical, Auto and Deep distinct remote deadlines of 8, 50 and 120 seconds. Shorter explicit `context.timeoutMs` settings still apply.
+- With the updated server, Auto and Deep run original-query recall alongside planning. A slow planner no longer prevents reranking the original candidates. Lexical never calls the model.
+- CLI and MCP results show planner-cache reuse and per-stage timings and reasons when the server supplies them. Distinguish provider timeouts, capacity limits, database problems and local-only fallback.
+- Searches continue during indexing, with bounded refresh and local worktree checks. Use `--lexical --no-sync` for quick exact lookups or `--deep` for difficult multi-file questions.
+
 ## 4.8.0 - 2026-12-28
 
 - Add native Antigravity session reminders and optional `run_command` compression. Claude Code, Codex and Antigravity share the same developer and operations checks. Claude Code also supports an existing `bypassPermissions` mode. Keel never changes permissions or trust.

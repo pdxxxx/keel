@@ -1,5 +1,12 @@
 # 更新日志
 
+## 4.9.0 - 2026-12-28
+
+- 代码检索按模式分别设置客户端远程时限：Lexical 8 秒、Auto 50 秒、Deep 120 秒。显式设置更短的 `context.timeoutMs` 仍然生效。
+- 搭配新版服务端，Auto 和 Deep 在规划的同时召回原始查询结果。规划超时也可以继续重排已有候选。Lexical 不调用模型。
+- CLI 与 MCP 在服务端提供时展示规划缓存命中、各阶段耗时与降级原因，区分模型超时、并发容量不足、数据库异常和仅本地结果。
+- 索引期间仍可搜索，继续保留有时限的同步和工作树校验。精确查找用 `--lexical --no-sync`，复杂跨文件问题可用 `--deep`。
+
 ## 4.8.0 - 2026-12-28
 
 - 为 Antigravity 新增原生会话提醒与可选的 `run_command` 压缩。Claude Code、Codex 和 Antigravity 共用开发运维命令白名单。兼容 Claude Code 已有的 `bypassPermissions` 模式，不更改宿主权限和信任设置。

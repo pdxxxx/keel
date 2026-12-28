@@ -278,6 +278,52 @@ fn held_remote_search_does_not_block_ping_rules_or_local_memory() {
 }
 
 #[test]
+fn delayed_code_search_outlasts_old_deadline_but_respects_shorter_configuration() {
+    let http = Http::new("/v1/retrieve");
+    let fixture = Fixture::new();
+    let defaults = fixture.repo("defaults", &http, false);
+    fs::write(
+        defaults.join(".keel/config.local.yaml"),
+        format!(
+            "context: {{url: '{}', key: test-key, watch: false, syncMem: off}}\n",
+            http.url
+        ),
+    )
+    .unwrap();
+    let capped = fixture.repo("capped", &http, false);
+    let mut hub = fixture.hub(None);
+    let mut held = Vec::new();
+    for (id, root, mode) in [
+        (1, &defaults, "auto"),
+        (2, &defaults, "lexical"),
+        (3, &capped, "deep"),
+    ] {
+        hub.call(
+            id,
+            "keel_code_search",
+            json!({"root":root,"query":"needle","noSync":true,
+                   "lexical":mode == "lexical","deep":mode == "deep"}),
+        );
+        let request = http.next();
+        assert_eq!(request.route, "/v1/retrieve");
+        assert_eq!(request.body["mode"], mode);
+        held.push(request.release);
+    }
+    thread::sleep(Duration::from_millis(2_600));
+    for release in held {
+        release.send(()).unwrap();
+    }
+    let mut replies = [hub.response(), hub.response(), hub.response()];
+    replies.sort_by_key(|reply| reply["id"].as_u64().unwrap());
+    for reply in &replies[..2] {
+        assert_eq!(success(reply)["freshness"], "current");
+    }
+    assert_eq!(success(&replies[2])["mode"], "local");
+    assert!(http.requests.try_recv().is_err());
+    hub.finish();
+}
+
+#[test]
 fn different_repositories_sync_concurrently_but_same_root_skips() {
     let http = Http::new("/v1/sync/diff");
     let fixture = Fixture::new();

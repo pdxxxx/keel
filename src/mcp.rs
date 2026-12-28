@@ -96,12 +96,13 @@ fn tools(policy: &str) -> Value {
             "sessionLimit":{"type":"integer","minimum":0,"default":5},
             "hotspotLimit":{"type":"integer","minimum":0,"default":5}
         }), &[]),
-        tool("keel_code_search", "Always search during indexing. Merge the remote baseline with current worktree changes; never wait for ready.", json!({
+        tool("keel_code_search", "Always search during indexing. Merge the remote baseline with current worktree changes; never wait for ready. Auto allows up to 50s for retrieval.", json!({
             "noSync": {"type":"boolean","default":false,"description":"Do not upload. Still query the cached snapshot and search local edits."},
-            "deep": {"type":"boolean","default":false,"description":"Allow slow model planning and reranking; mutually exclusive with lexical."},
+            "deep": {"type":"boolean","default":false,"description":"Allow longer model planning and reranking (up to 120s); mutually exclusive with lexical."},
             "query":{"type":"string"}, "limit":{"type":"integer","minimum":0,"default":8},
             "maxChars":{"type":"integer","minimum":0}, "includeLinked":include_linked, "repos":repos,
-            "paths":{"type":"array","items":{"type":"string"}}, "lexical":{"type":"boolean"}
+            "paths":{"type":"array","items":{"type":"string"}},
+            "lexical":{"type":"boolean","description":"Skip model planning and reranking (up to 8s); mutually exclusive with deep."}
         }), &["query"]),
         tool("keel_code_status", "Read opt-in remote context indexing status.", json!({}), &[])
     ]})

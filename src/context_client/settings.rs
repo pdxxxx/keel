@@ -139,6 +139,19 @@ impl Layer {
 }
 
 pub(crate) fn load(root: &Path) -> Result<Settings> {
+    load_with_budget(root, None)
+}
+
+pub(super) fn request_timeout_ms(configured: Option<u64>, budget: Option<u64>) -> Result<u64> {
+    let timeout = configured.unwrap_or(budget.unwrap_or(60_000));
+    ensure!(
+        (1..=120_000).contains(&timeout),
+        "context.timeoutMs must be between 1 and 120000"
+    );
+    Ok(budget.map_or(timeout, |limit| timeout.min(limit)))
+}
+
+pub(super) fn load_with_budget(root: &Path, budget_ms: Option<u64>) -> Result<Settings> {
     let mut layer = read(&root.join(".keel/config.yaml"), true, false)?;
     let mut config_source = ConfigSource::default();
     if let Some(custom) = env::var_os("KEEL_CONTEXT_CONFIG") {
@@ -200,11 +213,6 @@ pub(crate) fn load(root: &Path) -> Result<Settings> {
             "context.url must be an HTTP(S) base URL without credentials, query or fragment"
         );
     }
-    let timeout_ms = layer.timeout_ms.unwrap_or(60000);
-    ensure!(
-        (1..=120_000).contains(&timeout_ms),
-        "context.timeoutMs must be between 1 and 120000"
-    );
     Ok(Settings {
         enabled: layer.enabled.unwrap_or(true) && !url.is_empty() && !key.is_empty(),
         compact_auto_sync: layer.compact_auto_sync.unwrap_or(true)
@@ -216,7 +224,7 @@ pub(crate) fn load(root: &Path) -> Result<Settings> {
         key,
         sync_mem: layer.sync_mem.unwrap_or_default(),
         watch: layer.watch.unwrap_or(true),
-        timeout_ms,
+        timeout_ms: request_timeout_ms(layer.timeout_ms, budget_ms)?,
         ignore: layer.ignore.unwrap_or_default(),
         max_chars: layer.max_chars.unwrap_or(12000),
         config_source,
