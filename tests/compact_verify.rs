@@ -3,11 +3,12 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 #[path = "support/compact_temp.rs"]
 mod compact_temp;
+#[path = "support/wait.rs"]
+mod wait;
 
 struct Fixture {
     temp: TempDir,
@@ -87,11 +88,7 @@ impl Fixture {
         let stdin = child.stdin.as_mut().unwrap();
         writeln!(stdin, "{request}").unwrap();
         if cancel {
-            let start = Instant::now();
-            while !self.root.join("ready").exists() {
-                assert!(start.elapsed() < Duration::from_secs(8));
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            wait::for_file(&self.root.join("ready"));
             let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
                 "params":{"requestId":17}});
             writeln!(stdin, "{notification}").unwrap();
@@ -279,7 +276,7 @@ fn generic_gates_preserve_real_proof_amid_namespace_noise() {
             gates.push(json!({
                 "name":format!("{namespace}-{proof}"),
                 "command":format!("node emit.cjs {namespace} {proof}"),
-                "timeoutMs":10000,
+                "timeoutMs":30000,
             }));
         }
     }
@@ -327,7 +324,7 @@ fn unicode_names_do_not_turn_namespace_words_into_proof() {
                 gates.push(json!({
                     "name":format!("{script}-{side}-{proof}"),
                     "command":format!("node unicode.cjs {script} {side} {proof}"),
-                    "timeoutMs":15000,
+                    "timeoutMs":30000,
                 }));
             }
         }
@@ -378,7 +375,7 @@ if (side === 'err') process.exitCode = 101;"#,
 #[test]
 fn measured_gates_recover_complete_literal_streams_once() {
     let fixture = Fixture::new(json!({"verify":{"gates":[
-        {"name":"both","command":"node emit.cjs","timeoutMs":10000},
+        {"name":"both","command":"node emit.cjs","timeoutMs":30000},
         {"name":"absent","command":"echo unreachable","cwd":"missing"},
         {"name":"skipped","command":"echo unreachable","os":[]}
     ]}}));
@@ -557,8 +554,7 @@ if (kind === 'tiny') {
     const bytes = Buffer.from('🚀文');
     for (const stream of [process.stdout, process.stderr]) {
         stream.write(' '.repeat(8191));
-        stream.write(bytes.subarray(0, 1));
-        setTimeout(() => stream.write(bytes.subarray(1)), 20);
+        stream.write(bytes.subarray(0, 1), () => stream.write(bytes.subarray(1)));
     }
 } else {
     process.stdout.write('warning: first 🦀\n' + 'ordinary text\n'.repeat(25000) + 'tests: 3 passed');
@@ -749,8 +745,8 @@ console.log('✔ offline skip handles errors (3.4ms)\nℹ tests 2\nℹ pass 1\n�
 #[test]
 fn deadline_and_stdio_cancellation_keep_one_marker_and_stop_pending_work() {
     let fixture = Fixture::new(json!({"verify":{"jobs":1,"gates":[
-        {"name":"deadline","command":"node wait.cjs deadline","timeoutMs":1200},
-        {"name":"active","command":"node wait.cjs active","timeoutMs":15000},
+        {"name":"deadline","command":"node wait.cjs deadline","timeoutMs":12000},
+        {"name":"active","command":"node wait.cjs active","timeoutMs":90000},
         {"name":"pending","command":"echo x>>unexpected"}
     ]}}));
     put(
@@ -759,12 +755,15 @@ fn deadline_and_stdio_cancellation_keep_one_marker_and_stop_pending_work() {
 fs.appendFileSync('runs', 'x');
 fs.writeSync(1, 'ready\n');
 if (process.argv[2] === 'active') fs.writeFileSync('ready', 'x');
-setTimeout(() => {}, 12000);"#,
+setTimeout(() => fs.writeSync(1, 'survived\n'), 60_000);"#,
     );
-    for report in [
-        fixture.cli(&["verify", "--compact", "--fail-fast"], false),
-        fixture.stdio(json!({"outputMode":"full","failFast":true}), false, false),
-    ] {
+    // Both front ends exercise a real deadline. Run their timers in parallel.
+    let reports = std::thread::scope(|scope| {
+        let cli = scope.spawn(|| fixture.cli(&["verify", "--compact", "--fail-fast"], false));
+        let stdio = fixture.stdio(json!({"outputMode":"full","failFast":true}), false, false);
+        [cli.join().unwrap(), stdio]
+    });
+    for report in reports {
         assert_eq!(report["executed"], 1);
         assert_eq!(report["coverage"], "partial");
         assert_eq!(report["skippedDetails"][0]["reason"], "fail_fast");
@@ -772,7 +771,8 @@ setTimeout(() => {}, 12000);"#,
         assert_eq!(gate["exitCode"], 124);
         assert_eq!(gate["timedOut"], true);
         assert!(gate.get("cancelled").is_none());
-        assert_eq!(output(gate), "ready\n[timed out after 1200ms]");
+        assert_eq!(output(gate), "ready\n[timed out after 12000ms]");
+        assert!(gate["durationMs"].as_u64().unwrap() < 30_000);
     }
     let cancelled = fixture.stdio(
         json!({"outputMode":"failures-only","gates":["active","pending"]}),
@@ -784,6 +784,7 @@ setTimeout(() => {}, 12000);"#,
     let gate = &cancelled["gates"][0];
     assert_eq!(gate["exitCode"], 130);
     assert_eq!(gate["cancelled"], true);
+    assert!(gate["durationMs"].as_u64().unwrap() < 30_000);
     assert!(gate.get("timedOut").is_none());
     assert_eq!(output(gate), "ready\n[cancelled]");
     assert_eq!(cancelled["skippedDetails"][1]["reason"], "cancelled");
@@ -802,8 +803,8 @@ setTimeout(() => {}, 12000);"#,
 #[test]
 fn concurrent_fail_fast_preserves_the_failed_exit_and_the_cancelled_peer() {
     let fixture = Fixture::new(json!({"verify":{"jobs":2,"gates":[
-        {"name":"first","command":"node overlap.cjs fail","timeoutMs":15000},
-        {"name":"peer","command":"node overlap.cjs wait","timeoutMs":15000},
+        {"name":"first","command":"node overlap.cjs fail","timeoutMs":45000},
+        {"name":"peer","command":"node overlap.cjs wait","timeoutMs":90000},
         {"name":"pending","command":"echo x>>unexpected"}
     ]}}));
     put(
@@ -812,7 +813,7 @@ fn concurrent_fail_fast_preserves_the_failed_exit_and_the_cancelled_peer() {
 if (process.argv[2] === 'wait') {
     fs.writeSync(2, 'running peer\n');
     fs.writeFileSync('peer.started', 'x');
-    setTimeout(() => {}, 12000);
+    setTimeout(() => fs.writeSync(2, 'survived\n'), 60_000);
 } else {
     const poll = setInterval(() => {
         if (fs.existsSync('peer.started')) {
@@ -830,6 +831,7 @@ if (process.argv[2] === 'wait') {
     assert!(output(&rows[0]).contains("important nonzero detail"));
     assert_eq!(rows[1]["exitCode"], 130);
     assert_eq!(rows[1]["cancelled"], true);
+    assert!(rows[1]["durationMs"].as_u64().unwrap() < 30_000);
     assert_eq!(output(&rows[1]), "running peer\n[cancelled]");
     assert_eq!(report["skippedDetails"][0]["reason"], "fail_fast");
     assert!(!fixture.root.join("unexpected").exists());

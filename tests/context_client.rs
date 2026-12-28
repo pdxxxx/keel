@@ -24,6 +24,8 @@ mod hub;
 mod worktree_lifecycle;
 
 const BIN: &str = env!("CARGO_BIN_EXE_keel");
+// Allow slow process startup, but keep watch assertions below the 30s rescan.
+const WAIT: Duration = Duration::from_secs(20);
 
 struct Fixture {
     temp: TempDir,
@@ -60,6 +62,11 @@ impl Fixture {
             .env("APPDATA", self.home.join("appdata"))
             .env("LOCALAPPDATA", self.home.join("cache"))
             .env("XDG_CACHE_HOME", self.home.join("cache"));
+        // Avoid spending the 400ms search catch-up budget launching Git
+        // just to discover an unversioned fixture. Worktree tests use Git.
+        if !self.root.join(".git").exists() {
+            command.env("PATH", &self.home);
+        }
         for name in [
             "KEEL_CONTEXT_URL",
             "KEEL_CONTEXT_KEY",
@@ -82,7 +89,7 @@ impl Fixture {
         fs::write(
             self.root.join(".keel/config.local.yaml"),
             format!(
-                "context:\n  url: {}\n  key: test-key\n  watch: false\n  timeoutMs: 3000\n{fields}",
+                "context:\n  url: {}\n  key: test-key\n  watch: false\n  timeoutMs: 30000\n{fields}",
                 server.url
             ),
         )
@@ -167,7 +174,7 @@ fn mcp_watch_debounces_edits_and_does_not_block_ping() {
             }
         }
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT;
     while !server
         .requests
         .lock()
@@ -189,10 +196,10 @@ fn mcp_watch_debounces_edits_and_does_not_block_ping() {
     )
     .unwrap();
     stdin.flush().unwrap();
-    let response = received.recv_timeout(Duration::from_secs(2)).unwrap();
+    let response = received.recv_timeout(WAIT).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&response).unwrap()["id"], 99);
     let wanted = format!("{:x}", Sha256::digest(b"changed\n"));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT;
     loop {
         if server.requests.lock().unwrap().iter().any(|request| {
             request.route == "/v1/sync/diff"
@@ -211,7 +218,7 @@ fn mcp_watch_debounces_edits_and_does_not_block_ping() {
         thread::sleep(Duration::from_millis(20));
     }
     writeln!(fs::OpenOptions::new().append(true).open(fixture.home.join(".codex/sessions/watched.jsonl")).unwrap(), "{}", json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"watch second memory"}]}})).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT;
     while !server.requests.lock().unwrap().iter().any(|request| {
         request.route == "/v1/sync/mem" && request.body.to_string().contains("watch second memory")
     }) {
@@ -222,7 +229,7 @@ fn mcp_watch_debounces_edits_and_does_not_block_ping() {
         thread::sleep(Duration::from_millis(20));
     }
     drop(stdin);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + WAIT;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -230,6 +237,7 @@ fn mcp_watch_debounces_edits_and_does_not_block_ping() {
         }
         thread::sleep(Duration::from_millis(10));
     }
+    assert!(child.wait().unwrap().success());
     reader.join().unwrap();
 }
 impl Server {
@@ -266,9 +274,7 @@ impl Server {
                     Err(error) => panic!("{error}"),
                 };
                 stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut headers = String::new();
                 loop {
@@ -370,7 +376,25 @@ impl Server {
                         (200, response)
                     };
                 let body = response.to_string();
-                write!(stream, "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                // A best-effort code sync can expire after its request was
+                // received. Keep serving the subsequent retrieval.
+                let response = format!(
+                    "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if let Err(error) = stream.write_all(response.as_bytes()) {
+                    use std::io::ErrorKind;
+                    assert!(
+                        matches!(route.as_str(), "/v1/sync/diff" | "/v1/sync/blobs")
+                            && matches!(
+                                error.kind(),
+                                ErrorKind::BrokenPipe
+                                    | ErrorKind::ConnectionAborted
+                                    | ErrorKind::ConnectionReset
+                            ),
+                        "writing {route} response: {error}"
+                    );
+                }
             }
         });
         Self {

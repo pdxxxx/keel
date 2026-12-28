@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use tempfile::TempDir;
 
+#[path = "support/link.rs"]
+mod link;
+use link::link_dir;
+
 const BIN: &str = env!("CARGO_BIN_EXE_keel");
 
 fn fixture() -> TempDir {
@@ -27,30 +31,6 @@ fn root_text(path: &Path) -> String {
 fn marker(root: &Path) {
     fs::create_dir_all(root.join(".keel")).unwrap();
     fs::write(root.join(".keel/config.yaml"), "version: 1\n").unwrap();
-}
-
-fn link_dir(link: &Path, target: &Path) {
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, link).unwrap();
-    #[cfg(windows)]
-    {
-        let output = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "New-Item -ItemType Junction -Path $env:KEEL_LINK -Target $env:KEEL_TARGET -ErrorAction Stop | Out-Null",
-            ])
-            .env("KEEL_LINK", link)
-            .env("KEEL_TARGET", target)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 }
 
 fn command(temp: &TempDir, cwd: &Path) -> Command {

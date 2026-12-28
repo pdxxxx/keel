@@ -1,3 +1,4 @@
+use super::WAIT;
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -53,7 +54,7 @@ impl Http {
                 let stop = stop.clone();
                 jobs.push(thread::spawn(move || {
                     stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    stream.set_read_timeout(Some(WAIT)).unwrap();
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut headers = String::new();
                     loop {
@@ -106,7 +107,7 @@ impl Http {
 
     fn next(&self) -> Request {
         self.requests
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(WAIT)
             .expect("missing HTTP request")
     }
 }
@@ -133,10 +134,13 @@ impl Fixture {
         Self { temp, home, cwd }
     }
     fn repo(&self, name: &str, http: &Http, watch: bool) -> PathBuf {
+        self.repo_with_timeout(name, http, watch, 30_000)
+    }
+    fn repo_with_timeout(&self, name: &str, http: &Http, watch: bool, timeout_ms: u64) -> PathBuf {
         let root = self.temp.path().join(name);
         fs::create_dir_all(root.join(".keel/rules")).unwrap();
         fs::write(root.join(".keel/config.yaml"), "version: 1\n").unwrap();
-        fs::write(root.join(".keel/config.local.yaml"), format!("context: {{url: '{}', key: test-key, watch: {watch}, syncMem: off, timeoutMs: 1800}}\n", http.url)).unwrap();
+        fs::write(root.join(".keel/config.local.yaml"), format!("context: {{url: '{}', key: test-key, watch: {watch}, syncMem: off, timeoutMs: {timeout_ms}}}\n", http.url)).unwrap();
         fs::write(root.join("file.rs"), "initial\n").unwrap();
         root
     }
@@ -206,12 +210,32 @@ impl Hub {
     }
     fn response(&self) -> Value {
         self.received
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(WAIT)
             .expect("MCP response blocked")
+    }
+    fn check_reused_ids(&mut self, http: &Http, root: &Path) {
+        // Occupying all four remote slots proves the cancelled jobs have
+        // been reaped before EOF, which would itself suppress late replies.
+        for id in 1..=4 {
+            self.call(id, "keel_code_status", json!({"root":root}));
+        }
+        let held = [http.next(), http.next(), http.next(), http.next()];
+        for request in held {
+            assert!(request.route.starts_with("/v1/status"), "{}", request.route);
+            request.release.send(()).unwrap();
+        }
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let reply = self.response();
+            assert_eq!(success(&reply)["status"], "ready");
+            ids.push(reply["id"].as_u64().unwrap());
+        }
+        ids.sort();
+        assert_eq!(ids, [1, 2, 3, 4]);
     }
     fn finish(&mut self) {
         self.input.take();
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + WAIT;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 assert!(status.success(), "{status}");
@@ -220,6 +244,8 @@ impl Hub {
             assert!(Instant::now() < deadline, "MCP shutdown timed out");
             thread::sleep(Duration::from_millis(10));
         }
+        self.reader.take().unwrap().join().unwrap();
+        assert!(self.received.try_recv().is_err(), "unexpected MCP response");
     }
 }
 impl Drop for Hub {
@@ -227,7 +253,9 @@ impl Drop for Hub {
         self.input.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = self.reader.take().unwrap().join();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 fn success(response: &Value) -> Value {
@@ -290,7 +318,7 @@ fn delayed_code_search_outlasts_old_deadline_but_respects_shorter_configuration(
         ),
     )
     .unwrap();
-    let capped = fixture.repo("capped", &http, false);
+    let capped = fixture.repo_with_timeout("capped", &http, false, 2_600);
     let mut hub = fixture.hub(None);
     let mut held = Vec::new();
     for (id, root, mode) in [
@@ -309,16 +337,20 @@ fn delayed_code_search_outlasts_old_deadline_but_respects_shorter_configuration(
         assert_eq!(request.body["mode"], mode);
         held.push(request.release);
     }
-    thread::sleep(Duration::from_millis(2_600));
+    // The last request must fall back while the two older requests are
+    // still in flight. Its configured deadline is the release signal.
+    let expired = hub.response();
+    assert_eq!(expired["id"], 3);
+    assert_eq!(success(&expired)["mode"], "local");
     for release in held {
         release.send(()).unwrap();
     }
-    let mut replies = [hub.response(), hub.response(), hub.response()];
+    let mut replies = [hub.response(), hub.response()];
     replies.sort_by_key(|reply| reply["id"].as_u64().unwrap());
-    for reply in &replies[..2] {
-        assert_eq!(success(reply)["freshness"], "current");
+    for (expected, reply) in [1, 2].into_iter().zip(replies) {
+        assert_eq!(reply["id"], expected);
+        assert_eq!(success(&reply)["freshness"], "current");
     }
-    assert_eq!(success(&replies[2])["mode"], "local");
     assert!(http.requests.try_recv().is_err());
     hub.finish();
 }
@@ -327,45 +359,62 @@ fn delayed_code_search_outlasts_old_deadline_but_respects_shorter_configuration(
 fn different_repositories_sync_concurrently_but_same_root_skips() {
     let http = Http::new("/v1/sync/diff");
     let fixture = Fixture::new();
-    let first = fixture.repo("first", &http, false);
-    let second = fixture.repo("second", &http, false);
+    let first = fixture.repo("first", &http, true);
+    let second = fixture.repo("second", &http, true);
     let mut hub = fixture.hub(None);
-    hub.call(1, "keel_code_search", json!({"root":first,"query":"first"}));
+    // Watchers take the same per-root sync lock without a foreground
+    // search's 400ms catch-up deadline. Hold both real code diffs until
+    // searches through nested paths have observed both locks.
+    for (id, root) in [(1, &first), (2, &second)] {
+        hub.call(id, "keel_rules_list", json!({"root":root}));
+        let reply = hub.response();
+        assert_eq!(reply["id"], id);
+        success(&reply);
+    }
     let held_first = http.next();
     assert_eq!(held_first.route, "/v1/sync/diff");
-    hub.call(
-        2,
-        "keel_code_search",
-        json!({"root":second,"query":"second"}),
-    );
     let held_second = http.next();
     assert_eq!(held_second.route, "/v1/sync/diff");
     assert_ne!(
         held_first.body["workspaceKey"],
         held_second.body["workspaceKey"]
     );
-    hub.call(
-        3,
-        "keel_code_search",
-        json!({"root":first.join(".keel"),"query":"same"}),
-    );
-    let same = hub.response();
-    assert_eq!(same["id"], 3);
-    assert!(
-        success(&same)["warnings"]
-            .to_string()
-            .contains("sync already in progress")
-    );
+    for (id, root) in [(3, &first), (4, &second)] {
+        hub.call(
+            id,
+            "keel_code_search",
+            json!({"root":root.join(".keel"),"query":"same"}),
+        );
+        let same = hub.response();
+        assert_eq!(same["id"], id);
+        assert!(
+            success(&same)["warnings"]
+                .to_string()
+                .contains("sync already in progress")
+        );
+        assert_eq!(http.next().route, "/v1/retrieve");
+    }
     held_first.release.send(()).unwrap();
     held_second.release.send(()).unwrap();
-    let responses = [hub.response(), hub.response()];
-    for response in responses {
-        assert!(
-            success(&response)["warnings"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+    // Both syncs must complete and make their snapshots visible to search.
+    for (id, root) in [(5, &first), (6, &second)] {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            hub.call(
+                id,
+                "keel_code_search",
+                json!({"root":root,"query":"synced","noSync":true}),
+            );
+            let reply = hub.response();
+            assert_eq!(reply["id"], id);
+            assert!(success(&reply)["warnings"].as_array().unwrap().is_empty());
+            let retrieve = http.next();
+            assert_eq!(retrieve.route, "/v1/retrieve");
+            if retrieve.body["targets"][0]["snapshotId"] == "snapshot" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing snapshot for {root:?}");
+        }
     }
     hub.finish();
 }
@@ -429,33 +478,58 @@ fn remote_pool_limits_inflight_jobs_and_cancels_queued_work() {
 
 #[test]
 fn cancellation_stops_sync_followups_and_does_not_poison_reused_id() {
-    let http = Http::new("/v1/sync/diff");
+    let http = Http::new("/v1/");
     let fixture = Fixture::new();
     let root = fixture.repo("repo", &http, false);
+    // Memory and code searches share sync_until and the cancellation flag.
+    // Hold a real memory sync so the 400ms code catch-up budget cannot
+    // advance to retrieval before the test has sent the cancellation.
+    let config = root.join(".keel/config.local.yaml");
+    fs::write(
+        &config,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace("syncMem: off", "syncMem: keel_only"),
+    )
+    .unwrap();
+    fs::create_dir(root.join(".keel/tasks")).unwrap();
+    fs::write(root.join(".keel/tasks/note.md"), "pending memory").unwrap();
     let mut hub = fixture.hub(None);
-    hub.call(1, "keel_code_search", json!({"root":root,"query":"cancel"}));
-    let held = http.next();
-    hub.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}));
+    hub.call(
+        1,
+        "keel_mem_search",
+        json!({"root":root,"query":"cancel","semantic":true}),
+    );
+    let sync = http.next();
+    assert_eq!(sync.route, "/v1/sync/mem");
+    hub.call(
+        3,
+        "keel_code_search",
+        json!({"root":root,"query":"cancel","noSync":true}),
+    );
+    let search = http.next();
+    assert_eq!(search.route, "/v1/retrieve");
+    assert_eq!(search.body["scope"], "code");
+    for id in [1, 3] {
+        hub.send(
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}}),
+        );
+    }
     hub.send(json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
     assert_eq!(hub.response()["id"], 2);
-    held.release.send(()).unwrap();
-    assert!(
-        hub.received
-            .recv_timeout(Duration::from_millis(200))
-            .is_err()
-    );
-    assert!(http.requests.try_recv().is_err());
-    hub.call(1, "keel_code_status", json!({"root":root}));
-    success(&hub.response());
-    assert!(http.next().route.starts_with("/v1/status"));
+    sync.release.send(()).unwrap();
+    search.release.send(()).unwrap();
+    hub.check_reused_ids(&http, &root);
     hub.finish();
+    assert!(http.requests.try_recv().is_err());
 }
 
 #[test]
 fn eof_cancels_held_and_queued_remote_requests_with_bounded_exit() {
     let http = Http::new("/v1/retrieve");
     let fixture = Fixture::new();
-    let root = fixture.repo("repo", &http, false);
+    // Leave time for the four held HTTP calls to expire before the EOF guard.
+    let root = fixture.repo_with_timeout("repo", &http, false, 12_000);
     let mut hub = fixture.hub(None);
     for id in 1..=5 {
         hub.call(
@@ -466,7 +540,6 @@ fn eof_cancels_held_and_queued_remote_requests_with_bounded_exit() {
     }
     let _held = [http.next(), http.next(), http.next(), http.next()];
     hub.finish();
-    assert!(hub.received.try_iter().next().is_none());
     assert!(http.requests.try_recv().is_err());
 }
 
@@ -483,7 +556,7 @@ fn homeless_hub_attaches_per_call_watcher_and_preserves_lock_boundaries() {
     assert_eq!(initial.route, "/v1/sync/diff");
     fs::write(root.join("file.rs"), "edited\n").unwrap();
     let wanted = format!("{:x}", Sha256::digest(b"edited\n"));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT;
     loop {
         let request = http.next();
         if request.route == "/v1/sync/diff"
@@ -519,7 +592,7 @@ fn homeless_hub_attaches_per_call_watcher_and_preserves_lock_boundaries() {
 fn eof_stops_an_inflight_dynamic_watcher() {
     let http = Http::new("/v1/sync/diff");
     let fixture = Fixture::new();
-    let root = fixture.repo("repo", &http, true);
+    let root = fixture.repo_with_timeout("repo", &http, true, 12_000);
     let mut hub = fixture.hub(None);
     hub.call(1, "keel_rules_list", json!({"root":root}));
     success(&hub.response());
@@ -551,17 +624,15 @@ fn cancelled_status_and_semantic_memory_do_not_emit_stale_responses() {
     for request in held {
         request.release.send(()).unwrap();
     }
-    assert!(
-        hub.received
-            .recv_timeout(Duration::from_millis(200))
-            .is_err()
-    );
+    hub.check_reused_ids(&http, &root);
     hub.call(
         4,
         "keel_mem_search",
         json!({"root":root,"semantic":true,"scope":"all","query":"blocked","noSync":true}),
     );
-    assert_eq!(hub.response()["result"]["isError"], true);
-    assert!(http.requests.try_recv().is_err());
+    let reply = hub.response();
+    assert_eq!(reply["id"], 4);
+    assert_eq!(reply["result"]["isError"], true);
     hub.finish();
+    assert!(http.requests.try_recv().is_err());
 }

@@ -386,23 +386,64 @@ pub(crate) fn related_hotspots(
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
+    use std::fs::{self, File};
+
+    fn fixture(role: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "git::prompt_tests::process_group_timeout_includes_a_descendant_holding_stdout",
+                "--nocapture",
+            ])
+            .env("KEEL_GIT_TIMEOUT_FIXTURE", role);
+        command
+    }
 
     #[test]
     fn process_group_timeout_includes_a_descendant_holding_stdout() {
-        let mut slow = if cfg!(windows) {
-            let mut command = Command::new("cmd.exe");
-            command.args(["/D", "/C", "ping -n 6 127.0.0.1"]);
-            command
-        } else {
-            let mut command = Command::new("sh");
-            command.args(["-c", "sleep 5 & wait"]);
-            command
-        };
+        match std::env::var("KEEL_GIT_TIMEOUT_FIXTURE").as_deref() {
+            Ok("parent") => {
+                assert!(fixture("child").status().unwrap().success());
+                return;
+            }
+            Ok("child") => {
+                let held = File::create_new("held").unwrap();
+                held.lock().unwrap();
+                fs::write("ready", b"ok").unwrap();
+                thread::sleep(Duration::from_secs(60));
+                return;
+            }
+            _ => {}
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let mut slow = fixture("parent");
+        slow.current_dir(repo.path());
+        // The budget includes starting both processes. The descendant inherits
+        // stdout and owns the lock until the process group is terminated.
+        let budget = Duration::from_secs(12);
         let start = Instant::now();
-        assert!(bounded_output(&mut slow, Duration::from_millis(80)).is_none());
-        assert!(start.elapsed() < Duration::from_secs(2));
-        assert!(
-            bounded_output(Command::new("git").arg("--version"), Duration::from_secs(2)).is_some()
-        );
+        assert!(bounded_output(&mut slow, budget).is_none());
+        assert!(start.elapsed() >= budget);
+        assert!(repo.path().join("ready").is_file(), "descendant never ran");
+        let held = File::options()
+            .read(true)
+            .write(true)
+            .open(repo.path().join("held"))
+            .unwrap();
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "descendant still running"
+            );
+            match held.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+                Err(err) => panic!("cannot check descendant lock: {err}"),
+            }
+        }
+        let mut version = Command::new("git");
+        version.arg("--version");
+        assert!(bounded_output(&mut version, Duration::from_secs(30)).is_some());
     }
 }

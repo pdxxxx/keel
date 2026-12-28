@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/compact_temp.rs"]
 mod compact_temp;
+#[path = "support/wait.rs"]
+mod wait;
 
 const BIN: &str = env!("CARGO_BIN_EXE_keel");
 const CASE: &str = "KEEL_SYNTHETIC_COMPACT_CHILD";
@@ -26,9 +28,10 @@ fn emit(mode: &str) -> ! {
             use std::os::windows::fs::OpenOptionsExt;
             lock.share_mode(0);
         }
-        let _guard = lock.open("held").unwrap();
+        let guard = lock.open("held").unwrap();
+        guard.lock().unwrap();
         fs::write("ready", b"ok").unwrap();
-        std::thread::sleep(Duration::from_secs(15));
+        std::thread::sleep(Duration::from_secs(60));
         std::process::exit(5);
     }
     let mut stdout = std::io::stdout().lock();
@@ -41,11 +44,7 @@ fn emit(mode: &str) -> ! {
         std::process::exit(43);
     }
     if mode == "closed-output" {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !Path::new("closed").is_file() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait::for_file(Path::new("closed"));
         stdout.write_all(b"test example ... ok\n").unwrap();
         std::process::exit(101);
     }
@@ -71,7 +70,6 @@ fn emit(mode: &str) -> ! {
         };
         stderr.write_all(left.as_bytes()).unwrap();
         stderr.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(15));
         stdout.write_all(right.as_bytes()).unwrap();
         if mode == "short-body" {
             stdout
@@ -83,7 +81,6 @@ fn emit(mode: &str) -> ! {
     if matches!(mode, "reverse" | "reverse-clipped") {
         stderr.write_all(b"Authorization: Bearer ").unwrap();
         stderr.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(30));
         stdout.write_all(b"PrivacyProbe\nfinished\n").unwrap();
         if mode == "reverse-clipped" {
             stdout
@@ -404,19 +401,12 @@ fn cargo_test_streams_are_independent_even_on_cancel_and_failure() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !dir.join("ready").is_file() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait::for_file(&dir.join("ready"));
+    let deadline = Instant::now() + Duration::from_secs(30);
     #[cfg(windows)]
     {
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
-        while fs::File::open(dir.join("held")).is_err() {
-            assert!(Instant::now() < deadline, "cancelled child still owns lock");
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
     #[cfg(unix)]
     {
@@ -428,6 +418,14 @@ fn cargo_test_streams_are_independent_even_on_cancel_and_failure() {
             .unwrap();
         assert!(signal.success());
         assert_eq!(child.wait().unwrap().signal(), Some(15));
+    }
+    assert!(Instant::now() < deadline, "wrapper waited for natural exit");
+    while fs::File::open(dir.join("held"))
+        .and_then(|file| file.try_lock().map_err(std::io::Error::from))
+        .is_err()
+    {
+        assert!(Instant::now() < deadline, "cancelled child still owns lock");
+        std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(fs::read(dir.join("calls")).unwrap(), b"xxxxxxxxxx");
 

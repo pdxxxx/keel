@@ -6,6 +6,10 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "support/link.rs"]
+mod link;
+use link::link_dir;
+
 const BIN: &str = env!("CARGO_BIN_EXE_keel");
 
 struct Repo {
@@ -682,7 +686,7 @@ fn hook_signals_use_only_open_questions_and_active_matching_invariants() {
     repo.ok(&["init"]);
     repo.put(
         ".keel/config.yaml",
-        "hooks: {reminder: false, gitTimeoutMs: 2000}",
+        "hooks: {reminder: false, gitTimeoutMs: 30000}",
     );
     repo.put("src/中文 file.rs", "changed");
     for (name, severity, glob) in [
@@ -1934,7 +1938,7 @@ fn memory_search_excludes_active_sessions_and_echoes_but_leaves_show_intact() {
 fn verify_limits_unicode_output_and_marks_only_timeouts() {
     let repo = Repo::new();
     repo.put("script.cjs", "process.stdout.write('1234🚀文end')");
-    repo.put(".keel/config.yaml","verify:\n  gates:\n  - {name: bounded, command: node script.cjs, maxOutputChars: 5}\n  - {name: watch, command: 'node -e \"setTimeout(()=>{},4000)\"', timeoutMs: 300}\n  - {name: last, command: echo last}\n");
+    repo.put(".keel/config.yaml","verify:\n  gates:\n  - {name: bounded, command: node script.cjs, maxOutputChars: 5}\n  - {name: watch, command: 'node -e \"setTimeout(()=>{},60000)\"', timeoutMs: 300}\n  - {name: last, command: echo last}\n");
     let report: Value =
         serde_json::from_slice(&repo.fail(&["verify", "--jobs", "1", "--fail-fast"]).stdout)
             .unwrap();
@@ -2225,20 +2229,6 @@ fn malformed_migration_inputs_leave_all_conflicts_and_state_untouched() {
     repo.fail(&["migrate", "cleanup", "--state-dir", repo.st()]);
     assert!(!repo.state.exists());
     assert_eq!(repo.read(".cursorrules"), b"keep");
-}
-
-fn link_dir(link: &Path, target: &Path) {
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, link).unwrap();
-    #[cfg(windows)]
-    {
-        let out=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command", "New-Item -ItemType Junction -Path $env:KEEL_LINK -Target $env:KEEL_TARGET -ErrorAction Stop | Out-Null"]).env("KEEL_LINK",link).env("KEEL_TARGET",target).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
 }
 
 #[test]

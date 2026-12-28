@@ -7,6 +7,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
 
+#[path = "support/wait.rs"]
+mod wait;
+
 const BIN: &str = env!("CARGO_BIN_EXE_keel");
 const TOOLS: [&str; 17] = [
     "keel_rules_list",
@@ -1155,11 +1158,13 @@ fn native_server_stays_responsive_after_a_gate_tree_times_out() {
     let fixture = Fixture::new();
     put(
         &fixture.root.join("watch.cjs"),
-        "require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},5000)'],{stdio:'inherit'});console.log('ready');",
+        r#"const { spawn } = require('node:child_process');
+const child = "console.log('ready'); setTimeout(() => console.log('survived'), 60_000)";
+spawn(process.execPath, ['-e', child], {stdio: 'inherit'});"#,
     );
     put(
         &fixture.root.join(".keel/config.yaml"),
-        "verify:\n  gates:\n  - {name: watch, command: 'node watch.cjs', timeoutMs: 600}\n  - {name: after, command: 'echo ok'}",
+        "verify:\n  gates:\n  - {name: watch, command: 'node watch.cjs', timeoutMs: 12000}\n  - {name: after, command: 'echo ok'}",
     );
     let mut server = fixture.start();
     let report: Value =
@@ -1169,7 +1174,10 @@ fn native_server_stays_responsive_after_a_gate_tree_times_out() {
     assert_eq!(report["gates"].as_array().unwrap().len(), 1);
     assert_eq!(gate["exitCode"], 124);
     assert_eq!(gate["timedOut"], true);
-    assert_eq!(gate["output"], "ready\n[timed out after 600ms]");
+    // Only the descendant writes to the inherited pipe. It must start and
+    // then die with the rest of the group, before it can print "survived".
+    assert_eq!(gate["output"], "ready\n[timed out after 12000ms]");
+    assert!(gate["durationMs"].as_u64().unwrap() < 30_000);
     assert_eq!(server.request("ping", json!({}))["result"], json!({}));
     assert_eq!(
         server.data("keel_verify", json!({"gates":["after"]}))["gates"][0]["output"],
@@ -1743,8 +1751,8 @@ fn mcp_verify_cancellation_does_not_poison_the_next_request() {
   gates:
   - name: active
     command: >-
-      node -e "require('node:fs').writeFileSync('gate-ready','ok');setTimeout(()=>{},9000)"
-    timeoutMs: 12000
+      node -e "require('node:fs').writeFileSync('gate-ready','ok');setTimeout(()=>{},60000)"
+    timeoutMs: 90000
   - name: next
     command: echo independent
 "#,
@@ -1765,14 +1773,7 @@ fn mcp_verify_cancellation_does_not_poison_the_next_request() {
     let request = json!({"jsonrpc":"2.0","id":"review-cancel","method":"tools/call",
         "params":{"name":"keel_verify","arguments":{"gates":["active","next"],"repos":[later]}}});
     server.send(format!("{request}\n").as_bytes());
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !fixture.root.join("gate-ready").exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "synthetic gate did not start"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait::for_file(&fixture.root.join("gate-ready"));
     // Fill more than the old 16-frame queue before cancellation. The input
     // reader must still reach the notification while verification is running.
     for index in 0..32 {
@@ -1804,6 +1805,7 @@ fn mcp_verify_cancellation_does_not_poison_the_next_request() {
     assert_eq!(gates[0]["name"], "active");
     assert_eq!(gates[0]["cancelled"], true);
     assert_eq!(gates[0]["exitCode"], 130);
+    assert!(gates[0]["durationMs"].as_u64().unwrap() < 30_000);
     assert!(!later.join("later-started").exists());
 
     let next = server.rooted("keel_verify", json!({"gates":["next"]}));

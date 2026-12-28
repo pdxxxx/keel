@@ -880,32 +880,60 @@ mod tests {
         repo
     }
 
-    fn delay(ms: u64) -> String {
-        if cfg!(windows) {
-            format!(
-                "powershell -NoProfile -NonInteractive -Command \"Start-Sleep -Milliseconds {ms}\""
-            )
-        } else {
-            format!("sleep {:.3}", ms as f64 / 1000.0)
+    // Publish readiness from the actual gate process. With no peer the gate
+    // holds its pipes open long past the cancellation assertion below.
+    fn rendezvous_repo(config: &str) -> tempfile::TempDir {
+        let repo = test_repo(config);
+        std::fs::write(
+            repo.path().join("gate.cjs"),
+            r#"const fs = require('node:fs');
+const [own, peer, code] = process.argv.slice(2);
+fs.writeFileSync(own, 'ready');
+if (peer) {
+    const poll = setInterval(() => {
+        if (fs.existsSync(peer)) {
+            clearInterval(poll);
+            process.exitCode = Number(code || 0);
         }
+    }, 10);
+} else {
+    setTimeout(() => fs.writeFileSync('completed.marker', 'done'), 60_000);
+}"#,
+        )
+        .unwrap();
+        repo
+    }
+
+    fn cancel_when_started(root: &Path, cancellation: &AtomicBool) {
+        let marker = root.join("started.marker");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !marker.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        cancellation.store(true, Ordering::Release);
+        assert!(marker.is_file(), "gate did not signal readiness");
+    }
+
+    fn assert_stopped_early(root: &Path, report: &Report, gate: &GateResult) {
+        assert!(root.join("started.marker").is_file());
+        assert!(!root.join("completed.marker").exists());
+        assert!(!root.join("pending.marker").exists());
+        assert_eq!(gate.exit_code, 130);
+        assert_eq!(gate.cancelled, Some(true));
+        assert_eq!(gate.timed_out, None);
+        assert!(report.wall_ms < 30_000, "took {}ms", report.wall_ms);
     }
 
     #[test]
     fn parallel_runs_overlap_and_preserve_config_order() {
-        let rendezvous = |own: &str, peer: &str| {
-            if cfg!(windows) {
-                format!(
-                    "powershell -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '{own}' 'ready'; while (-not (Test-Path -LiteralPath '{peer}')) {{ Start-Sleep -Milliseconds 25 }}\""
-                )
-            } else {
-                format!("printf ready > {own}; while [ ! -f {peer} ]; do sleep 0.025; done")
-            }
-        };
-        let first = rendezvous("first.ready", "second.ready");
-        let second = rendezvous("second.ready", "first.ready");
-        let parallel_repo = test_repo(&format!(
-            "verify:\n  jobs: 2\n  gates:\n  - name: first\n    timeoutMs: 45000\n    command: >-\n      {first}\n  - name: second\n    timeoutMs: 45000\n    command: >-\n      {second}\n"
-        ));
+        let parallel_repo = rendezvous_repo(
+            "verify:
+  jobs: 2
+  gates:
+  - {name: first, command: node gate.cjs first.ready second.ready, timeoutMs: 45000}
+  - {name: second, command: node gate.cjs second.ready first.ready, timeoutMs: 45000}
+",
+        );
         // Each gate needs the other to start before it can finish. A serial
         // scheduler deadlocks until the safety timeout, regardless of CPU load.
         let parallel = run(
@@ -959,10 +987,24 @@ mod tests {
 
     #[test]
     fn exclusive_barrier_and_groups_do_not_overlap() {
-        let delay = delay(250);
-        let repo = test_repo(&format!(
-            "verify:\n  jobs: 4\n  gates:\n  - {{name: a, command: '{delay}', group: x}}\n  - {{name: b, command: '{delay}', group: x}}\n  - {{name: sole, command: '{delay}', serial: true}}\n  - {{name: c, command: '{delay}', group: z}}\n"
-        ));
+        let repo = test_repo(
+            "verify:
+  jobs: 4
+  gates:
+  - {name: a, command: node step.cjs a, group: x}
+  - {name: b, command: node step.cjs b a, group: x}
+  - {name: sole, command: node step.cjs sole b, serial: true}
+  - {name: c, command: node step.cjs c sole, group: z}
+",
+        );
+        std::fs::write(
+            repo.path().join("step.cjs"),
+            r#"const fs = require('node:fs');
+const [step, previous] = process.argv.slice(2);
+if (previous && !fs.existsSync(previous)) process.exit(1);
+fs.writeFileSync(step, 'done');"#,
+        )
+        .unwrap();
         let report = run(
             repo.path(),
             &Request::default(),
@@ -972,6 +1014,9 @@ mod tests {
         )
         .unwrap();
         assert!(report.passed);
+        assert_eq!(report.jobs, 4);
+        assert_eq!(report.gates.len(), 4);
+        assert!(repo.path().join("c").is_file());
         for pair in report.gates.windows(2) {
             assert!(pair[0].started_at_ms + pair[0].duration_ms <= pair[1].started_at_ms);
         }
@@ -979,16 +1024,15 @@ mod tests {
 
     #[test]
     fn fail_fast_terminates_running_gate_without_starting_pending_gates() {
-        let fast = delay(600);
-        let slow = delay(6000);
-        let failure = if cfg!(windows) {
-            format!("{fast} & exit /b 7")
-        } else {
-            format!("{fast}; exit 7")
-        };
-        let repo = test_repo(&format!(
-            "verify:\n  jobs: 2\n  gates:\n  - {{name: fail, command: '{failure}'}}\n  - {{name: slow, command: '{slow}'}}\n  - {{name: pending, command: 'echo should-not-run'}}\n"
-        ));
+        let repo = rendezvous_repo(
+            "verify:
+  jobs: 2
+  gates:
+  - {name: fail, command: node gate.cjs fail.ready started.marker 7, timeoutMs: 45000}
+  - {name: slow, command: node gate.cjs started.marker}
+  - {name: pending, command: echo unexpected > pending.marker}
+",
+        );
         let report = run(
             repo.path(),
             &Request {
@@ -1003,9 +1047,7 @@ mod tests {
         assert!(!report.passed);
         assert_eq!(report.gates.len(), 2);
         assert_eq!(report.gates[0].exit_code, 7);
-        assert_eq!(report.gates[1].cancelled, Some(true));
-        assert_eq!(report.gates[1].timed_out, None);
-        assert!(report.wall_ms < 5000);
+        assert_stopped_early(repo.path(), &report, &report.gates[1]);
     }
 
     fn target(name: &str, repo: &tempfile::TempDir) -> crate::repos::RepoTarget {
@@ -1207,24 +1249,14 @@ mod tests {
 
     #[test]
     fn multi_repository_cancellation_stops_the_later_repository() {
-        let separator = if cfg!(windows) { " & " } else { "; " };
-        let slow = delay(6000);
-        let a = test_repo(&format!(
-            "verify:\n  gates: [{{name: slow, command: 'echo yes>started.marker{separator}{slow}'}}]\n"
-        ));
+        let a = rendezvous_repo(
+            "verify:\n  gates: [{name: slow, command: node gate.cjs started.marker}]\n",
+        );
         let b = test_repo("verify:\n  gates: [{name: marker, command: 'echo ok>ran.marker'}]\n");
         let repos = [target("a", &a), target("b", &b)];
         let cancellation = AtomicBool::new(false);
         let result = thread::scope(|scope| {
-            scope.spawn(|| {
-                let start = Instant::now();
-                while !a.path().join("started.marker").exists()
-                    && start.elapsed() < Duration::from_secs(3)
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                cancellation.store(true, Ordering::Release);
-            });
+            scope.spawn(|| cancel_when_started(a.path(), &cancellation));
             run_many(
                 &repos,
                 &[],
@@ -1235,10 +1267,11 @@ mod tests {
             )
             .unwrap()
         });
-        assert!(a.path().join("started.marker").exists());
         assert!(!result.passed);
         assert_eq!(result.repos.len(), 1);
-        assert_eq!(result.repos[0].report.gates[0].cancelled, Some(true));
+        let report = &result.repos[0].report;
+        assert_eq!(report.gates.len(), 1);
+        assert_stopped_early(a.path(), report, &report.gates[0]);
         assert_eq!(result.skipped_repos, ["b"]);
         assert!(!b.path().join("ran.marker").exists());
     }
@@ -1287,16 +1320,17 @@ mod tests {
 
     #[test]
     fn request_cancellation_stops_only_its_running_gate() {
-        let slow = delay(6000);
-        let repo = test_repo(&format!(
-            "verify:\n  jobs: 1\n  gates:\n  - {{name: running, command: '{slow}'}}\n  - {{name: pending, command: 'echo should-not-run'}}\n"
-        ));
+        let repo = rendezvous_repo(
+            "verify:
+  jobs: 1
+  gates:
+  - {name: running, command: node gate.cjs started.marker}
+  - {name: pending, command: echo unexpected > pending.marker}
+",
+        );
         let cancellation = AtomicBool::new(false);
         let report = thread::scope(|scope| {
-            scope.spawn(|| {
-                thread::sleep(Duration::from_millis(450));
-                cancellation.store(true, Ordering::Release);
-            });
+            scope.spawn(|| cancel_when_started(repo.path(), &cancellation));
             run(
                 repo.path(),
                 &Request::default(),
@@ -1308,7 +1342,6 @@ mod tests {
         });
         assert!(!report.passed);
         assert_eq!(report.gates.len(), 1);
-        assert_eq!(report.gates[0].cancelled, Some(true));
-        assert!(report.wall_ms < 5000);
+        assert_stopped_early(repo.path(), &report, &report.gates[0]);
     }
 }

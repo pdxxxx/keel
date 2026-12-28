@@ -339,9 +339,9 @@ fn automatic_reports_only_registered_same_destination_without_waiting_for_http()
     assert_eq!(preview(4)["autoSyncEnabled"], false);
     assert_eq!(preview(1)["autoSyncEnabled"], true);
     run(0, true);
-    let deadline = Instant::now() + Duration::from_secs(8);
     let mut seen = Vec::new();
     for request in 0..3 {
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut socket = loop {
             match server.accept() {
                 Ok((socket, _)) => break socket,
@@ -355,7 +355,7 @@ fn automatic_reports_only_registered_same_destination_without_waiting_for_http()
         };
         socket.set_nonblocking(false).unwrap();
         socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut reader = BufReader::new(&socket);
         let mut lines = (&mut reader)
@@ -389,8 +389,9 @@ fn automatic_reports_only_registered_same_destination_without_waiting_for_http()
     }
     for index in [0, 1] {
         assert!(seen.contains(&registered[index]["workspaceKey"]));
+        let deadline = Instant::now() + Duration::from_secs(30);
         while preview(index)["sync"]["remainingBuckets"] != 0 {
-            assert!(Instant::now() < deadline);
+            assert!(Instant::now() < deadline, "bucket {index} not acknowledged");
             std::thread::sleep(Duration::from_millis(10));
         }
     }

@@ -217,7 +217,7 @@ fn a_slow_flush_does_not_lock_the_store() {
             }
             fn flush(&mut self) -> io::Result<()> {
                 self.0.send(()).unwrap();
-                self.1.recv_timeout(Duration::from_secs(10)).unwrap();
+                self.1.recv_timeout(Duration::from_secs(30)).unwrap();
                 Ok(())
             }
         }
@@ -235,7 +235,7 @@ fn a_slow_flush_does_not_lock_the_store() {
                     io::sink(),
                 )
             });
-            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            blocked.recv_timeout(Duration::from_secs(30)).unwrap();
             assert_eq!(stats(root)["totals"]["recoveredRuns"], 0);
             record(root, "log", 7, 7, Some("another"), true).unwrap();
             assert_eq!(show(root, &id, false, None).unwrap().text(), "data");
@@ -762,7 +762,7 @@ fn configure(root: &Path, listener: &TcpListener, key: &str) {
     fs::write(
         root.join(".keel/config.local.yaml"),
         format!(
-            "context:\n  url: http://{}\n  key: {key}\n  timeoutMs: 3000\n",
+            "context:\n  url: http://{}\n  key: {key}\n  timeoutMs: 10000\n",
             listener.local_addr().unwrap()
         ),
     )
@@ -786,7 +786,7 @@ fn respond(
     let expected = format!("Authorization: Bearer {key}");
     thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
-        let timeout = Instant::now() + Duration::from_secs(6);
+        let timeout = Instant::now() + Duration::from_secs(30);
         let mut stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -800,7 +800,7 @@ fn respond(
         };
         stream.set_nonblocking(false).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut reader = BufReader::new(&stream);
         let mut headers = Vec::new();

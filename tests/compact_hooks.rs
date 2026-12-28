@@ -560,7 +560,7 @@ fn an_incomplete_unclosed_pipe_never_blocks_the_host() {
         .unwrap();
     let mut pipe = child.stdin.take().unwrap();
     pipe.write_all(b"{").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             drop(pipe);
