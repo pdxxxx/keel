@@ -39,7 +39,7 @@ Resolve the target repository root for each `tools/call` in strict priority orde
    - Available on both `keel-mcp [--root <path>] [--lock-root]` and `keel mcp [--root <path>] [--lock-root]`.
 3. **MCP `initialize` workspace root (when `--root` was NOT passed)**
    - During `initialize`, inspect `params.rootUri` (string `file://...`) or `params.workspaceFolders[0].uri` (string `file://...`).
-   - Decode valid `file://` URIs cleanly on both Unix (`file:///home/dev/repo`) and Windows (`file:///D:/Workspace/keel` or `file:///d%3A/Workspace/keel`).
+   - Decode valid `file://` URIs cleanly on both Unix (`file:///home/dev/repo`) and Windows (`file:///C:/repos/example` or `file:///c%3A/repos/example`).
    - If the decoded path exists and is a directory, resolve upward (`.keel/` -> `.git/` -> path) and remember it as the session default root (still overridden by any per-call `arguments.root`).
 4. **Process `cwd` upward discovery** (fallback when none of the above were provided).
 
