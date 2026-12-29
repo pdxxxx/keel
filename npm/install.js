@@ -33,6 +33,7 @@ async function install() {
   const base = (process.env.KEEL_DOWNLOAD_BASE_URL || `https://github.com/pdxxxx/keel/releases/download/v${version}`).replace(/\/*$/, '/');
   const manifest = await (await download(base, 'SHA256SUMS.txt')).text();
   const hashes = manifest.split(/\r?\n/).map(line => /^([\da-f]{64})[ \t]+\*?(\S+)$/i.exec(line)).filter(match => match?.[2] === asset);
+  if (!hashes.length) throw new Error(`No SHA-256 checksum for ${asset} in Keel ${version}; refusing to install. If no binary was published for your platform, build from source with Cargo.`);
   if (hashes.length !== 1) throw new Error(`Expected exactly one SHA-256 checksum for ${asset}`);
   const native = join(dirname(fileURLToPath(import.meta.url)), 'native');
   const dest = join(native, process.platform === 'win32' ? 'keel.exe' : 'keel');

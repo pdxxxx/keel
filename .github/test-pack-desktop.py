@@ -1,4 +1,5 @@
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -47,13 +48,26 @@ def main(native):
     assert ASSETS[native] == sys.platform
     binary = Path("target/release/keel").with_suffix(Path(native).suffix)
     version = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+    plan = runpy.run_path(".github/pack-desktop.py")["release_plan"]
+    reduced = {name: platform for name, platform in ASSETS.items() if name != "keel-macos-arm64"}
+    assert plan("4.11.1") == {"native": list(reduced), "macos": ["x86_64"]}
+    assert plan("4.11.2") == {"native": list(ASSETS), "macos": ["arm64", "x86_64"]}
+    expected = reduced if version == "4.11.1" else ASSETS
     with tempfile.TemporaryDirectory(dir=binary.parent) as temporary:
         directory = Path(temporary)
         command = [sys.executable, "-I", ".github/pack-desktop.py"]
-        for asset in ASSETS:
-            (directory / asset).write_bytes(binary.read_bytes() if asset == native else asset.encode())
+        assert json.loads(subprocess.check_output([*command, directory, "--plan"])) == plan(version)
+        missing = "keel-macos-x86_64"
+        for asset in expected:
+            if asset != missing:
+                (directory / asset).write_bytes(binary.read_bytes() if asset == native else asset.encode())
+        result = subprocess.run([*command, directory], capture_output=True)
+        assert result.returncode != 0 and b"keel-macos-x86_64" in result.stderr
+        assert not list(directory.glob("*.mcpb"))
+        (directory / missing).write_bytes(binary.read_bytes() if native == missing else b"fixture")
         subprocess.run([*command, directory, "--tag", f"v{version}"], check=True)
-        for asset, platform in ASSETS.items():
+        assert len(list(directory.glob("*.mcpb"))) == len(expected)
+        for asset, platform in expected.items():
             check_bundle(directory, asset, platform, version)
         single = directory / "single"
         subprocess.run([*command, single, "--asset", native, "--binary", binary], check=True)

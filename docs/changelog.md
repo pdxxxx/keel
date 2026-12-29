@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.11.1 - 2026-12-30
+
+- Global guidance now points to the host's user directory instead of looking for `keel.md` in every checkout. Orca worktrees no longer need a project file to load user guidance. Project references stay relative.
+- For Magpie, choose the shared `magpieInstructions` or the host-specific `magpieHostInstructions` returned by `keel update --global --host codex --dry-run --json`. Keel leaves Magpie-managed entries untouched.
+- This release includes binaries and Desktop bundles for Windows x64, Intel Macs, and Linux x64 and ARM64. On Apple Silicon, build 4.11.1 with Cargo or keep using 4.11.0.
+
 ## 4.11.0 - 2026-12-29
 
 - Unlocked MCP sessions and `keel index watch` detect removed Git worktrees independently of code sync. After a three-second grace period the watcher rechecks the checkout and requests a revision-guarded deletion. If the server lacks revisions, the watcher skips automatic deletion.

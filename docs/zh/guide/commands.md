@@ -24,7 +24,9 @@ keel update --global --host codex|claude|antigravity [--dry-run]
 
 项目更新将旧版内联说明迁到 `keel.md`，刷新 `AGENTS.md` 托管块、`CLAUDE.md` 中已有的托管块、`.keel/rules/index.md` 和 `.agents/skills/keel-*/SKILL.md`，不修改 `.keel/config.yaml`、用户规则或任务。
 
-全局更新要单独指定宿主，不带 `-C`。用户级说明包含 Compact 规则，放在 `~/.codex/AGENTS.md`、`~/.claude/CLAUDE.md` 或 `~/.gemini/GEMINI.md` 同目录，支持 `CODEX_HOME` 和 `CLAUDE_CONFIG_DIR`，不安装 Hook。若入口由 Magpie 管理，仅生成同目录的说明文件。为**全部接收端**准备好文件后，再把 Magpie Library 共享指令中的 Keel 部分替换成返回的 `magpieInstructions`，保留其他内容。自动展开引用仍会消耗上下文，这项调整不改变 Compact 命令输出压缩率。
+全局更新要单独指定宿主，不带 `-C`。用户级说明包含 Compact 规则，放在 `~/.codex/AGENTS.md`、`~/.claude/CLAUDE.md` 或 `~/.gemini/GEMINI.md` 同目录。引用从用户主目录开始（如 `@~/.codex/keel.md`），重定向时明确使用 `CODEX_HOME` 或 `CLAUDE_CONFIG_DIR`。全局说明不要求 Orca 工作树内存在文件。只有项目入口使用 `@keel.md`，请将项目指引和入口一并提交，确保新分支能同时检出。
+
+若入口由 Magpie 管理，Keel 只生成说明文件。为各宿主准备好文件后，仅替换 Magpie Library 中原有的 Keel 部分，保留其他内容。可使用统一的 `magpieInstructions`，也可以将各自的 `magpieHostInstructions` 放进对应宿主的附加指令中，二选一。新开会话读取更新后的指令。这项调整不安装 Hook，也不改变 Compact 命令输出压缩率。
 
 ## `keel doctor`
 

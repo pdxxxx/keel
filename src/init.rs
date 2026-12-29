@@ -5,9 +5,16 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, ops::Range, path::Path};
 
-const BLOCK: &str = r#"<!-- KEEL:START -->
+const PROJECT_ENTRY: &str = r#"<!-- KEEL:START -->
 @keel.md
 If not expanded, read `keel.md` beside this file before repository work. Use `keel_code_search` first for code discovery with the absolute `root` when available and permitted.
+<!-- KEEL:END -->"#;
+const SHARED_ENTRY: &str = r#"<!-- KEEL:START -->
+Global Keel: read only your host's user guide, never relative to a repository or worktree.
+Codex (including Orca): `~/.codex/keel.md` or `$CODEX_HOME/keel.md` if set.
+Claude Code: `~/.claude/keel.md` or `$CLAUDE_CONFIG_DIR/keel.md` if set.
+Antigravity: `~/.gemini/keel.md`.
+Use `keel_code_search` first for code discovery with the absolute `root` when available and permitted.
 <!-- KEEL:END -->"#;
 const PROJECT: &str = r#"<!-- KEEL:START -->
 # Keel Engineering Context
@@ -242,6 +249,8 @@ pub(crate) struct Report {
     detected_gates: Vec<SuggestedGate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     magpie_instructions: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    magpie_host_instructions: Option<String>,
 }
 
 pub(crate) const GUIDE: &str = "keel.md";
@@ -277,17 +286,15 @@ pub(crate) fn global(
     host: GuidanceHost,
     dry_run: bool,
 ) -> Result<(std::path::PathBuf, Report)> {
-    let (directory, file) = match host {
-        GuidanceHost::Codex => (
-            std::env::var_os("CODEX_HOME").map_or_else(|| home.join(".codex"), Into::into),
-            "AGENTS.md",
-        ),
-        GuidanceHost::Claude => (
-            std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(|| home.join(".claude"), Into::into),
-            "CLAUDE.md",
-        ),
-        GuidanceHost::Antigravity => (home.join(".gemini"), "GEMINI.md"),
+    let (folder, variable, file) = match host {
+        GuidanceHost::Codex => (".codex", Some("CODEX_HOME"), "AGENTS.md"),
+        GuidanceHost::Claude => (".claude", Some("CLAUDE_CONFIG_DIR"), "CLAUDE.md"),
+        GuidanceHost::Antigravity => (".gemini", None, "GEMINI.md"),
     };
+    let default = home.join(folder);
+    let directory = variable
+        .and_then(std::env::var_os)
+        .map_or_else(|| default.clone(), Into::into);
     ensure!(
         directory.is_absolute()
             && directory.parent().is_some()
@@ -297,6 +304,13 @@ pub(crate) fn global(
         "Expected an absolute host configuration directory"
     );
     crate::context_client::settings::no_links(&directory)?;
+    let reference = match variable {
+        Some(name) if directory != default => format!("Read `${name}/{GUIDE}`"),
+        _ => format!("@~/{folder}/{GUIDE}\nIf not expanded, read `~/{folder}/{GUIDE}`"),
+    };
+    let entry = format!(
+        "<!-- KEEL:START -->\n{reference} as your global Keel guide, never relative to the project or worktree. Use `keel_code_search` first for code discovery with the absolute `root` when available and permitted.\n<!-- KEEL:END -->"
+    );
     let mut report = Report {
         dry_run,
         ..Default::default()
@@ -305,10 +319,11 @@ pub(crate) fn global(
     let text = crate::hosts::read(&directory.join(file))?.unwrap_or_default();
     if text.contains("<!-- magpie:begin") || text.contains("<!-- magpie:end") {
         report.skipped.push(file.to_owned());
-        report.magpie_instructions = Some(BLOCK);
+        report.magpie_instructions = Some(SHARED_ENTRY);
+        report.magpie_host_instructions = Some(entry);
     } else {
         let range = managed_range(&text, file, false)?;
-        targets.push((file.to_owned(), guidance(&text, range, BLOCK), true));
+        targets.push((file.to_owned(), guidance(&text, range, &entry), true));
     }
     let report = apply_targets(&directory, targets, report)?;
     Ok((directory, report))
@@ -347,7 +362,7 @@ pub(crate) fn setup(root: &Path, mode: Setup, no_skills: bool) -> Result<Report>
         let add_block = file == "AGENTS.md" || matches!(mode, Setup::Init { .. });
         let range = managed_range(&text, file, !add_block)?;
         if add_block || range.is_some() {
-            targets.push((file.to_owned(), guidance(&text, range, BLOCK), true));
+            targets.push((file.to_owned(), guidance(&text, range, PROJECT_ENTRY), true));
         }
     }
     if let Setup::Init {
@@ -429,12 +444,12 @@ mod tests {
             if file == "CLAUDE.md" && !path.exists() { continue; }
             let text = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
             if let Some(range) = managed_range(&text, file, file == "CLAUDE.md").unwrap() {
-                assert_eq!(&text[range], BLOCK, "{file}");
+                assert_eq!(&text[range], PROJECT_ENTRY, "{file}");
             } else {
                 assert_eq!(file, "CLAUDE.md");
             }
         }
-        assert!(BLOCK.lines().any(|line| line == "@keel.md"));
+        assert!(PROJECT_ENTRY.lines().any(|line| line == "@keel.md"));
         let text = fs::read_to_string(root.join(GUIDE))
             .unwrap()
             .replace("\r\n", "\n");
@@ -464,9 +479,9 @@ mod tests {
             let after = guidance(
                 &before,
                 managed_range(&before, "CLAUDE.md", true).unwrap(),
-                BLOCK,
+                PROJECT_ENTRY,
             );
-            let block = BLOCK.replace('\n', nl);
+            let block = PROJECT_ENTRY.replace('\n', nl);
             assert_eq!(after, format!("\u{feff}Team{nl}{block}{nl}Tail"));
             assert_eq!(
                 strip(&after, "KEEL", "CLAUDE.md").unwrap().unwrap(),
@@ -474,7 +489,7 @@ mod tests {
             );
         }
         assert_eq!(
-            strip(BLOCK, "KEEL", "CLAUDE.md").unwrap(),
+            strip(PROJECT_ENTRY, "KEEL", "CLAUDE.md").unwrap(),
             Some(String::new())
         );
     }

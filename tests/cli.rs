@@ -2150,8 +2150,13 @@ fn guidance_update_migrates_inline_blocks_and_refuses_unmanaged_sidecars() {
 #[test]
 fn global_guidance_is_explicit_per_host_and_respects_magpie() {
     let repo = Repo::new();
+    let worktree = repo.home.join("orca/workspaces/project/topic");
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(worktree.join(".git"), "gitdir: unavailable\n").unwrap();
+    fs::write(worktree.join("AGENTS.md"), "Unrelated project").unwrap();
     let run = |host: &str, dry_run: bool| {
         let mut command = repo.unrooted_command(Path::new(BIN));
+        command.current_dir(&worktree);
         command.args(["--json", "update", "--global", "--host", host]);
         if dry_run {
             command.arg("--dry-run");
@@ -2175,11 +2180,17 @@ fn global_guidance_is_explicit_per_host_and_respects_magpie() {
         assert_eq!(run(host, true)["created"], json!(["keel.md", file]));
         assert!(!directory.exists());
         fs::create_dir(&directory).unwrap();
-        fs::write(&entry, "My instructions").unwrap();
+        let legacy = "My instructions\n\n<!-- KEEL:START -->\n@keel.md\n<!-- KEEL:END -->\n";
+        fs::write(&entry, legacy).unwrap();
+        assert_eq!(run(host, true)["updated"], json!([file]));
+        assert_eq!(fs::read_to_string(&entry).unwrap(), legacy);
         run(host, false);
         let text = fs::read_to_string(&entry).unwrap();
         assert!(text.starts_with("My instructions\n\n"));
-        assert_eq!(text.matches("@keel.md").count(), 1);
+        assert!(!text.contains("@keel.md"));
+        let reference = format!("@~/{folder}/keel.md");
+        assert_eq!(text.matches(&reference).count(), 1);
+        assert_eq!(repo.home.join(&reference[3..]), guide);
         assert!(
             fs::read_to_string(&guide)
                 .unwrap()
@@ -2189,17 +2200,48 @@ fn global_guidance_is_explicit_per_host_and_respects_magpie() {
         let managed = "<!-- magpie:begin -->\nshared\n<!-- magpie:end -->\nPersonal";
         fs::write(&entry, managed).unwrap();
         let report = run(host, false);
-        assert!(
-            report["magpieInstructions"]
-                .as_str()
-                .unwrap()
-                .contains("@keel.md")
+        let shared = report["magpieInstructions"].as_str().unwrap();
+        assert!(!shared.contains("@keel.md"));
+        assert!(shared.contains(&reference[1..]));
+        let host_entry = report["magpieHostInstructions"].as_str().unwrap();
+        assert_eq!(
+            host_entry,
+            text.trim_start_matches("My instructions\n\n").trim_end()
         );
         assert_eq!(fs::read_to_string(&entry).unwrap(), managed);
         assert!(!directory.join(".keel").exists());
     }
     repo.fail(&["update", "--global", "--host", "codex"]);
-    assert!(!repo.root.join("keel.md").exists());
+    assert!(!worktree.join("keel.md").exists());
+    assert_eq!(
+        fs::read_to_string(worktree.join("AGENTS.md")).unwrap(),
+        "Unrelated project"
+    );
+}
+
+#[test]
+fn redirected_global_guidance_uses_the_selected_host_directory_not_the_worktree() {
+    let repo = Repo::new();
+    repo.put("keel.md", "project only");
+    for (host, variable, file) in [
+        ("codex", "CODEX_HOME", "AGENTS.md"),
+        ("claude", "CLAUDE_CONFIG_DIR", "CLAUDE.md"),
+    ] {
+        let directory = repo.home.join(format!("custom {host} 文"));
+        let result = repo
+            .unrooted_command(Path::new(BIN))
+            .current_dir(&repo.root)
+            .env(variable, &directory)
+            .args(["--json", "update", "--global", "--host", host])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let text = fs::read_to_string(directory.join(file)).unwrap();
+        assert!(text.contains(&format!("${variable}/keel.md")));
+        assert!(!text.contains("@keel.md") && !text.contains("@~/"));
+        assert!(directory.join("keel.md").is_file());
+    }
+    assert_eq!(repo.read("keel.md"), b"project only");
 }
 
 #[test]

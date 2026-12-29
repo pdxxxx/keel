@@ -14,7 +14,7 @@ Or build from source with Rust 1.89+:
 cargo install --git https://github.com/pdxxxx/keel --locked
 ```
 
-Prebuilt single binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) are also available on [GitHub Releases](https://github.com/pdxxxx/keel/releases).
+[GitHub Releases](https://github.com/pdxxxx/keel/releases) provides binaries for Linux (`x86_64`, `aarch64`), Intel Macs and Windows x64. On Apple Silicon, 4.11.1 has no prebuilt binary. Build from source with Cargo or stay on `@pdxxxx/keel@4.11.0`.
 
 Verify:
 
@@ -70,7 +70,7 @@ keel mem search "shared interface" --scope linked --repo ../shared-sdk --repo /o
 
 Record recurring links in `.keel/config.yaml` using top-level `repos` ([configuration example](./architecture)). Then use `keel verify --linked` or `keel task list --linked`. Unavailable configured links are reported and skipped, so a partial checkout still works. IDE clients can also expose several workspace folders through MCP without changing the file.
 
-## Upgrade to Keel 4.11.0 {#upgrade}
+## Upgrade to Keel 4.11.1 {#upgrade}
 
 ### Once per machine
 
@@ -85,12 +85,12 @@ npm install -g @pdxxxx/keel@latest && keel --version
 **Cargo (Rust 1.89+):**
 
 ```sh
-cargo install --git https://github.com/pdxxxx/keel.git --tag v4.11.0 --locked --force && keel --version
+cargo install --git https://github.com/pdxxxx/keel.git --tag v4.11.1 --locked --force && keel --version
 ```
 
-In Windows PowerShell 5.1, run the two commands separately. For a standalone installation, download the matching [release asset](https://github.com/pdxxxx/keel/releases/tag/v4.11.0), check it against `SHA256SUMS.txt` and replace the existing executable.
+In Windows PowerShell 5.1, run the two commands separately. For a standalone installation, download the matching [release asset](https://github.com/pdxxxx/keel/releases/tag/v4.11.1), check it against `SHA256SUMS.txt` and replace the existing executable.
 
-Expect `keel 4.11.0`. If the old version still runs, check PATH order, the npm launcher's `KEEL_BINARY` override and any absolute MCP command paths. Restart persistent Keel MCP servers and refresh the client's tool list.
+Expect `keel 4.11.1`. If the old version still runs, check PATH order, the npm launcher's `KEEL_BINARY` override and any absolute MCP command paths. Restart persistent Keel MCP servers and refresh the client's tool list.
 
 ### Once per project, if needed
 
@@ -112,7 +112,7 @@ From 3.x: `--lock-root` defaults to project memory. MCP clients must send `gates
 ### Copy into your coding agent
 
 ```text
-Upgrade the active Keel installation on this machine to 4.11.0. Check the version, all PATH matches and any MCP command paths. Keep the existing installer; do not install a second copy. Use npm install -g @pdxxxx/keel@latest for npm, or cargo install --git https://github.com/pdxxxx/keel.git --tag v4.11.0 --locked --force for Cargo. For standalone binaries verify the asset against the release manifest.
+Upgrade the active Keel installation on this machine to 4.11.1. Check the version, all PATH matches and any MCP command paths. Keep the existing installer; do not install a second copy. Use npm install -g @pdxxxx/keel@latest for npm, or cargo install --git https://github.com/pdxxxx/keel.git --tag v4.11.1 --locked --force for Cargo. For standalone binaries verify the asset against the release manifest.
 Check keel --version in a fresh shell and serverInfo.version on a newly started MCP server. Do not interrupt active sessions; report any host restart needed.
 Only in this initialized repository, preview keel update --dry-run and protect local edits before refreshing managed files. Do not reset configuration, commit or push. Run keel doctor, keel rules check --strict and keel verify --plan. Review gate commands before running keel verify. Report the actual path, version, failures and coverage gaps.
 ```

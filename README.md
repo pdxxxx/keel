@@ -52,7 +52,7 @@ Or build directly from source with Rust 1.89+:
 cargo install --git https://github.com/pdxxxx/keel --locked
 ```
 
-Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) are also attached to [GitHub Releases](https://github.com/pdxxxx/keel/releases).
+[GitHub Releases](https://github.com/pdxxxx/keel/releases) provides binaries for Linux (`x86_64`, `aarch64`), Intel Macs and Windows x64. On Apple Silicon, 4.11.1 has no prebuilt binary. Build from source with Cargo or stay on `@pdxxxx/keel@4.11.0`.
 
 ### Claude Desktop
 
@@ -104,7 +104,7 @@ For an existing npm installation (Node.js 20+):
 npm install -g @pdxxxx/keel@latest && keel --version
 ```
 
-Confirm the printed version matches the latest release (currently `keel 4.11.0`). Restart persistent MCP servers and run `keel update --dry-run` to preview updated managed guidance and skills. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
+Confirm the printed version matches the latest release (currently `keel 4.11.1`). Restart persistent MCP servers and run `keel update --dry-run` to preview updated managed guidance and skills. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
 
 ## Commands
 

@@ -65,6 +65,14 @@ test('rejects duplicate checksums, and handles HTTP errors', async context => {
   const result = await missing.install(); assert.equal(result.code,1); assert.match(result.stderr,/HTTP 404/);
 });
 
+test('an unavailable platform fails before installing a different binary', async context => {
+  const {dest, install} = await fixture(context, {manifest:`${digest}  keel-other-platform\n`});
+  const result = await install();
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /No SHA-256 checksum .*build from source with Cargo/);
+  await assert.rejects(stat(dest), {code:'ENOENT'});
+});
+
 test('offline skip does not contact a mirror or write a binary', async context => {
   const {dest, install} = await fixture(context);
   assert.equal((await install({KEEL_SKIP_DOWNLOAD:'1', KEEL_DOWNLOAD_BASE_URL:'invalid'})).code,0);

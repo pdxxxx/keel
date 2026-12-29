@@ -1,5 +1,11 @@
 # 更新日志
 
+## 4.11.1 - 2026-12-30
+
+- 全局指引改为从宿主的用户目录读取，不再要求每个 Orca 工作树都带有 `keel.md`。项目级引用仍使用相对路径。
+- Magpie 用户可运行 `keel update --global --host codex --dry-run --json`，选择共享的 `magpieInstructions` 或按宿主生成的 `magpieHostInstructions`。Keel 不覆盖 Magpie 托管的入口。
+- 本版提供 Windows x64、Intel Mac、Linux x64 和 Linux ARM64 的程序与桌面扩展。Apple Silicon 用户可用 Cargo 构建 4.11.1，或继续使用 4.11.0。
+
 ## 4.11.0 - 2026-12-29
 
 - 未锁定根目录的 MCP 会话和 `keel index watch` 会独立监控 Git 工作树。检测到删除后等待 3 秒，再次核实本地状态并按服务端版本条件清理。旧服务没有版本标识时，监听器不会自动删除。

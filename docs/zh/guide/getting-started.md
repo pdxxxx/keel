@@ -14,7 +14,7 @@ npm install -g @pdxxxx/keel@latest
 cargo install --git https://github.com/pdxxxx/keel --locked
 ```
 
-Linux（`x86_64`、`aarch64`）、macOS（`arm64`、`x86_64`）与 Windows（`x86_64`）预编译单文件也可从 [GitHub Releases](https://github.com/pdxxxx/keel/releases) 直接下载。
+[GitHub Releases](https://github.com/pdxxxx/keel/releases) 提供 Linux（`x86_64`、`aarch64`）、Intel Mac 和 Windows x64 的预编译文件。4.11.1 不提供 Apple Silicon 预编译包；请用 Cargo 从源码构建，或继续使用 `@pdxxxx/keel@4.11.0`。
 
 验证安装：
 
@@ -72,7 +72,7 @@ keel mem search "共享接口" --scope linked --repo ../shared-sdk --repo /ops/s
 
 常用关联可写到 `.keel/config.yaml` 的顶层 `repos`（见[架构与配置](./architecture)），再用 `keel verify --linked` 或 `keel task list --linked`。本机缺少的已配置关联会报告并跳过，不妨碍部分检出。IDE 也可通过 MCP 直接提供多个工作区，不必改配置。
 
-## 升级到 Keel 4.11.0 {#upgrade}
+## 升级到 Keel 4.11.1 {#upgrade}
 
 ### 每台机器：沿用原安装方式
 
@@ -87,12 +87,12 @@ npm install -g @pdxxxx/keel@latest && keel --version
 **Cargo（Rust 1.89+）**，按发布标签构建：
 
 ```sh
-cargo install --git https://github.com/pdxxxx/keel.git --tag v4.11.0 --locked --force && keel --version
+cargo install --git https://github.com/pdxxxx/keel.git --tag v4.11.1 --locked --force && keel --version
 ```
 
-Windows PowerShell 5.1 不支持 `&&`，请分别执行安装和版本检查。手动安装的机器从 [GitHub Release](https://github.com/pdxxxx/keel/releases/tag/v4.11.0) 下载对应平台文件，按 `SHA256SUMS.txt` 校验后替换原路径的程序。
+Windows PowerShell 5.1 不支持 `&&`，请分别执行安装和版本检查。手动安装的机器从 [GitHub Release](https://github.com/pdxxxx/keel/releases/tag/v4.11.1) 下载对应平台文件，按 `SHA256SUMS.txt` 校验后替换原路径的程序。
 
-确认输出 `keel 4.11.0`。如果仍显示旧版本，检查 PATH 顺序、npm 启动器的 `KEEL_BINARY` 和 MCP 配置中的绝对路径。重启常驻 Keel MCP 服务并刷新客户端工具列表。
+确认输出 `keel 4.11.1`。如果仍显示旧版本，检查 PATH 顺序、npm 启动器的 `KEEL_BINARY` 和 MCP 配置中的绝对路径。重启常驻 Keel MCP 服务并刷新客户端工具列表。
 
 ### 每个项目：按需更新模板
 
@@ -114,7 +114,7 @@ keel verify --plan
 ### 可复制的 AI 升级提示词
 
 ```text
-请将这台机器实际使用的 Keel 升级到 4.11.0。先检查当前版本、PATH 中所有 keel 和 MCP 引用的路径，沿用原来的 npm、Cargo 或官方二进制安装方式，不并装第二份。npm 用 npm install -g @pdxxxx/keel@latest；Cargo 按 https://github.com/pdxxxx/keel.git 的 v4.11.0 标签加 --locked --force 安装。手工安装时校验发布清单。
+请将这台机器实际使用的 Keel 升级到 4.11.1。先检查当前版本、PATH 中所有 keel 和 MCP 引用的路径，沿用原来的 npm、Cargo 或官方二进制安装方式，不并装第二份。npm 用 npm install -g @pdxxxx/keel@latest；Cargo 按 https://github.com/pdxxxx/keel.git 的 v4.11.1 标签加 --locked --force 安装。手工安装时校验发布清单。
 确认新终端的 keel --version 和新启动的 MCP serverInfo.version。不要中断正在工作的会话；如需重启宿主，请告诉我。
 仅在当前已初始化的仓库执行 keel update --dry-run，保护自定义内容后再更新托管模板。不要重置配置、提交或推送。运行 keel doctor、keel rules check --strict 和 keel verify --plan；确认命令可信后运行 keel verify。报告实际路径、版本、失败项和未覆盖项。
 ```

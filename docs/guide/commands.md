@@ -24,7 +24,9 @@ keel update --global --host codex|claude|antigravity [--dry-run]
 
 Project update migrates old inline instructions to `keel.md`, refreshes the `AGENTS.md` block and any managed `CLAUDE.md` block, `.keel/rules/index.md`, and `.agents/skills/keel-*/SKILL.md`. It does not modify `.keel/config.yaml`, user rules or tasks.
 
-Global update is separate. Select one host and omit `-C`. It writes user-level Keel and Compact guidance beside `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md` (respecting `CODEX_HOME` and `CLAUDE_CONFIG_DIR`). It never installs hooks. If Magpie owns the entry, only the adjacent guide is managed. Prepare that file for **all** recipients before replacing just the shared Keel section in Magpie Library with the returned `magpieInstructions`. Keep other instructions intact. Imports can still consume context; this is not a change to Compact's output reduction.
+Global update is separate. Select one host and omit `-C`. It writes user-level Keel and Compact guidance beside `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md`. User references start at home (for example `@~/.codex/keel.md`), or explicitly name `CODEX_HOME` or `CLAUDE_CONFIG_DIR` when redirected. They never require a file in an Orca worktree. Only project entries use `@keel.md`; commit the project guide alongside its entry so new branches inherit both.
+
+If Magpie owns an entry, Keel manages only the guide. Prepare it for each recipient, then replace just the old Keel section in Magpie Library. Use either the shared `magpieInstructions` or each host's `magpieHostInstructions` in its own extra instructions, not both. Preserve unrelated text. Start a new session to pick up the changes. This does not install hooks or change Compact's output reduction.
 
 ## `keel doctor`
 

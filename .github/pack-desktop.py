@@ -28,6 +28,16 @@ def project_version(tag):
     return version
 
 
+def release_plan(version):
+    assets = list(PLATFORMS)
+    if version == "4.11.1":
+        assets.remove("keel-macos-arm64")
+    return {
+        "native": assets,
+        "macos": [asset.removeprefix("keel-macos-") for asset in assets if asset.startswith("keel-macos-")],
+    }
+
+
 def manifest(version, platform, entry):
     return {
         "manifest_version": "0.3",
@@ -83,12 +93,13 @@ def pack(destination, binary, platform, version):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Pack all five native Keel release assets, or one --asset.",
+        description="Pack all native assets for this Keel release, or one --asset.",
         epilog="Example: python .github/pack-desktop.py release-assets "
         "--asset keel-windows-x86_64.exe --binary target/release/keel.exe",
     )
     parser.add_argument("directory", type=Path, help="Native asset directory and destination for .mcpb files")
     parser.add_argument("--tag", help="Require this release tag to match Cargo and npm")
+    parser.add_argument("--plan", action="store_true", help="Print the release targets as JSON without packing")
     parser.add_argument("--asset", choices=PLATFORMS, help="Package only this release asset")
     parser.add_argument("--binary", type=Path, help="Use a local build instead of DIRECTORY/ASSET")
     args = parser.parse_args()
@@ -97,7 +108,13 @@ def main():
     if args.directory.is_symlink():
         parser.error(f"Refusing a symlink as the asset directory: {args.directory}")
     version = project_version(args.tag)
-    assets = [args.asset] if args.asset else PLATFORMS
+    plan = release_plan(version)
+    if args.plan:
+        if args.asset:
+            parser.error("--plan cannot be combined with --asset")
+        print(json.dumps(plan, separators=(",", ":")))
+        return
+    assets = [args.asset] if args.asset else plan["native"]
     sources = {asset: args.binary or args.directory / asset for asset in assets}
     for binary in sources.values():
         if binary.is_symlink() or not binary.is_file() or not binary.stat().st_size:
