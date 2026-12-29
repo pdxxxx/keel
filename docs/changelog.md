@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.11.0 - 2026-12-29
+
+- Unlocked MCP sessions and `keel index watch` detect removed Git worktrees independently of code sync. After a three-second grace period the watcher rechecks the checkout and requests a revision-guarded deletion. If the server lacks revisions, the watcher skips automatic deletion.
+- Updated servers keep reported Compact counters for the rolling 90 UTC days after worktree removal. Re-registering the same device and workspace key resumes those counters without counting repeated snapshots twice.
+- `keel init` and `keel update` move project guidance to `keel.md` and leave a short reference in managed host files. Use `keel update --global --host codex --dry-run` to preview user guidance; `claude` and `antigravity` are also supported. Magpie-owned entry files stay under Library control.
+
 ## 4.10.0 - 2026-12-28
 
 - Install a native Claude Desktop extension from the matching `.mcpb` release asset, or preview direct setup with `keel -C <repo> desktop install --global --dry-run`. Use one method per installation.

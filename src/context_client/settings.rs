@@ -33,6 +33,7 @@ pub(crate) struct Settings {
     pub url: String,
     pub key: String,
     pub enabled: bool,
+    pub(super) explicitly_disabled: bool,
     pub compact_auto_sync: bool,
     pub sync_mem: SyncMem,
     pub watch: bool,
@@ -56,6 +57,12 @@ enum Source {
 pub(crate) struct ConfigSource {
     url: Source,
     key: Source,
+}
+
+impl ConfigSource {
+    pub(super) fn local_credentials(&self) -> bool {
+        self.url == Source::Local && self.key == Source::Local
+    }
 }
 
 pub(crate) fn no_links(path: &Path) -> Result<()> {
@@ -215,6 +222,7 @@ pub(super) fn load_with_budget(root: &Path, budget_ms: Option<u64>) -> Result<Se
     }
     Ok(Settings {
         enabled: layer.enabled.unwrap_or(true) && !url.is_empty() && !key.is_empty(),
+        explicitly_disabled: layer.enabled == Some(false),
         compact_auto_sync: layer.compact_auto_sync.unwrap_or(true)
             && config_source.url != Source::Local
             && config_source.key != Source::Local

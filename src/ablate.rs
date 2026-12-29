@@ -51,7 +51,7 @@ pub(crate) fn run(root: &Path, state: Option<&Path>, dry_run: bool) -> Result<Va
             }
         }
     }
-    for file in ["AGENTS.md", "CLAUDE.md"] {
+    for file in ["AGENTS.md", "CLAUDE.md", init::GUIDE] {
         let path = safe_path(root, file)?;
         if !path.try_exists()? || (file == "CLAUDE.md" && !path.is_file()) {
             continue;

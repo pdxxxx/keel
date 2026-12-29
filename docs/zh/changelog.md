@@ -1,5 +1,11 @@
 # 更新日志
 
+## 4.11.0 - 2026-12-29
+
+- 未锁定根目录的 MCP 会话和 `keel index watch` 会独立监控 Git 工作树。检测到删除后等待 3 秒，再次核实本地状态并按服务端版本条件清理。旧服务没有版本标识时，监听器不会自动删除。
+- 升级后的服务端会保留最近 90 个 UTC 自然日内已上报的 Compact 用量。同设备、同工作区重新注册后延续计数，重发快照不会重复累计。
+- `keel init` 和 `keel update` 将项目指引放入 `keel.md`，宿主入口仅保留简短引用。用 `keel update --global --host codex --dry-run` 预览用户级指引，也支持 `claude` 和 `antigravity`。Magpie 托管的入口继续由其 Library 管理。
+
 ## 4.10.0 - 2026-12-28
 
 - 新增 Claude Desktop 原生扩展，选择对应平台的 `.mcpb` 安装。也可运行 `keel -C <仓库> desktop install --global --dry-run` 预览直连配置。两种方式选一种即可。

@@ -104,7 +104,7 @@ For an existing npm installation (Node.js 20+):
 npm install -g @pdxxxx/keel@latest && keel --version
 ```
 
-Confirm the printed version matches the latest release (currently `keel 4.10.0`). Restart persistent MCP servers and run `keel update --dry-run` to preview updated managed guidance and skills. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
+Confirm the printed version matches the latest release (currently `keel 4.11.0`). Restart persistent MCP servers and run `keel update --dry-run` to preview updated managed guidance and skills. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
 
 ## Commands
 

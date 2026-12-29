@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, fs, ops::Range, path::Path};
 
 const BLOCK: &str = r#"<!-- KEEL:START -->
+@keel.md
+If not expanded, read `keel.md` beside this file before repository work. Use `keel_code_search` first for code discovery with the absolute `root` when available and permitted.
+<!-- KEEL:END -->"#;
+const PROJECT: &str = r#"<!-- KEEL:START -->
 # Keel Engineering Context
 
 Start unfamiliar sessions with `keel_context` (`keel context`). Pass the absolute target repository as `root` (CLI `-C`), especially on shared hosts. Recheck the root after switching repositories or resuming from a summary.
@@ -27,6 +31,15 @@ For multi-repo work, use `.keel/config.yaml` `repos` or repeat `--repo`; use `--
 Run `keel verify` before finishing. Check coverage and gaps separately from pass/fail; `--staged` selects paths, not an isolated snapshot. After fixing a non-obvious cause, prefer a verification gate; otherwise record a scoped rule with `keel rules add`. Keel does not prescribe how your agent schedules work.
 
 When unsure, check code, Keel context and memory first. Use `keel-align` to ask only about unresolved choices and recommend defaults. Lead with your judgment in the user's language. Challenge faulty premises. Skip pleasantries and templates. Diagram complex flows, architectures or tradeoffs (terminal ASCII, document Mermaid). Report verification evidence, gaps and risks plainly.
+<!-- KEEL:END -->"#;
+const GLOBAL: &str = r#"<!-- KEEL:START -->
+# Keel user guidance
+
+Start unfamiliar repositories with `keel_context`. Use `keel_code_search` first for intent or cross-file discovery when permitted. Provide the absolute repository root; exact symbols use `lexical: true, noSync: true` (still remote). Use valid hits while indexing; verify locally and supplement gaps. Match rules before edits and run `keel verify` before finishing.
+
+Use the installed Compact hook for supported single commands. Never double-wrap, rewrite compound commands or change permissions. For a manual human view use `keel run --compact -- <command> [args...]`. Preserve exact, piped, interactive and machine-readable output. Recover originals with `keel output list` and `keel output show <id> --full`.
+
+Local plaintext transcripts can contain secrets. Use `KEEL_COMPACT_STORAGE=off` before sensitive work. Only aggregates are reported to configured trusted services; `KEEL_COMPACT_AUTO_SYNC=off` disables scheduling.
 <!-- KEEL:END -->"#;
 const INDEX: &str = include_str!("../.keel/rules/index.md");
 const SKILLS: &[(&str, &str)] = &[
@@ -125,9 +138,12 @@ pub(crate) fn managed_range(
     Ok(ranges.pop())
 }
 
-fn guidance(text: &str, range: Option<Range<usize>>) -> String {
+fn guidance(text: &str, range: Option<Range<usize>>, template: &str) -> String {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let block = BLOCK.replace('\n', newline);
+    let block = template
+        .trim_end()
+        .replace("\r\n", "\n")
+        .replace('\n', newline);
     let mut result = text.to_owned();
     if let Some(range) = range {
         result.replace_range(range, &block);
@@ -224,6 +240,78 @@ pub(crate) struct Report {
     updated: Vec<String>,
     skipped: Vec<String>,
     detected_gates: Vec<SuggestedGate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    magpie_instructions: Option<&'static str>,
+}
+
+pub(crate) const GUIDE: &str = "keel.md";
+type Target = (String, String, bool);
+
+fn guide(root: &Path, template: &str) -> Result<Target> {
+    let path = root.join(GUIDE);
+    check_write(root, &path)?;
+    let existing = path.try_exists()?;
+    let text = if existing {
+        ensure!(path.is_file(), "Expected a regular file: {GUIDE}");
+        fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    let range = managed_range(&text, GUIDE, false)?;
+    ensure!(
+        !existing || range.is_some(),
+        "Refusing to overwrite unmanaged {GUIDE}"
+    );
+    Ok((GUIDE.to_owned(), guidance(&text, range, template), true))
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(crate) enum GuidanceHost {
+    Codex,
+    Claude,
+    Antigravity,
+}
+
+pub(crate) fn global(
+    home: &Path,
+    host: GuidanceHost,
+    dry_run: bool,
+) -> Result<(std::path::PathBuf, Report)> {
+    let (directory, file) = match host {
+        GuidanceHost::Codex => (
+            std::env::var_os("CODEX_HOME").map_or_else(|| home.join(".codex"), Into::into),
+            "AGENTS.md",
+        ),
+        GuidanceHost::Claude => (
+            std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(|| home.join(".claude"), Into::into),
+            "CLAUDE.md",
+        ),
+        GuidanceHost::Antigravity => (home.join(".gemini"), "GEMINI.md"),
+    };
+    ensure!(
+        directory.is_absolute()
+            && directory.parent().is_some()
+            && !directory
+                .components()
+                .any(|part| part == std::path::Component::ParentDir),
+        "Expected an absolute host configuration directory"
+    );
+    crate::context_client::settings::no_links(&directory)?;
+    let mut report = Report {
+        dry_run,
+        ..Default::default()
+    };
+    let mut targets = vec![guide(&directory, GLOBAL)?];
+    let text = crate::hosts::read(&directory.join(file))?.unwrap_or_default();
+    if text.contains("<!-- magpie:begin") || text.contains("<!-- magpie:end") {
+        report.skipped.push(file.to_owned());
+        report.magpie_instructions = Some(BLOCK);
+    } else {
+        let range = managed_range(&text, file, false)?;
+        targets.push((file.to_owned(), guidance(&text, range, BLOCK), true));
+    }
+    let report = apply_targets(&directory, targets, report)?;
+    Ok((directory, report))
 }
 
 pub(crate) fn setup(root: &Path, mode: Setup, no_skills: bool) -> Result<Report> {
@@ -241,7 +329,7 @@ pub(crate) fn setup(root: &Path, mode: Setup, no_skills: bool) -> Result<Report>
         dry_run,
         ..Default::default()
     };
-    let mut targets = Vec::new();
+    let mut targets = vec![guide(root, PROJECT)?];
     let new_claude = matches!(mode, Setup::Init { claude: true, .. });
     for file in ["AGENTS.md", "CLAUDE.md"] {
         let path = root.join(file);
@@ -259,7 +347,7 @@ pub(crate) fn setup(root: &Path, mode: Setup, no_skills: bool) -> Result<Report>
         let add_block = file == "AGENTS.md" || matches!(mode, Setup::Init { .. });
         let range = managed_range(&text, file, !add_block)?;
         if add_block || range.is_some() {
-            targets.push((file.to_owned(), guidance(&text, range), true));
+            targets.push((file.to_owned(), guidance(&text, range, BLOCK), true));
         }
     }
     if let Setup::Init {
@@ -292,6 +380,10 @@ pub(crate) fn setup(root: &Path, mode: Setup, no_skills: bool) -> Result<Report>
             ));
         }
     }
+    apply_targets(root, targets, report)
+}
+
+fn apply_targets(root: &Path, targets: Vec<Target>, mut report: Report) -> Result<Report> {
     let mut writes = Vec::new();
     for (file, content, overwrite) in targets {
         let path = root.join(&file);
@@ -317,7 +409,7 @@ pub(crate) fn setup(root: &Path, mode: Setup, no_skills: bool) -> Result<Report>
         }
         writes.push((path, content, exists));
     }
-    if !dry_run {
+    if !report.dry_run {
         for (path, content, replace) in writes {
             write_bytes(&path, content.as_bytes(), replace)?;
         }
@@ -342,7 +434,13 @@ mod tests {
                 assert_eq!(file, "CLAUDE.md");
             }
         }
-        assert!(BLOCK.contains("When remote semantic context is configured"));
+        assert!(BLOCK.lines().any(|line| line == "@keel.md"));
+        let text = fs::read_to_string(root.join(GUIDE))
+            .unwrap()
+            .replace("\r\n", "\n");
+        let range = managed_range(&text, GUIDE, false).unwrap().unwrap();
+        assert_eq!(&text[range], PROJECT);
+        assert!(PROJECT.contains("When remote semantic context is configured"));
         for instruction in [
             "`keel_code_search` (`keel code search`) first",
             "Do not start with `rg`",
@@ -351,7 +449,10 @@ mod tests {
             "--lexical --no-sync",
             "`keel_code_status` (`keel code status`)",
         ] {
-            assert!(BLOCK.contains(instruction), "Missing guidance: {instruction}");
+            assert!(
+                PROJECT.contains(instruction),
+                "Missing guidance: {instruction}"
+            );
         }
     }
 
@@ -360,7 +461,11 @@ mod tests {
         for nl in ["\n", "\r\n"] {
             let before =
                 format!("\u{feff}Team{nl}<!-- KEEL:START -->{nl}old{nl}<!-- KEEL:END -->{nl}Tail");
-            let after = guidance(&before, managed_range(&before, "CLAUDE.md", true).unwrap());
+            let after = guidance(
+                &before,
+                managed_range(&before, "CLAUDE.md", true).unwrap(),
+                BLOCK,
+            );
             let block = BLOCK.replace('\n', nl);
             assert_eq!(after, format!("\u{feff}Team{nl}{block}{nl}Tail"));
             assert_eq!(

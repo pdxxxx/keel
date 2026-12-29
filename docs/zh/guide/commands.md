@@ -13,15 +13,18 @@ keel init [-f | --force] [--reset-config] [--no-skills] [--no-detect] [--claude]
 
 创建 `.keel/`、自动探测常见校验脚本（`package.json`、`Cargo.toml`、`go.mod`、`pyproject.toml`）、严格成对校验并更新 `AGENTS.md` 托管块，以及安装 6 个技能（`keel-align`、`keel-plan`、`keel-verify`、`keel-distill`、`keel-mem`、`keel-migrate`）。即使传 `--force`，除非显式 `--reset-config`，不会覆盖已有 `.keel/config.yaml`。
 
-已有 `CLAUDE.md` 会写入同样的托管块，保留正文及 LF 或 CRLF 换行。若文件不存在，可用 `--claude` 创建。
+项目说明放在 `keel.md`，`AGENTS.md` 与已有的 `CLAUDE.md` 只保留 `@keel.md` 引用和一句兼容提示，要求未自动展开的宿主读取同目录的文件。可用 `--claude` 创建缺失的 `CLAUDE.md`。保留托管块外的正文及换行，不覆盖未托管的同名 `keel.md`。
 
 ## `keel update`
 
 ```sh
 keel update [--dry-run] [--no-skills]
+keel update --global --host codex|claude|antigravity [--dry-run]
 ```
 
-刷新 `AGENTS.md` 托管块、`CLAUDE.md` 中已有的托管块、`.keel/rules/index.md` 和 `.agents/skills/keel-*/SKILL.md`，不修改 `.keel/config.yaml`、用户规则或任务。
+项目更新将旧版内联说明迁到 `keel.md`，刷新 `AGENTS.md` 托管块、`CLAUDE.md` 中已有的托管块、`.keel/rules/index.md` 和 `.agents/skills/keel-*/SKILL.md`，不修改 `.keel/config.yaml`、用户规则或任务。
+
+全局更新要单独指定宿主，不带 `-C`。用户级说明包含 Compact 规则，放在 `~/.codex/AGENTS.md`、`~/.claude/CLAUDE.md` 或 `~/.gemini/GEMINI.md` 同目录，支持 `CODEX_HOME` 和 `CLAUDE_CONFIG_DIR`，不安装 Hook。若入口由 Magpie 管理，仅生成同目录的说明文件。为**全部接收端**准备好文件后，再把 Magpie Library 共享指令中的 Keel 部分替换成返回的 `magpieInstructions`，保留其他内容。自动展开引用仍会消耗上下文，这项调整不改变 Compact 命令输出压缩率。
 
 ## `keel doctor`
 

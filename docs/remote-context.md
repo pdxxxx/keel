@@ -204,13 +204,31 @@ Linked worktree memory uploads use only their own artifacts and directly attribu
 sessions, with sibling expansion disabled. Main-checkout sync retains the existing
 project-only behavior; ordinary local memory-search worktree options are unchanged.
 
-After main-repository sync, Keel best-effort lists remote worktrees in the same
-Git family and removes stale siblings and their endpoint cache files. It requires
-a nonempty live Git worktree list containing the current root, rechecks that list
-before deletion, never removes the current workspace or main-checkout records,
-and skips unavailable/uncertain volumes. Successful deletions appear under
-`prunedWorktrees`. Older services returning 404 produce `pruneWarning`, not a failed
-sync. Nested Keel roots absent from Git's worktree list do not auto-prune.
+An unlocked MCP watcher (`context.watch` defaults to true) or an explicit
+`keel index watch` monitors Git's common worktree registry independently of
+code uploads. It works from the main checkout or a linked worktree, including
+when the watched worktree itself disappears. No new sibling is uploaded merely
+because it was discovered. Desktop's dedicated launcher and `mcp --lock-root`
+do not start family cleanup. No listener runs after the host exits.
+
+Keel watches the common directory and its `worktrees` entries, checks Git on
+startup and every 15 seconds for missed events, and refreshes the device's
+family list on changes or every five minutes. A candidate must be a remote
+worktree in that family, no longer live or locked in Git, with its entire local
+directory missing on a verified volume. After a three-second grace period Keel
+checks again from the main checkout, then requests a conditional deletion
+using the listed `pruneRevision`. Changes, conflicts and failed requests retain
+the cache. A retry starts from a fresh listing. Services without revisions are
+never sent an unconditional deletion by a watcher. The watcher does not depend
+on indexing progress, code edits or a successful sync.
+
+Explicit `keel index sync` in the main checkout also best-effort prunes stale
+siblings after a successful sync. This immediate CLI path uses revisions when
+available and supports legacy DELETE otherwise. Successful deletions appear
+under `prunedWorktrees`; failures appear under `pruneWarning`. Nested Keel
+projects absent from the Git registry never auto-prune. Search catch-up does
+not perform cleanup. Updated servers retain already reported Compact counters
+for a rolling 90 UTC days; deleting an index cannot recover previously lost data.
 
 ```text
 keel index prune --dry-run
@@ -226,7 +244,7 @@ cache deletes. JSON and text output list `dryRun`, `prunedWorkspaces`,
 cache directory is scanned; orphan hash-named JSON files are removable, but the
 current workspace cache is always retained. Repository files are never removed.
 
-Windows checks the drive root; UNC paths and symbolic-link/reparse paths are
+Windows checks the fixed drive and cached volume serial; UNC paths and symbolic-link/reparse paths are
 retained. Unix sync records the filesystem device and mount root in the local
 cache, and pruning verifies they still match. Without that history, Unix pruning
 only trusts an existing immediate parent that also contains the current repository

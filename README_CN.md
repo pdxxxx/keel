@@ -104,7 +104,7 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 npm install -g @pdxxxx/keel@latest && keel --version
 ```
 
-确认输出匹配最新版本（当前为 `keel 4.10.0`）。升级后重启常驻 MCP，运行 `keel update --dry-run` 预览新版托管指引与技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
+确认输出匹配最新版本（当前为 `keel 4.11.0`）。升级后重启常驻 MCP，运行 `keel update --dry-run` 预览新版托管指引与技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
 
 ## 命令一览
 

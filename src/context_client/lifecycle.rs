@@ -9,6 +9,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod monitor;
+pub(super) use monitor::run as monitor;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Volume {
     root: PathBuf,
@@ -18,6 +21,7 @@ pub(super) struct Volume {
 impl Volume {
     pub(super) fn capture(path: &Path) -> Option<Self> {
         let mut root = paths::canonicalize(path).ok()?;
+        #[cfg(unix)]
         let device = device(&fs::metadata(&root).ok()?);
         #[cfg(unix)]
         while let Some(parent) = root.parent() {
@@ -27,35 +31,71 @@ impl Volume {
             root = parent.to_owned();
         }
         #[cfg(windows)]
-        {
+        let device = {
             root = drive_root(&root)?;
-        }
+            serial(&root)?
+        };
+        #[cfg(not(any(unix, windows)))]
+        let device = 0;
         Some(Self { root, device })
     }
 
     fn available(&self, path: &Path) -> bool {
-        path.starts_with(&self.root)
-            && settings::no_links(&self.root).is_ok()
-            && fs::metadata(&self.root)
-                .is_ok_and(|meta| meta.is_dir() && device(&meta) == self.device)
-            && path
-                .ancestors()
-                .find_map(|parent| fs::metadata(parent).ok())
-                .is_some_and(|meta| device(&meta) == self.device)
+        if !path.starts_with(&self.root)
+            || settings::no_links(&self.root).is_err()
+            || !self.root.is_dir()
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            drive_root(path).as_ref() == Some(&self.root) && serial(&self.root) == Some(self.device)
+        }
+        #[cfg(unix)]
+        {
+            fs::metadata(&self.root).is_ok_and(|meta| device(&meta) == self.device)
+                && path
+                    .ancestors()
+                    .find_map(|parent| fs::metadata(parent).ok())
+                    .is_some_and(|meta| device(&meta) == self.device)
+        }
+        #[cfg(not(any(unix, windows)))]
+        false
     }
 }
 
+#[cfg(unix)]
 fn device(meta: &fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        meta.dev()
+    use std::os::unix::fs::MetadataExt;
+    meta.dev()
+}
+
+#[cfg(windows)]
+fn serial(root: &Path) -> Option<u64> {
+    use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+    use windows_sys::Win32::{
+        Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW},
+        System::WindowsProgramming::DRIVE_FIXED,
+    };
+    let path: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+    let mut serial = 0;
+    unsafe {
+        if GetDriveTypeW(path.as_ptr()) != DRIVE_FIXED
+            || GetVolumeInformationW(
+                path.as_ptr(),
+                null_mut(),
+                0,
+                &mut serial,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                0,
+            ) == 0
+        {
+            return None;
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        0
-    }
+    Some(u64::from(serial))
 }
 
 #[cfg(windows)]
@@ -89,6 +129,8 @@ struct RemoteWorkspace {
     is_worktree: bool,
     #[serde(default)]
     common_root_hash: Option<String>,
+    #[serde(default)]
+    prune_revision: Option<String>,
 }
 
 pub(super) fn registered_roots(client: &Client<'_>) -> Result<Vec<(String, String)>> {
@@ -186,6 +228,18 @@ fn presence(item: &RemoteWorkspace, current: &Path, cache: &Path) -> Presence {
     let state = load_state(cache);
     let known_volume = state.root_path.as_deref() == Some(item.root_path.as_str());
     if known_volume && let Some(volume) = state.volume {
+        #[cfg(windows)]
+        if volume.device == 0 {
+            return if drive_root(current).as_ref() == Some(&volume.root)
+                && drive_root(path).as_ref() == Some(&volume.root)
+                && path.parent().is_some_and(Path::is_dir)
+                && serial(&volume.root).is_some()
+            {
+                Presence::Missing
+            } else {
+                Presence::Uncertain
+            };
+        }
         return if volume.available(path) {
             Presence::Missing
         } else {
@@ -194,7 +248,11 @@ fn presence(item: &RemoteWorkspace, current: &Path, cache: &Path) -> Presence {
     }
     #[cfg(windows)]
     {
-        if drive_root(path).is_some_and(|drive| drive.is_dir()) {
+        if path.parent().is_some_and(Path::is_dir)
+            && drive_root(path).is_some_and(|drive| {
+                drive_root(current).as_ref() == Some(&drive) && serial(&drive).is_some()
+            })
+        {
             return Presence::Missing;
         }
     }
@@ -214,6 +272,54 @@ fn presence(item: &RemoteWorkspace, current: &Path, cache: &Path) -> Presence {
     Presence::Uncertain
 }
 
+fn missing_worktree(
+    item: &RemoteWorkspace,
+    registry: &git::WorktreeRegistry,
+    common: &str,
+    directory: &Path,
+) -> Result<bool> {
+    let path = Path::new(&item.root_path);
+    if !item.is_worktree
+        || item.common_root_hash.as_deref() != Some(common)
+        || registry.registered.contains(path)
+        || !path.is_absolute()
+        || hash(paths::display(path).as_bytes()) != item.workspace_key
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    if drive_root(path).is_none() {
+        return Ok(false);
+    }
+    let cache = cache_file(directory, &item.workspace_key)?;
+    Ok(
+        matches!(presence(item, &registry.main, &cache), Presence::Missing)
+            && matches!(path.try_exists(), Ok(false)),
+    )
+}
+
+fn remove_worktree(client: &Client<'_>, item: &RemoteWorkspace, common: &str) -> Result<()> {
+    let revision = item
+        .prune_revision
+        .as_deref()
+        .filter(|value| valid_key(value))
+        .context("Missing or invalid worktree revision")?;
+    let response = client.request(
+        "POST",
+        &format!("/v1/workspaces/{}/prune", item.workspace_key),
+        Some(&json!({"commonRootHash":common,"pruneRevision":revision})),
+        false,
+    )?;
+    ensure!(
+        response["workspaceKey"] == item.workspace_key && response["deleted"].is_boolean(),
+        "Invalid worktree removal acknowledgment"
+    );
+    Ok(())
+}
+
 pub(super) fn auto_prune(
     root: &Path,
     key: &str,
@@ -228,17 +334,15 @@ pub(super) fn auto_prune(
     else {
         return;
     };
-    let live = git::worktree_roots(root);
-    if live.is_empty() || !live.iter().any(|path| path == root) {
+    let Some(live) = git::worktree_registry(root) else {
+        return;
+    };
+    if live.main != root || hash(paths::display(&live.common).as_bytes()) != *common {
         return;
     }
     let result = (|| -> Result<()> {
         let cache = state_path(root, key, client)?;
         let directory = cache.parent().context("Invalid cache directory")?;
-        let live_keys = live
-            .iter()
-            .map(|path| hash(paths::display(path).as_bytes()))
-            .collect::<HashSet<_>>();
         let workspaces = list(
             client,
             &format!("?commonRootHash={common}&worktreesOnly=true"),
@@ -246,36 +350,33 @@ pub(super) fn auto_prune(
         let mut pruned = Vec::new();
         for item in workspaces {
             check_cancel(client.cancel)?;
-            if !item.is_worktree
-                || item.workspace_key == key
-                || live_keys.contains(&item.workspace_key)
-                || item.common_root_hash.as_deref() != Some(common)
-            {
+            if !missing_worktree(&item, &live, common, directory)? {
                 continue;
             }
-            let cache = cache_file(directory, &item.workspace_key)?;
-            if !matches!(presence(&item, root, &cache), Presence::Missing) {
-                continue;
-            }
-            let refreshed = git::worktree_roots(root);
-            if !refreshed.iter().any(|path| path == root) {
+            let Some(refreshed) = git::worktree_registry(root) else {
                 break;
-            }
-            if refreshed
-                .iter()
-                .any(|path| hash(paths::display(path).as_bytes()) == item.workspace_key)
+            };
+            if refreshed.main != root
+                || refreshed.common != live.common
+                || !missing_worktree(&item, &refreshed, common, directory)?
             {
                 continue;
             }
-            client.request(
-                "DELETE",
-                &format!("/v1/workspaces/{}", item.workspace_key),
-                None,
-                false,
-            )?;
+            if item.prune_revision.is_some() {
+                remove_worktree(client, &item, common)?;
+            } else {
+                client.request(
+                    "DELETE",
+                    &format!("/v1/workspaces/{}", item.workspace_key),
+                    None,
+                    false,
+                )?;
+            }
             pruned.push(item.workspace_key.clone());
             report["prunedWorktrees"] = json!(pruned);
-            remove_cache(directory, &item.workspace_key, false)?;
+            if matches!(Path::new(&item.root_path).try_exists(), Ok(false)) {
+                remove_cache(directory, &item.workspace_key, false)?;
+            }
         }
         Ok(())
     })();
@@ -416,6 +517,7 @@ mod tests {
             root_path,
             is_worktree: true,
             common_root_hash: None,
+            prune_revision: None,
         };
         assert!(matches!(
             presence(&item, &current, &base.join("absent-cache.json")),

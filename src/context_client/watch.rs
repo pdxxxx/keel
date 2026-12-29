@@ -1,4 +1,4 @@
-use super::{settings, sync_cancellable, workspace};
+use super::{lifecycle, settings, sync_until, workspace};
 use anyhow::Result;
 use notify::{RecursiveMode, Watcher};
 use std::{
@@ -13,6 +13,7 @@ pub(crate) struct Watch {
     stop: mpsc::Sender<()>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     job: Option<thread::JoinHandle<()>>,
+    lifecycle: Option<thread::JoinHandle<()>>,
 }
 
 const MAX_WATCHERS: usize = 8;
@@ -75,7 +76,7 @@ impl Changes {
 pub(crate) struct WatchPool {
     active: VecDeque<(PathBuf, Watch)>,
     retired: Vec<Watch>,
-    pending: VecDeque<PathBuf>,
+    pending: VecDeque<(PathBuf, bool)>,
 }
 
 impl WatchPool {
@@ -91,8 +92,8 @@ impl WatchPool {
             self.active.push_back(entry);
             return;
         }
-        self.pending.retain(|path| path != &root);
-        self.pending.push_back(root);
+        self.pending.retain(|(path, _)| path != &root);
+        self.pending.push_back((root, locked.is_none()));
         if self.pending.len() > MAX_WATCHERS {
             self.pending.pop_front();
         }
@@ -102,10 +103,10 @@ impl WatchPool {
     pub(crate) fn reap(&mut self) {
         self.retired.retain(|watch| !watch.finished());
         while self.retired.len() < MAX_WATCHERS {
-            let Some(root) = self.pending.pop_front() else {
+            let Some((root, monitor_family)) = self.pending.pop_front() else {
                 break;
             };
-            let Ok(watch) = Watch::start(&root) else {
+            let Ok(watch) = Watch::start_with(&root, false, monitor_family) else {
                 continue;
             };
             if self.active.len() == MAX_WATCHERS {
@@ -136,15 +137,12 @@ impl Drop for WatchPool {
 }
 
 impl Watch {
-    pub(crate) fn start(root: &Path) -> Result<Self> {
-        Self::start_with(root, false)
-    }
-
-    fn start_with(root: &Path, foreground: bool) -> Result<Self> {
+    fn start_with(root: &Path, foreground: bool, monitor_family: bool) -> Result<Self> {
         let root = root.to_owned();
         let (stop, stopped) = mpsc::channel();
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_cancel = cancelled.clone();
+        let monitor_root = root.clone();
         let job = thread::Builder::new()
             .name("keel-context-watch".into())
             .spawn(move || {
@@ -156,9 +154,19 @@ impl Watch {
                 }
                 let (events, received) = mpsc::sync_channel(1);
                 let observed = root.clone();
+                let worktree_metadata = root.join(".git/worktrees");
                 let Ok(mut watcher) =
                     notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                         if event.as_ref().map_or(true, |event| {
+                            if !event.need_rescan()
+                                && !event.paths.is_empty()
+                                && event
+                                    .paths
+                                    .iter()
+                                    .all(|path| path.starts_with(&worktree_metadata))
+                            {
+                                return false;
+                            }
                             event.need_rescan()
                                 || matches!(
                                     event.kind,
@@ -204,8 +212,9 @@ impl Watch {
                         }) {
                             break;
                         }
-                        if let Err(error) =
-                            sync_cancellable(&root, false, false, Some(&worker_cancel))
+                        if root.is_dir()
+                            && let Err(error) =
+                                sync_until(&root, false, false, Some(&worker_cancel), None, false)
                         {
                             eprintln!("keel context watch: {error}");
                         }
@@ -219,10 +228,20 @@ impl Watch {
                     .unwrap_or_else(|error| error.into_inner())
                     .remove(&root);
             })?;
+        let lifecycle = if monitor_family {
+            let flag = cancelled.clone();
+            thread::Builder::new()
+                .name("keel-worktree-watch".into())
+                .spawn(move || lifecycle::monitor(&monitor_root, foreground, &flag))
+                .ok()
+        } else {
+            None
+        };
         Ok(Self {
             stop,
             cancelled,
             job: Some(job),
+            lifecycle,
         })
     }
 
@@ -233,7 +252,7 @@ impl Watch {
             "Remote context is not configured"
         );
         let _interrupt = crate::verify::install_interrupt_handler()?;
-        let _watch = Self::start_with(root, true)?;
+        let _watch = Self::start_with(root, true, true)?;
         loop {
             crate::verify::check_interrupted()?;
             thread::sleep(Duration::from_millis(100));
@@ -248,6 +267,7 @@ impl Watch {
 
     pub(crate) fn finished(&self) -> bool {
         self.job.as_ref().is_none_or(|job| job.is_finished())
+            && self.lifecycle.as_ref().is_none_or(|job| job.is_finished())
     }
 }
 
@@ -255,6 +275,9 @@ impl Drop for Watch {
     fn drop(&mut self) {
         self.stop();
         if let Some(job) = self.job.take() {
+            let _ = job.join();
+        }
+        if let Some(job) = self.lifecycle.take() {
             let _ = job.join();
         }
     }

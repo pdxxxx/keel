@@ -13,15 +13,18 @@ keel init [-f | --force] [--reset-config] [--no-skills] [--no-detect] [--claude]
 
 Creates `.keel/`, auto-detects verification scripts (`package.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`), upserts the `AGENTS.md` managed block (with strict paired-marker checks), and installs 6 skills (`keel-align`, `keel-plan`, `keel-verify`, `keel-distill`, `keel-mem`, `keel-migrate`). Even with `--force`, an existing `.keel/config.yaml` is preserved unless `--reset-config` is passed.
 
-An existing `CLAUDE.md` gets the same managed block, preserving its text and LF or CRLF line endings. Use `--claude` to create the file if it is missing.
+Project instructions live in `keel.md`. The managed block in `AGENTS.md` and any existing `CLAUDE.md` contains a short `@keel.md` reference and asks hosts without automatic expansion to read the adjacent file. Use `--claude` to create a missing `CLAUDE.md`. Keel preserves surrounding text and line endings and refuses to overwrite an unmanaged `keel.md`.
 
 ## `keel update`
 
 ```sh
 keel update [--dry-run] [--no-skills]
+keel update --global --host codex|claude|antigravity [--dry-run]
 ```
 
-Refreshes Keel-managed guidance: the `AGENTS.md` block, the `CLAUDE.md` block if already present, `.keel/rules/index.md`, and `.agents/skills/keel-*/SKILL.md`. Never modifies `.keel/config.yaml`, user rules, or tasks.
+Project update migrates old inline instructions to `keel.md`, refreshes the `AGENTS.md` block and any managed `CLAUDE.md` block, `.keel/rules/index.md`, and `.agents/skills/keel-*/SKILL.md`. It does not modify `.keel/config.yaml`, user rules or tasks.
+
+Global update is separate. Select one host and omit `-C`. It writes user-level Keel and Compact guidance beside `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md` (respecting `CODEX_HOME` and `CLAUDE_CONFIG_DIR`). It never installs hooks. If Magpie owns the entry, only the adjacent guide is managed. Prepare that file for **all** recipients before replacing just the shared Keel section in Magpie Library with the returned `magpieInstructions`. Keep other instructions intact. Imports can still consume context; this is not a change to Compact's output reduction.
 
 ## `keel doctor`
 

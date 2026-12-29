@@ -165,6 +165,12 @@ impl Fixture {
         ] {
             command.env_remove(name);
         }
+        Hub::launch(command)
+    }
+}
+
+impl Hub {
+    pub(super) fn launch(mut command: Command) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -194,21 +200,21 @@ impl Fixture {
     }
 }
 
-struct Hub {
+pub(super) struct Hub {
     child: Child,
     input: Option<ChildStdin>,
     received: mpsc::Receiver<Value>,
     reader: Option<thread::JoinHandle<()>>,
 }
 impl Hub {
-    fn send(&mut self, value: Value) {
+    pub(super) fn send(&mut self, value: Value) {
         writeln!(self.input.as_mut().unwrap(), "{value}").unwrap();
         self.input.as_mut().unwrap().flush().unwrap();
     }
     fn call(&mut self, id: u64, name: &str, args: Value) {
         self.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}));
     }
-    fn response(&self) -> Value {
+    pub(super) fn response(&self) -> Value {
         self.received
             .recv_timeout(WAIT)
             .expect("MCP response blocked")
@@ -233,7 +239,7 @@ impl Hub {
         ids.sort();
         assert_eq!(ids, [1, 2, 3, 4]);
     }
-    fn finish(&mut self) {
+    pub(super) fn finish(&mut self) {
         self.input.take();
         let deadline = Instant::now() + WAIT;
         loop {

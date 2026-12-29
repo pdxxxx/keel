@@ -454,16 +454,7 @@ fn bounded_read(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn sync(root: &Path, mem_only: bool, code_only: bool) -> Result<Value> {
-    sync_cancellable(root, mem_only, code_only, None)
-}
-
-pub(crate) fn sync_cancellable(
-    root: &Path,
-    mem_only: bool,
-    code_only: bool,
-    cancelled: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<Value> {
-    sync_until(root, mem_only, code_only, cancelled, None)
+    sync_until(root, mem_only, code_only, None, None, true)
 }
 
 fn sync_until(
@@ -472,6 +463,7 @@ fn sync_until(
     code_only: bool,
     cancelled: Option<&AtomicBool>,
     deadline: Option<Instant>,
+    prune: bool,
 ) -> Result<Value> {
     let check_cancel = || -> Result<()> {
         ensure!(
@@ -668,7 +660,7 @@ fn sync_until(
         state.sessions = cursors;
         save_state(&cache, &state)?;
     }
-    if deadline.is_none() {
+    if prune {
         lifecycle::auto_prune(&root, &key, &client, &identity, &mut report);
     }
     Ok(report)
@@ -782,9 +774,14 @@ pub(crate) fn search_cancellable(
                 refresh.push(root.clone());
             } else {
                 let before = Instant::now();
-                if let Err(error) =
-                    sync_until(&root, !code, code, cancel, code.then_some(sync_deadline))
-                {
+                if let Err(error) = sync_until(
+                    &root,
+                    !code,
+                    code,
+                    cancel,
+                    code.then_some(sync_deadline),
+                    false,
+                ) {
                     warnings.push(error.to_string());
                 }
                 sync_ms += before.elapsed().as_millis();
@@ -830,7 +827,7 @@ pub(crate) fn search_cancellable(
             let errors = refresh
                 .iter()
                 .filter_map(|target| {
-                    sync_until(target, false, true, cancel, Some(sync_deadline))
+                    sync_until(target, false, true, cancel, Some(sync_deadline), false)
                         .err()
                         .map(|error| error.to_string())
                 })

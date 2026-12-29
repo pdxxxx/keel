@@ -1301,7 +1301,7 @@ fn init_detects_all_manifests_and_only_explicit_reset_replaces_config() {
         repo.put(name, "");
     }
     let output = repo.ok(&["init"]);
-    assert_eq!(output["created"].as_array().unwrap().len(), 10);
+    assert_eq!(output["created"].as_array().unwrap().len(), 11);
     assert_eq!(
         fs::read_dir(repo.root.join(".agents/skills"))
             .unwrap()
@@ -1312,7 +1312,10 @@ fn init_detects_all_manifests_and_only_explicit_reset_replaces_config() {
         repo.read(".agents/skills/keel-align/SKILL.md"),
         include_bytes!("../.agents/skills/keel-align/SKILL.md")
     );
-    let guidance = String::from_utf8(repo.read("AGENTS.md")).unwrap();
+    let entry = String::from_utf8(repo.read("AGENTS.md")).unwrap();
+    assert!(entry.lines().any(|line| line == "@keel.md"));
+    assert!(entry.contains("read ") && !entry.contains("Engineering workflow"));
+    let guidance = String::from_utf8(repo.read("keel.md")).unwrap();
     for phrase in [
         "keel-align",
         "recommend defaults",
@@ -1405,7 +1408,12 @@ fn claude_init_adopts_existing_files_and_update_refreshes_only_managed_blocks() 
         json!(["CLAUDE.md"])
     );
     let adopted = String::from_utf8(repo.read("CLAUDE.md")).unwrap();
-    assert!(adopted.contains("keel-align"));
+    assert!(adopted.contains("@keel.md"));
+    assert!(
+        String::from_utf8(repo.read("keel.md"))
+            .unwrap()
+            .contains("keel-align")
+    );
     assert!(adopted.starts_with(&format!("{body}\r\n\r\n<!-- KEEL:START -->\r\n")));
     assert!(!adopted.replace("\r\n", "").contains('\n'));
     assert_eq!(repo.ok(&["init", "--no-skills"])["updated"], json!([]));
@@ -1424,7 +1432,12 @@ fn claude_init_adopts_existing_files_and_update_refreshes_only_managed_blocks() 
         .unwrap()
         .replace('\n', "\r\n");
     assert_eq!(refreshed, format!("Team\r\n{template}Tail"));
-    assert!(refreshed.contains("`keel rules add`"));
+    assert!(refreshed.contains("@keel.md"));
+    assert!(
+        String::from_utf8(repo.read("keel.md"))
+            .unwrap()
+            .contains("`keel rules add`")
+    );
     assert_eq!(repo.ok(&["doctor"])["errors"], json!([]));
 }
 
@@ -2104,11 +2117,98 @@ fn corrupt_late_backup_and_tampered_manifest_are_never_force_restored() {
 }
 
 #[test]
+fn guidance_update_migrates_inline_blocks_and_refuses_unmanaged_sidecars() {
+    let repo = Repo::with_git();
+    let before = "Team\r\n<!-- KEEL:START -->\r\nold guidance\r\n<!-- KEEL:END -->\r\nTail";
+    repo.put("AGENTS.md", before);
+    repo.put(".keel/config.yaml", "version: 1\n");
+    let preview = repo.ok(&["update", "--dry-run", "--no-skills"]);
+    assert!(
+        preview["created"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("keel.md"))
+    );
+    assert!(!repo.root.join("keel.md").exists());
+    repo.put("keel.md", "team notes");
+    repo.fail(&["update"]);
+    assert_eq!(repo.read("AGENTS.md"), before.as_bytes());
+    assert_eq!(repo.read("keel.md"), b"team notes");
+    repo.put("keel.md", before);
+    repo.ok(&["update", "--no-skills"]);
+    for file in ["AGENTS.md", "keel.md"] {
+        let text = String::from_utf8(repo.read(file)).unwrap();
+        assert!(text.starts_with("Team\r\n") && text.ends_with("\r\nTail"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
+        assert_eq!(text.contains("@keel.md"), file == "AGENTS.md");
+    }
+    assert_eq!(repo.ok(&["update", "--no-skills"])["updated"], json!([]));
+    repo.put("keel.md", "missing managed block");
+    repo.fail(&["doctor"]);
+}
+
+#[test]
+fn global_guidance_is_explicit_per_host_and_respects_magpie() {
+    let repo = Repo::new();
+    let run = |host: &str, dry_run: bool| {
+        let mut command = repo.unrooted_command(Path::new(BIN));
+        command.args(["--json", "update", "--global", "--host", host]);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    for (host, folder, file) in [
+        ("codex", ".codex", "AGENTS.md"),
+        ("claude", ".claude", "CLAUDE.md"),
+        ("antigravity", ".gemini", "GEMINI.md"),
+    ] {
+        let directory = repo.home.join(folder);
+        let entry = directory.join(file);
+        let guide = directory.join("keel.md");
+        assert_eq!(run(host, true)["created"], json!(["keel.md", file]));
+        assert!(!directory.exists());
+        fs::create_dir(&directory).unwrap();
+        fs::write(&entry, "My instructions").unwrap();
+        run(host, false);
+        let text = fs::read_to_string(&entry).unwrap();
+        assert!(text.starts_with("My instructions\n\n"));
+        assert_eq!(text.matches("@keel.md").count(), 1);
+        assert!(
+            fs::read_to_string(&guide)
+                .unwrap()
+                .contains("KEEL_COMPACT_STORAGE")
+        );
+        assert_eq!(run(host, false)["updated"], json!([]));
+        let managed = "<!-- magpie:begin -->\nshared\n<!-- magpie:end -->\nPersonal";
+        fs::write(&entry, managed).unwrap();
+        let report = run(host, false);
+        assert!(
+            report["magpieInstructions"]
+                .as_str()
+                .unwrap()
+                .contains("@keel.md")
+        );
+        assert_eq!(fs::read_to_string(&entry).unwrap(), managed);
+        assert!(!directory.join(".keel").exists());
+    }
+    repo.fail(&["update", "--global", "--host", "codex"]);
+    assert!(!repo.root.join("keel.md").exists());
+}
+
+#[test]
 fn ablate_status_restore_preview_and_conflict_handling_use_the_same_external_store() {
     let repo = Repo::with_git();
     repo.put("AGENTS.md", "team body without newline");
     repo.ok(&["init"]);
     let before = repo.read("AGENTS.md");
+    let guide = repo.read("keel.md");
     let config = repo.read(".keel/config.yaml");
     let copy = repo.temp.path().join("hardlink");
     fs::hard_link(repo.root.join("AGENTS.md"), &copy).unwrap();
@@ -2126,6 +2226,7 @@ fn ablate_status_restore_preview_and_conflict_handling_use_the_same_external_sto
     assert!(!repo.root.join("internal").exists());
     let output = repo.ok(&["ablate", "--state-dir", repo.st()]);
     assert!(output["entries"].as_array().unwrap().len() >= 9);
+    assert!(!repo.root.join("keel.md").exists());
     assert!(!repo.root.join(".keel").exists());
     assert!(!repo.root.join(".agents/skills/keel-plan").exists());
     assert_eq!(fs::read(copy).unwrap(), before);
@@ -2151,6 +2252,7 @@ fn ablate_status_restore_preview_and_conflict_handling_use_the_same_external_sto
     repo.ok(&["restore", "--force", "--state-dir", repo.st()]);
     assert_eq!(repo.read(".keel/config.yaml"), config);
     assert_eq!(repo.read("AGENTS.md"), before);
+    assert_eq!(repo.read("keel.md"), guide);
     assert_eq!(fs::read(copy).unwrap(), after);
     assert_eq!(
         repo.ok(&["ablate", "status", "--state-dir", repo.st()])["ablated"],

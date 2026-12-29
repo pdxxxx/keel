@@ -135,6 +135,7 @@ struct Server {
     upload_responses: Arc<Mutex<VecDeque<(u16, Value)>>>,
     workspaces: Arc<Mutex<Vec<Value>>>,
     list_status: Arc<Mutex<u16>>,
+    prune_conflict: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     job: Option<thread::JoinHandle<()>>,
 }
@@ -253,6 +254,8 @@ impl Server {
         let list_status = Arc::new(Mutex::new(200_u16));
         let reply_workspaces = workspaces.clone();
         let reply_list_status = list_status.clone();
+        let prune_conflict = Arc::new(AtomicBool::new(false));
+        let conflict = prune_conflict.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let captured = requests.clone();
         let reply_hits = hits.clone();
@@ -347,6 +350,29 @@ impl Server {
                             *reply_list_status.lock().unwrap(),
                             json!({"workspaces":reply_workspaces.lock().unwrap().clone()}),
                         )
+                    } else if route.starts_with("/v1/workspaces/")
+                        && route.ends_with("/prune")
+                        && lower.starts_with("post ")
+                    {
+                        let key = route.split('/').nth(3).unwrap();
+                        let mut rows = reply_workspaces.lock().unwrap();
+                        let row = rows
+                            .iter_mut()
+                            .find(|row| row["workspaceKey"] == key)
+                            .unwrap();
+                        assert_eq!(row["isWorktree"], true);
+                        assert_eq!(body["commonRootHash"], row["commonRootHash"]);
+                        assert_eq!(body["pruneRevision"], row["pruneRevision"]);
+                        if conflict.swap(false, Ordering::Relaxed) {
+                            row["pruneRevision"] = json!("b".repeat(64));
+                            (409, json!({"error":{"code":"worktree_changed"}}))
+                        } else {
+                            rows.retain(|item| item["workspaceKey"] != key);
+                            (
+                                200,
+                                json!({"workspaceKey":key,"deleted":true,"cancelledJobs":0}),
+                            )
+                        }
                     } else if route.starts_with("/v1/workspaces/") && lower.starts_with("delete ") {
                         let key = route.strip_prefix("/v1/workspaces/").unwrap();
                         reply_workspaces
@@ -407,6 +433,7 @@ impl Server {
             upload_responses,
             workspaces,
             list_status,
+            prune_conflict,
             stop,
             job: Some(job),
         }

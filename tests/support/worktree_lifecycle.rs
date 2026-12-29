@@ -56,6 +56,275 @@ fn remote(path: &Path, worktree: bool, common: Option<&str>) -> Value {
     json!({"workspaceKey":digest(&root),"rootPath":root,"isWorktree":worktree,"commonRootHash":common})
 }
 
+fn guarded(path: &Path, common: &str) -> Value {
+    let mut row = remote(path, true, Some(common));
+    row["pruneRevision"] = json!("a".repeat(64));
+    row
+}
+
+fn watch(fixture: &Fixture, server: &Server, root: &Path, locked: bool) -> hub::Hub {
+    fs::create_dir_all(root.join(".keel")).unwrap();
+    fs::write(
+        root.join(".keel/config.local.yaml"),
+        format!(
+            "context: {{url: '{}', key: test-key, watch: true, syncMem: off}}\n",
+            server.url
+        ),
+    )
+    .unwrap();
+    let mut command = fixture.command();
+    command
+        .current_dir(&fixture.home)
+        .args(["mcp", "--root"])
+        .arg(root);
+    if locked {
+        command.arg("--lock-root");
+    }
+    hub::Hub::launch(command)
+}
+
+fn wait_for(server: &Server, label: &str, ready: impl Fn(&[Request]) -> bool) {
+    let start = std::time::Instant::now();
+    loop {
+        {
+            let requests = server.requests.lock().unwrap();
+            if ready(&requests) {
+                return;
+            }
+            assert!(
+                start.elapsed() < WAIT,
+                "{label}: {:?}",
+                requests
+                    .iter()
+                    .map(|request| &request.route)
+                    .collect::<Vec<_>>()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn listed(requests: &[Request]) -> bool {
+    requests
+        .iter()
+        .any(|request| request.route.starts_with("/v1/workspaces?"))
+}
+
+fn prunes(requests: &[Request]) -> Vec<&Request> {
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.headers.starts_with("DELETE"))
+    );
+    requests
+        .iter()
+        .filter(|request| request.route.ends_with("/prune"))
+        .collect()
+}
+
+#[test]
+fn watch_detects_new_then_removed_sibling_even_when_index_sync_fails() {
+    let fixture = Fixture::new();
+    init(&fixture.root);
+    let server = Server::new();
+    server
+        .diff_responses
+        .lock()
+        .unwrap()
+        .extend(vec![(503, json!({})); 24]);
+    let common = digest(&canonical(&fixture.root.join(".git")));
+    let sibling = fixture.root.with_file_name("new sibling");
+    let mut watcher = watch(&fixture, &server, &fixture.root, false);
+    wait_for(&server, "initial check", |requests| {
+        listed(requests)
+            && requests
+                .iter()
+                .any(|request| request.route == "/v1/sync/diff")
+    });
+    server.requests.lock().unwrap().clear();
+    git(
+        &fixture.root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            sibling.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let key = digest(&canonical(&sibling));
+    server
+        .workspaces
+        .lock()
+        .unwrap()
+        .push(guarded(&sibling, &common));
+    wait_for(&server, "new Git registration", listed);
+    git(
+        &fixture.root,
+        &["worktree", "remove", "--force", sibling.to_str().unwrap()],
+    );
+    wait_for(&server, "conditional deletion", |requests| {
+        !prunes(requests).is_empty()
+    });
+    watcher.finish();
+    let requests = server.requests.lock().unwrap();
+    let removed = prunes(&requests);
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].route, format!("/v1/workspaces/{key}/prune"));
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.body["workspaceKey"] == key)
+    );
+}
+
+#[test]
+fn watch_linked_root_survives_its_removal_and_retries_changed_revision() {
+    let fixture = Fixture::new();
+    init(&fixture.root);
+    let server = Server::new();
+    let sibling = fixture.root.with_file_name("linked");
+    git(
+        &fixture.root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            sibling.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let common = digest(&canonical(&fixture.root.join(".git")));
+    let key = digest(&canonical(&sibling));
+    let state = cache(&fixture, &server, &key);
+    server
+        .workspaces
+        .lock()
+        .unwrap()
+        .push(guarded(&sibling, &common));
+    server.prune_conflict.store(true, Ordering::Relaxed);
+    let mut watcher = watch(&fixture, &server, &sibling, false);
+    wait_for(&server, "linked root synchronized", |requests| {
+        listed(requests) && state.is_file()
+    });
+    git(
+        &fixture.root,
+        &["worktree", "remove", "--force", sibling.to_str().unwrap()],
+    );
+    wait_for(&server, "conflict", |requests| !prunes(requests).is_empty());
+    assert!(state.is_file());
+    watcher.send(json!({"jsonrpc":"2.0","id":90,"method":"ping"}));
+    assert_eq!(watcher.response()["id"], 90);
+    wait_for(&server, "retried after conflict", |requests| {
+        prunes(requests).len() == 2 && !state.exists()
+    });
+    watcher.finish();
+    let requests = server.requests.lock().unwrap();
+    let removed = prunes(&requests);
+    assert_eq!(removed[0].body["pruneRevision"], "a".repeat(64));
+    assert_eq!(removed[1].body["pruneRevision"], "b".repeat(64));
+    assert!(
+        requests
+            .iter()
+            .filter(|request| request.route == "/v1/sync/diff")
+            .all(|request| request.body["workspaceKey"] == key)
+    );
+}
+
+#[test]
+fn watch_grace_protects_recreation_existing_directories_and_legacy_views() {
+    let fixture = Fixture::new();
+    init(&fixture.root);
+    let server = Server::new();
+    let common = digest(&canonical(&fixture.root.join(".git")));
+    let recreated = fixture.root.with_file_name("recreated");
+    let existing = fixture.root.with_file_name("no-marker");
+    fs::create_dir(&existing).unwrap();
+    let locked = fixture.root.with_file_name("locked");
+    let missing = fixture.root.with_file_name("gone");
+    for path in [&locked, &missing] {
+        git(
+            &fixture.root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                path.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        if path == &locked {
+            git(&fixture.root, &["worktree", "lock", path.to_str().unwrap()]);
+        }
+        fs::rename(path, path.with_extension("offline")).unwrap();
+    }
+    let gone = guarded(&missing, &common);
+    let key = gone["workspaceKey"].as_str().unwrap().to_owned();
+    #[cfg(windows)]
+    {
+        let legacy = cache(&fixture, &server, &key);
+        let state = json!({
+            "root_path":gone["rootPath"],
+            "volume":{"root":missing.ancestors().last().unwrap(),"device":0},
+            "files":{}, "sessions":{}
+        });
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(legacy, state.to_string()).unwrap();
+    }
+    *server.workspaces.lock().unwrap() = vec![
+        guarded(&recreated, &common),
+        guarded(&locked, &common),
+        guarded(&existing, &common),
+        remote(&fixture.root.with_file_name("legacy"), true, Some(&common)),
+        guarded(&fixture.root.with_file_name("foreign"), &digest("foreign")),
+        guarded(&fixture.root, &common),
+        gone,
+    ];
+    let mut watcher = watch(&fixture, &server, &fixture.root, false);
+    wait_for(&server, "first list", listed);
+    git(
+        &fixture.root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            recreated.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    wait_for(&server, "confirmed missing", |requests| {
+        !prunes(requests).is_empty()
+    });
+    watcher.finish();
+    let requests = server.requests.lock().unwrap();
+    let removed = prunes(&requests);
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].route, format!("/v1/workspaces/{key}/prune"));
+    assert!(recreated.join(".git").exists());
+}
+
+#[test]
+fn watch_locked_scope_and_shutdown_never_prune_pending_worktrees() {
+    let fixture = Fixture::new();
+    init(&fixture.root);
+    let server = Server::new();
+    let common = digest(&canonical(&fixture.root.join(".git")));
+    server
+        .workspaces
+        .lock()
+        .unwrap()
+        .push(guarded(&fixture.root.with_file_name("gone"), &common));
+    let mut locked = watch(&fixture, &server, &fixture.root, true);
+    let state = cache(&fixture, &server, &digest(&canonical(&fixture.root)));
+    wait_for(&server, "locked root sync", |_| state.exists());
+    locked.finish();
+    assert!(!listed(&server.requests.lock().unwrap()));
+    let mut unlocked = watch(&fixture, &server, &fixture.root, false);
+    wait_for(&server, "unlocked list", listed);
+    unlocked.finish();
+    assert!(prunes(&server.requests.lock().unwrap()).is_empty());
+}
+
 #[test]
 fn real_worktree_identity_memory_isolation_and_main_auto_prune() {
     let fixture = Fixture::new();

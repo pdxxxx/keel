@@ -84,6 +84,7 @@ pub(crate) fn check_from(root: &Path, start: &Path) -> Health {
     {
         report.warnings.push("Local configuration is not ignored; add .keel/config.local.yaml to .gitignore to keep its settings private.".into());
     }
+    let mut needs_guide = false;
     for (file, required) in [("AGENTS.md", true), ("CLAUDE.md", false)] {
         let path = root.join(file);
         if !required && !path.is_file() {
@@ -95,9 +96,26 @@ pub(crate) fn check_from(root: &Path, start: &Path) -> Health {
                     .errors
                     .push(format!("{file}: missing Keel managed block")),
                 Err(err) => report.errors.push(format!("{file}: {err}")),
+                Ok(Some(range)) => {
+                    needs_guide |= text[range].lines().any(|line| line.trim() == "@keel.md");
+                }
                 _ => (),
             },
             Err(err) => report.errors.push(format!("{file}: {err}")),
+        }
+    }
+    if needs_guide {
+        let file = init::GUIDE;
+        let path = root.join(file);
+        let result = crate::paths::check_write(root, &path)
+            .and_then(|()| Ok(std::fs::read_to_string(path)?))
+            .and_then(|text| init::managed_range(&text, file, false));
+        match result {
+            Ok(Some(_)) => (),
+            Ok(None) => report
+                .errors
+                .push(format!("{file}: missing Keel managed block")),
+            Err(error) => report.errors.push(format!("{file}: {error}")),
         }
     }
     if !Command::new("git")

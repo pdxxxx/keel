@@ -90,8 +90,17 @@ enum Action {
     Update {
         #[arg(long)]
         dry_run: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "global")]
         no_skills: bool,
+        #[arg(
+            long,
+            requires = "host",
+            conflicts_with = "root",
+            help = "Update only the selected host's user guidance"
+        )]
+        global: bool,
+        #[arg(long, value_enum, requires = "global")]
+        host: Option<init::GuidanceHost>,
     },
     #[command(about = "Check configuration, managed files, git and rule health")]
     Doctor {
@@ -809,6 +818,23 @@ pub(crate) fn run() -> Result<()> {
         .root
         .as_ref()
         .map_or_else(|| cwd.clone(), |path| cwd.join(path));
+    if let Action::Update {
+        global: true,
+        host: Some(host),
+        dry_run,
+        ..
+    } = &cli.command
+    {
+        ensure!(
+            cli.root.is_none(),
+            "Do not use --root with a global guidance update"
+        );
+        let mut selection = hook::scope(&base, false, true, !dry_run)?;
+        let (directory, report) = init::global(&selection.path, *host, *dry_run)?;
+        selection.path = directory;
+        cli.resolved = Some(selection);
+        return cli.print(&report);
+    }
     if let Action::Hook(action) = &cli.command {
         let powershell = matches!(action, Hook::Install { powershell: true, .. });
         let (targets, global, mode, dry_run, compact, with_reminder) = match action {
@@ -984,7 +1010,9 @@ pub(crate) fn run() -> Result<()> {
             },
             *no_skills,
         )?),
-        Action::Update { dry_run, no_skills } => cli.print(&init::setup(
+        Action::Update {
+            dry_run, no_skills, ..
+        } => cli.print(&init::setup(
             root,
             init::Setup::Update { dry_run: *dry_run },
             *no_skills,

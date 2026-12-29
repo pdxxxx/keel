@@ -126,6 +126,60 @@ pub(crate) fn worktree_identity(root: &Path) -> WorktreeIdentity {
     detect().unwrap_or_default()
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct WorktreeRegistry {
+    pub common: PathBuf,
+    pub main: PathBuf,
+    pub registered: BTreeSet<PathBuf>,
+}
+
+pub(crate) fn worktree_registry(root: &Path) -> Option<WorktreeRegistry> {
+    let run = |args: &[&str]| {
+        let bytes = bounded_output(
+            Command::new("git")
+                .current_dir(root)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .args(args),
+            Duration::from_secs(2),
+        )?;
+        String::from_utf8(bytes).ok()
+    };
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let directory = run(&["rev-parse", "--git-common-dir"])?;
+    let common =
+        crate::paths::canonicalize(root.join(directory.trim_end_matches(['\r', '\n']))).ok()?;
+    let list = run(&["worktree", "list", "--porcelain", "-z"])?;
+    let mut main = None;
+    let mut registered = BTreeSet::new();
+    for record in list.strip_suffix("\0\0")?.split("\0\0") {
+        let mut fields = record.split('\0');
+        let path = Path::new(fields.next()?.strip_prefix("worktree ")?);
+        if !path.is_absolute() || fields.clone().any(|field| field == "bare") {
+            return None;
+        }
+        let locked = fields.clone().any(|field| field.starts_with("locked"));
+        if !locked && fields.any(|field| field.starts_with("prunable")) {
+            main.as_ref()?;
+            continue;
+        }
+        let path = crate::paths::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        if main.is_none() {
+            main = Some(path.clone());
+        }
+        if !registered.insert(path) {
+            return None;
+        }
+    }
+    let main = main?;
+    (registered.contains(root) && main.is_dir()).then_some(WorktreeRegistry {
+        common,
+        main,
+        registered,
+    })
+}
+
 /// Non-bare, existing worktrees belonging to the repository containing root.
 pub(crate) fn worktree_roots(root: &Path) -> Vec<PathBuf> {
     if !root
