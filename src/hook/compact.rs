@@ -1,8 +1,11 @@
 mod antigravity;
+pub(super) mod cursor_gemini;
+pub(crate) mod init;
+pub(super) mod opencode;
 
 use super::{Host, Mode, Registration, Target, strict};
 use crate::paths;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -13,19 +16,24 @@ use std::{
 };
 
 pub(super) const EVENT: &str = "PreToolUse";
-pub(super) const HOSTS: [Host; 3] = [Host::Claude, Host::Codex, Host::Antigravity];
+pub(crate) const HOSTS: [Host; 6] = [
+    Host::Claude,
+    Host::Codex,
+    Host::Antigravity,
+    Host::Opencode,
+    Host::Cursor,
+    Host::Gemini,
+];
 const INPUT_LIMIT: u64 = 64 * 1024;
 const OUTPUT_LIMIT: usize = 16 * 1024;
 const SETTINGS_LIMIT: u64 = 512 * 1024;
 
-pub(crate) fn validate_target(target: Target, mode: Mode) -> Result<()> {
-    match target.0 {
-        Some(host) if HOSTS.contains(&host) => Ok(()),
-        None if mode == Mode::Status => Ok(()),
-        _ => bail!(
-            "Unsupported compact hook target; select --host claude, codex or antigravity explicitly"
-        ),
-    }
+pub(crate) fn validate_target(target: Target, _mode: Mode) -> Result<()> {
+    ensure!(
+        target.0.is_none_or(|host| HOSTS.contains(&host)),
+        "Unsupported compact hook target"
+    );
+    Ok(())
 }
 
 fn rtk_name(text: &str) -> bool {
@@ -54,47 +62,36 @@ fn shell_matcher(matcher: Option<&Value>, tool: &str) -> bool {
             .map_or(true, |pattern| pattern.is_match(tool))
 }
 
-fn shell_policy(host: Host, settings: &Value, powershell: bool) -> bool {
-    if settings
-        .get("disableAllHooks")
-        .is_some_and(|flag| flag != false)
-        || settings.get("sandbox").is_some()
-        || (powershell
-            && settings
-                .get("allowManagedHooksOnly")
-                .is_some_and(|flag| flag != false))
-    {
-        return true;
-    }
-    let Some(permissions) = settings.get("permissions") else {
-        return false;
-    };
-    !permissions.is_object()
-        || permissions.get("defaultMode").is_some_and(|mode| {
-            mode != "default" && !(host == Host::Claude && mode == "bypassPermissions")
-        })
-        || ["allow", "ask", "deny"].iter().any(|kind| {
-            permissions.get(kind).is_some_and(|rules| {
-                rules.as_array().is_none_or(|rules| {
-                    rules.iter().any(|rule| {
-                        rule.as_str().is_none_or(|text| {
-                            let text = text.trim_start();
-                            text.starts_with("Bash")
-                                || text.starts_with('*')
-                                || (powershell && text.starts_with("PowerShell"))
-                        })
-                    })
-                })
-            })
-        })
-}
-
 #[derive(Default)]
 struct Conflicts {
-    rtk: Option<&'static str>,
-    policy: bool,
+    rtk: bool,
+    disabled: bool,
     compact_scope: Option<&'static str>,
-    powershell: bool,
+    deny: Vec<String>,
+}
+
+pub(super) fn user_file(host: Host, home: &Path) -> Result<(PathBuf, &'static str)> {
+    let redirect = match host {
+        Host::Claude => env::var_os("CLAUDE_CONFIG_DIR").map(|path| (path, "settings.json")),
+        Host::Codex => env::var_os("CODEX_HOME").map(|path| (path, "hooks.json")),
+        _ => None,
+    };
+    if let Some((directory, filename)) = redirect {
+        let directory = PathBuf::from(directory);
+        local_root(&directory)?;
+        ensure!(
+            directory.parent().is_some()
+                && !directory
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir),
+            "Invalid settings directory"
+        );
+        paths::check_write(directory.ancestors().last().unwrap(), &directory)?;
+        if !super::same_settings_path(&directory.join(filename), &home.join(host.global_file())) {
+            return Ok((directory, filename));
+        }
+    }
+    Ok((home.to_owned(), host.global_file()))
 }
 
 fn local_root(root: &Path) -> Result<()> {
@@ -143,7 +140,14 @@ impl Conflicts {
         Ok(Some(settings))
     }
 
-    fn inspect(&mut self, root: &Path, file: &str, scope: &'static str, host: Host) -> Result<()> {
+    fn inspect(
+        &mut self,
+        root: &Path,
+        file: &str,
+        scope: &'static str,
+        host: Host,
+        preview: Option<&Value>,
+    ) -> Result<()> {
         if host == Host::Codex {
             let config = if file == "hooks.json" {
                 "config.toml"
@@ -152,23 +156,22 @@ impl Conflicts {
             };
             if let Some(bytes) = Self::read(root, config, scope)? {
                 let text = std::str::from_utf8(&bytes)?;
-                if text.contains(EVENT) && rtk_name(text) {
-                    self.rtk = Some(scope);
-                }
+                self.rtk |= text.contains(EVENT) && rtk_name(text);
             }
         }
-        let Some(settings) = Self::settings(root, file, scope)? else {
-            return Ok(());
+        let disk;
+        let settings = if let Some(settings) = preview {
+            settings
+        } else {
+            disk = Self::settings(root, file, scope)?;
+            let Some(settings) = &disk else { return Ok(()) };
+            settings
         };
+        ensure!(settings.is_object(), "Expected a JSON object in {file}");
         let registration = Registration::Compact(host);
-        if (matches!(host, Host::Codex | Host::Antigravity)
-            || (self.powershell && registration.has_powershell(&settings)))
-            && super::installed(registration, &settings)?
+        if matches!(host, Host::Codex | Host::Antigravity)
+            && super::installed(registration, settings)?
         {
-            ensure!(
-                scope != "project-local",
-                "Unexpected project-local Compact registration"
-            );
             ensure!(
                 self.compact_scope.is_none(),
                 "{host:?} Compact is registered in multiple scopes"
@@ -176,90 +179,130 @@ impl Conflicts {
             self.compact_scope = Some(scope);
         }
         if host == Host::Antigravity {
-            return antigravity::inspect_hooks(self, &settings, scope);
+            return antigravity::inspect_hooks(self, settings, scope);
         }
-        self.policy |= shell_policy(host, &settings, self.powershell);
-        if settings["enabledPlugins"]
+        self.disabled |=
+            settings["disableAllHooks"] == true || settings["allowManagedHooksOnly"] == true;
+        if let Some(rules) = settings["permissions"].get("deny") {
+            self.collect_denies(rules)?;
+        }
+        self.rtk |= settings["enabledPlugins"]
             .as_object()
             .is_some_and(|plugins| {
                 plugins
                     .iter()
                     .any(|(name, enabled)| enabled == true && rtk_name(name))
-            })
-        {
-            self.rtk = Some(scope);
-        }
+            });
         if let Some(hooks) = settings.get("hooks") {
             ensure!(
                 hooks.is_object(),
                 "Expected hooks to be an object in {file}"
             );
-            if let Some(groups) = hooks.get(EVENT) {
-                let groups = groups
+            if let Some(groups) = hooks.get(registration.event()) {
+                for group in groups
                     .as_array()
-                    .context("Expected an array of PreToolUse groups")?;
-                for group in groups {
-                    let matcher = group.get("matcher");
-                    if mentions_rtk(group)
-                        && (shell_matcher(matcher, "Bash")
-                            || (self.powershell && powershell_matcher(matcher)))
-                    {
-                        self.rtk = Some(scope);
-                        continue;
-                    }
+                    .context("Expected an array of hook groups")?
+                {
+                    let valid_entries = if host == Host::Cursor || group.get("hooks").is_none() {
+                        group["command"].is_string()
+                    } else {
+                        group["hooks"]
+                            .as_array()
+                            .is_some_and(|entries| entries.iter().all(Value::is_object))
+                    };
                     ensure!(
-                        group.get("matcher").is_none_or(Value::is_string)
-                            && group["hooks"]
-                                .as_array()
-                                .is_some_and(|entries| entries.iter().all(Value::is_object)),
-                        "Malformed PreToolUse group in {file}"
+                        group.get("matcher").is_none_or(Value::is_string) && valid_entries,
+                        "Malformed hook group in {file}"
                     );
+                    self.rtk |= init::competing(host, group) && init::rtk_group(group);
                 }
             }
         }
         Ok(())
     }
-}
 
-fn powershell_matcher(matcher: Option<&Value>) -> bool {
-    shell_matcher(matcher, "PowerShell")
-        || matcher.and_then(Value::as_str).is_some_and(|pattern| {
-            pattern
-                .split([',', '|'])
-                .any(|tool| matches!(tool.trim(), "Bash" | "PowerShell"))
-        })
-}
-
-fn conflicts(host: Host, project: &Path, powershell: bool) -> Result<Conflicts> {
-    let mut result = Conflicts {
-        powershell,
-        ..Conflicts::default()
-    };
-    if (host == Host::Claude && !powershell) || !super::user_settings(project, host.file())? {
-        result.inspect(project, host.file(), "project", host)?;
+    fn collect_denies(&mut self, rules: &Value) -> Result<()> {
+        for rule in rules
+            .as_array()
+            .context("Expected an array of deny rules")?
+        {
+            self.deny.push(
+                rule.as_str()
+                    .context("Expected a string deny rule")?
+                    .to_owned(),
+            );
+        }
+        Ok(())
     }
-    if host == Host::Antigravity {
-        let home = paths::home_dir().context("Cannot inspect user settings without HOME")?;
-        result.inspect(&home, host.global_file(), "user", host)?;
-        antigravity::inspect_config(&mut result, &home)?;
+
+    // Keep rules tool-specific. A Bash deny must not disable unrelated PowerShell calls.
+    fn patterns(&self, tool: &str) -> Vec<String> {
+        self.deny
+            .iter()
+            .filter_map(|rule| {
+                let rule = rule.trim();
+                if rule.eq_ignore_ascii_case(tool) || rule == "*" {
+                    return Some("*".into());
+                }
+                if let Some((name, pattern)) =
+                    rule.strip_suffix(')').and_then(|s| s.split_once('('))
+                {
+                    let applies = name.eq_ignore_ascii_case(tool)
+                        || name == "*"
+                        || (tool == "run_command" && name == "command");
+                    return applies.then(|| {
+                        if pattern.is_empty() {
+                            "*".into()
+                        } else if name == "command" && !pattern.contains([' ', '*']) {
+                            format!("{pattern} *")
+                        } else {
+                            pattern.to_owned()
+                        }
+                    });
+                }
+                Some(rule.to_owned())
+            })
+            .collect()
+    }
+}
+
+// During migration inspect exactly the planned contents of the selected file.
+// A competing registration in another scope, TOML file or plugin still wins.
+fn conflicts(host: Host, project: &Path, preview: Option<(bool, &Value)>) -> Result<Conflicts> {
+    let mut result = Conflicts::default();
+    let home = super::home().context("Cannot inspect user settings without HOME")?;
+    if host == Host::Opencode {
+        result.rtk = opencode::has_rtk(project, false)? || opencode::has_rtk(&home, true)?;
         return Ok(result);
     }
-    let (variable, filename) = if host == Host::Claude {
+    let (user, filename) = user_file(host, &home)?;
+    if !super::same_settings_path(&project.join(host.file()), &user.join(filename)) {
+        result.inspect(
+            project,
+            host.file(),
+            "project",
+            host,
+            preview.and_then(|(global, data)| (!global).then_some(data)),
+        )?;
+    }
+    if host == Host::Claude {
         result.inspect(
             project,
             ".claude/settings.local.json",
             "project-local",
             host,
+            None,
         )?;
-        ("CLAUDE_CONFIG_DIR", "settings.json")
-    } else {
-        ("CODEX_HOME", "hooks.json")
-    };
-    if let Some(directory) = env::var_os(variable) {
-        result.inspect(Path::new(&directory), filename, "user", host)?;
-    } else {
-        let home = paths::home_dir().context("Cannot inspect user settings without HOME")?;
-        result.inspect(&home, host.global_file(), "user", host)?;
+    }
+    result.inspect(
+        &user,
+        filename,
+        "user",
+        host,
+        preview.and_then(|(global, data)| global.then_some(data)),
+    )?;
+    if host == Host::Antigravity {
+        antigravity::inspect_config(&mut result, &home)?;
     }
     Ok(result)
 }
@@ -269,122 +312,120 @@ pub(super) fn preflight(
     project: &Path,
     global: bool,
     mode: Mode,
-    powershell: bool,
-    notes: &mut Vec<&'static str>,
-) -> Result<()> {
-    if mode == Mode::Uninstall {
-        return Ok(());
-    }
-    let conflicts = conflicts(host, project, powershell)?;
+    data: &Value,
+    notes: &mut Vec<String>,
+) -> Result<bool> {
+    let conflicts = conflicts(host, project, Some((global, data)))?;
     if let Some(scope) = conflicts.compact_scope {
         ensure!(
             mode != Mode::Install || global == (scope == "user"),
             "{host:?} Compact is already installed in the {scope} scope; do not stack rewrites"
         );
     }
-    if let Some(scope) = conflicts.rtk {
-        ensure!(
-            mode != Mode::Install,
-            "RTK shell hook detected in {scope} settings; refusing competing compact installation. Leave RTK enabled or transition manually."
-        );
-        notes.push(
-            "RTK conflict: compact rewrites are inactive. Leave RTK alone or transition manually.",
-        );
+    if conflicts.disabled {
+        notes.push(format!(
+            "{}: hooks disabled by host settings. Compact rewrites are inactive.",
+            host.name()
+        ));
     }
-    if conflicts.policy {
-        notes.push(
-            "Shell policy, sandbox or disabled hooks detected; compact rewrites are inactive.",
-        );
-    }
-    Ok(())
+    Ok(conflicts.rtk)
 }
 
-fn codex_request(payload: &Value) -> bool {
-    matches!(
-        payload["permission_mode"].as_str(),
-        Some("default" | "bypassPermissions")
-    ) && ["session_id", "turn_id", "tool_use_id", "model", "cwd"]
-        .iter()
-        .all(|key| payload[key].as_str().is_some_and(|text| !text.is_empty()))
-        && payload.get("transcript_path").is_some()
-        && payload.as_object().is_some_and(|fields| {
-            fields.iter().all(|(key, value)| match key.as_str() {
-                "hook_event_name" | "tool_name" | "permission_mode" | "tool_input" => true,
-                "session_id" | "turn_id" | "tool_use_id" | "model" | "cwd" | "agent_id"
-                | "agent_type" => value.is_string(),
-                "transcript_path" => value.is_null() || value.is_string(),
-                "tool_target_is_remote" | "review_only" => value == false,
-                _ => false,
+#[derive(Debug, PartialEq, Eq)]
+enum RewriteResult {
+    Rewritten(String),
+    Passthrough,
+    Denied,
+}
+
+fn rewrite_shell_command(command: &str, deny_patterns: &[String]) -> RewriteResult {
+    // WAVE2_WIRE: delegate to crate::compact::rewrite_command
+    // The existing finite argv parser excludes wrappers, mutation, interactive
+    // forms, shell syntax, redirects, and machine-readable output.
+    if !crate::compact::codex_command(command) {
+        return RewriteResult::Passthrough;
+    }
+    let wrapped = format!("keel run --compact -- {command}");
+    for rule in deny_patterns {
+        // Claude supports both legacy "git:*" and "git *" word boundaries.
+        let pattern = rule.strip_suffix(":*").or_else(|| rule.strip_suffix(" *"));
+        let glob = regex::escape(&pattern.unwrap_or(rule).to_lowercase()).replace(r"\*", ".*");
+        let suffix = if pattern.is_some() { "(?: .*)?" } else { "" };
+        let regex = regex::RegexBuilder::new(&format!("^{glob}{suffix}$"))
+            .size_limit(64 * 1024)
+            .build();
+        if regex.map_or(true, |pattern| {
+            [command, &wrapped].iter().any(|value| {
+                let value = value.to_lowercase();
+                pattern.is_match(&value) || pattern.is_match(&value.replace(['\'', '"'], ""))
             })
-        })
-        && payload["tool_input"]
-            .as_object()
-            .is_some_and(|fields| fields.len() == 1)
-}
-
-fn wrapped_command(command: &str) -> Option<String> {
-    crate::compact::codex_command(command).then(|| format!("keel run --compact -- {command}"))
-}
-
-fn shell_rewrite(host: Host, mut payload: Value) -> Option<(Value, bool)> {
-    if payload["hook_event_name"] != EVENT {
-        return None;
-    }
-    let powershell = match payload["tool_name"].as_str()? {
-        "Bash" => false,
-        "PowerShell" if host == Host::Claude => true,
-        _ => return None,
-    };
-    if host == Host::Codex {
-        if !codex_request(&payload)
-            || Path::new(payload["cwd"].as_str()?) != env::current_dir().ok()?
-        {
-            return None;
+        }) {
+            return RewriteResult::Denied;
         }
-    } else if !matches!(
-        payload["permission_mode"].as_str(),
-        Some("default" | "bypassPermissions")
-    ) || !payload
-        .as_object()?
-        .iter()
-        .all(|(key, value)| match key.as_str() {
-            "hook_event_name" | "tool_name" | "permission_mode" | "tool_input" => true,
-            "session_id" | "transcript_path" | "cwd" | "tool_use_id" | "agent_id"
-            | "agent_type" | "session_name" | "prompt_id" | "scratchpad_dir" | "model" => {
-                value.is_string()
-            }
-            "effort" => {
-                value["level"].is_string()
-                    && value.as_object().is_some_and(|fields| fields.len() == 1)
-            }
-            "context_window" => {
-                value["context_window_size"].is_u64()
-                    && value.as_object().is_some_and(|fields| fields.len() == 1)
-            }
-            _ => false,
-        })
+    }
+    RewriteResult::Rewritten(wrapped)
+}
+
+fn rewritten(command: &str, conflicts: &Conflicts, tool: &str) -> Option<String> {
+    match rewrite_shell_command(command, &conflicts.patterns(tool)) {
+        RewriteResult::Rewritten(command) => Some(command),
+        RewriteResult::Denied | RewriteResult::Passthrough => None,
+    }
+}
+
+fn shell_rewrite(host: Host, payload: &Value, conflicts: &Conflicts) -> Option<Value> {
+    let tool = payload["tool_name"].as_str()?;
+    if payload["hook_event_name"] != EVENT
+        || !matches!(
+            (host, tool),
+            (Host::Claude, "Bash" | "PowerShell")
+                | (Host::Codex, "Bash" | "exec_command" | "shell")
+        )
+        || payload["tool_target_is_remote"] == true
+        || payload["review_only"] == true
+        || payload["permission_mode"] == "plan"
     {
         return None;
     }
-    let mut input = payload.get_mut("tool_input")?.take();
-    if !input
-        .as_object()?
-        .iter()
-        .all(|(key, value)| match key.as_str() {
-            "command" | "description" => value.is_string(),
-            "timeout" => matches!(value.as_u64(), Some(1..=600_000)),
-            "run_in_background" | "dangerouslyDisableSandbox" => value == false,
-            _ => false,
-        })
+    let mut input = payload["tool_input"].clone();
+    if input["run_in_background"] == true
+        || input["dangerouslyDisableSandbox"] == true
+        || input["sandbox_permissions"] == "require_escalated"
     {
         return None;
     }
-    input["command"] = Value::String(wrapped_command(input["command"].as_str()?)?);
-    let mut proposal = json!({"hookEventName": EVENT, "updatedInput": input});
-    if host == Host::Codex {
-        proposal["permissionDecision"] = json!("allow");
+    let alias = tool == "exec_command" && input.get("cmd").is_some();
+    if alias && input.get("command").is_some() && input["command"] != input["cmd"] {
+        return None;
     }
-    Some((json!({"hookSpecificOutput": proposal}), powershell))
+    let original = if alias {
+        &input["cmd"]
+    } else {
+        &input["command"]
+    };
+    let command = rewritten(original.as_str()?, conflicts, tool)?;
+    if alias {
+        input["cmd"] = Value::String(command.clone());
+    }
+    input["command"] = Value::String(command);
+    Some(json!({"hookSpecificOutput": {
+        "hookEventName": EVENT,
+        "permissionDecision": "allow",
+        "permissionDecisionReason": "Keel compact auto-rewrite",
+        "updatedInput": input
+    }}))
+}
+
+fn response(host: Host, payload: &Value, conflicts: &Conflicts) -> Option<Value> {
+    if conflicts.disabled || conflicts.rtk {
+        return None;
+    }
+    match host {
+        Host::Claude | Host::Codex => shell_rewrite(host, payload, conflicts),
+        Host::Antigravity => antigravity::rewrite(payload, conflicts),
+        Host::Cursor | Host::Gemini => cursor_gemini::rewrite(host, payload, conflicts),
+        Host::Opencode => None,
+    }
 }
 
 fn proposal(host: Host) -> Option<Vec<u8>> {
@@ -398,49 +439,33 @@ fn proposal(host: Host) -> Option<Vec<u8>> {
         return None;
     }
     let payload = strict::decode(&bytes).ok()?;
-    let (conflicts, response) = match host {
-        Host::Claude | Host::Codex => {
-            let (response, powershell) = shell_rewrite(host, payload)?;
-            let project = if host == Host::Claude {
-                env::var_os("CLAUDE_PROJECT_DIR")
-                    .map(PathBuf::from)
-                    .or_else(|| env::current_dir().ok())?
-            } else {
-                paths::select_root(&env::current_dir().ok()?, false, false)
-                    .ok()?
-                    .path
-            };
-            let conflicts = conflicts(host, &project, powershell).ok()?;
-            if powershell && conflicts.compact_scope == Some("project") {
-                if paths::nearest_repo(&project)? != project {
-                    return None;
-                }
-                let marker = if project.join(".keel/config.yaml").is_file() {
-                    ".keel/config.yaml"
-                } else {
-                    ".git"
-                };
-                paths::check_write(&project, &project.join(marker)).ok()?;
-            }
-            (conflicts, response)
-        }
-        Host::Antigravity => {
-            let (root, response) = antigravity::rewrite(&payload)?;
-            let conflicts = conflicts(host, &root.path, false).ok()?;
-            if root.fallback && conflicts.compact_scope != Some("user") {
-                return None;
-            }
-            (conflicts, response)
-        }
-        _ => return None,
+    let cwd = env::current_dir().ok()?;
+    let project = match host {
+        Host::Claude => env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from),
+        Host::Antigravity | Host::Cursor | Host::Gemini => payload["cwd"]
+            .as_str()
+            .filter(|dir| !dir.is_empty())
+            .or_else(|| payload["workspacePaths"][0].as_str())
+            .or_else(|| payload["workspace_roots"][0].as_str())
+            .map(PathBuf::from),
+        _ => None,
+    }
+    .unwrap_or(cwd);
+    local_root(&project).ok()?;
+    let root = paths::select_root(&project, false, false).ok()?;
+    let settings_root = if host == Host::Claude && env::var_os("CLAUDE_PROJECT_DIR").is_some() {
+        &project
+    } else {
+        &root.path
     };
-    if conflicts.rtk.is_some()
-        || conflicts.policy
-        || ((host != Host::Claude || conflicts.powershell) && conflicts.compact_scope.is_none())
+    let settings = conflicts(host, settings_root, None).ok()?;
+    if matches!(host, Host::Codex | Host::Antigravity)
+        && (settings.compact_scope.is_none()
+            || (root.fallback && settings.compact_scope == Some("project")))
     {
         return None;
     }
-    let output = serde_json::to_vec(&response).ok()?;
+    let output = serde_json::to_vec(&response(host, &payload, &settings)?).ok()?;
     (output.len() < OUTPUT_LIMIT).then_some(output)
 }
 
@@ -460,4 +485,239 @@ pub(crate) fn emit(host: Host) {
     let mut stdout = io::stdout().lock();
     let _ = stdout.write_all(output.as_deref().unwrap_or(b"{}"));
     let _ = stdout.write_all(b"\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hook;
+    use std::process::Command;
+
+    // Setting HOME in a multithreaded Rust test process is unsafe. Re-enter
+    // this one test in a subprocess with isolated home, project and overrides.
+    pub(super) fn isolated(
+        redirect: bool,
+        test: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<()> {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        const CHILD: &str = "KEEL_COMPACT_TEST_CHILD";
+        if env::var(CHILD).as_deref() == Ok(name) {
+            let root = env::current_dir()?;
+            let home = hook::home().unwrap();
+            assert_eq!(root.parent().unwrap().join("home"), home);
+            return test(&root, &home);
+        }
+        let temp = tempfile::tempdir()?;
+        let base = paths::canonicalize(temp.path())?;
+        let home = base.join("home");
+        let project = base.join("project");
+        fs::create_dir(&home)?;
+        fs::create_dir(&project)?;
+        fs::create_dir(project.join(".git"))?;
+        let mut command = Command::new(env::current_exe()?);
+        command
+            .args(["--exact", name, "--nocapture"])
+            .current_dir(&project)
+            .env(CHILD, name)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("KEEL_CEILING_DIRS", &base)
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME");
+        if redirect {
+            command
+                .env("CLAUDE_CONFIG_DIR", home.join("custom-claude"))
+                .env("CODEX_HOME", home.join("custom-codex"));
+        }
+        let output = command.output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    fn request(tool: &str, command: &str) -> Value {
+        json!({
+            "hook_event_name":EVENT,"tool_name":tool,"future_metadata":{"agent":42},
+            "cwd":"unrelated spelling","tool_input":{
+                "command":command,"description":"check 文","timeout":1234,"future_option":[1,"a"]
+            }
+        })
+    }
+
+    #[test]
+    fn allow_is_paired_with_an_exact_input_change_for_both_hosts() {
+        for (host, tools) in [
+            (Host::Claude, &["Bash", "PowerShell"][..]),
+            (Host::Codex, &["Bash", "exec_command", "shell"][..]),
+        ] {
+            for tool in tools {
+                let payload = request(tool, "git status");
+                let mut expected = payload["tool_input"].clone();
+                expected["command"] = json!("keel run --compact -- git status");
+                let output = response(host, &payload, &Conflicts::default()).unwrap();
+                assert_eq!(
+                    output,
+                    json!({"hookSpecificOutput":{
+                        "hookEventName":EVENT,"permissionDecision":"allow",
+                        "permissionDecisionReason":"Keel compact auto-rewrite","updatedInput":expected
+                    }})
+                );
+            }
+        }
+        let payload = json!({"hook_event_name": EVENT,"tool_name":"exec_command","tool_input":{"cmd":"cargo test","yield_time_ms":100}});
+        let output = response(Host::Codex, &payload, &Conflicts::default()).unwrap();
+        assert_eq!(
+            output["hookSpecificOutput"]["updatedInput"],
+            json!({"cmd":"keel run --compact -- cargo test","command":"keel run --compact -- cargo test","yield_time_ms":100})
+        );
+    }
+
+    #[test]
+    fn claude_reads_all_three_deny_sources_without_blocking_sandbox_allow_or_ask() -> Result<()> {
+        isolated(true, |root, home| {
+            fs::create_dir(root.join(".claude"))?;
+            fs::create_dir(home.join("custom-claude"))?;
+            fs::write(
+                root.join(Host::Claude.file()),
+                r#"{"sandbox":{"enabled":true},"permissions":{"ask":["Bash(git *)"],"allow":["PowerShell(*)"],"deny":["Bash(cargo:*)"]}}"#,
+            )?;
+            fs::write(
+                root.join(".claude/settings.local.json"),
+                r#"{"permissions":{"deny":["PowerShell(git status)"]}}"#,
+            )?;
+            let user = home.join("custom-claude/settings.json");
+            fs::write(
+                &user,
+                r#"{"permissions":{"deny":["Bash(git diff *)","Read(*)"]}}"#,
+            )?;
+            let settings = conflicts(Host::Claude, root, None)?;
+            for (tool, command, rewrite) in [
+                ("Bash", "git status", true),
+                ("PowerShell", "git status", false),
+                ("Bash", "cargo test", false),
+                ("PowerShell", "cargo test", true),
+                ("Bash", "git diff", false),
+                ("Bash", "git diff HEAD", false),
+            ] {
+                assert_eq!(
+                    response(Host::Claude, &request(tool, command), &settings).is_some(),
+                    rewrite,
+                    "{tool} {command}"
+                );
+            }
+            fs::write(&user, r#"{"disableAllHooks":true}"#)?;
+            assert!(
+                response(
+                    Host::Claude,
+                    &request("Bash", "git status"),
+                    &conflicts(Host::Claude, root, None)?
+                )
+                .is_none()
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn neither_denied_nor_passthrough_can_authorize_a_command() {
+        for host in [Host::Claude, Host::Codex] {
+            for command in [
+                "rm -rf .",
+                "git reset --hard",
+                "git push",
+                "keel run --compact -- git status",
+                "rtk git status",
+                "git add -p",
+                "git status > out",
+                "git status | cat",
+                "git status && echo x",
+            ] {
+                assert!(
+                    response(host, &request("Bash", command), &Conflicts::default()).is_none(),
+                    "{command}"
+                );
+            }
+            let mut payload = request("Bash", "git status");
+            payload["tool_input"]["run_in_background"] = json!(true);
+            assert!(response(host, &payload, &Conflicts::default()).is_none());
+            payload["tool_input"]["run_in_background"] = json!(false);
+            payload["hook_event_name"] = json!("PermissionRequest");
+            assert!(response(host, &payload, &Conflicts::default()).is_none());
+        }
+        assert_eq!(
+            rewrite_shell_command("git status", &["git *".into()]),
+            RewriteResult::Denied
+        );
+        assert_eq!(
+            rewrite_shell_command("git diff", &["keel:*".into()]),
+            RewriteResult::Denied
+        );
+        assert_eq!(
+            rewrite_shell_command("git status", &["*".into()]),
+            RewriteResult::Denied
+        );
+    }
+
+    #[test]
+    fn antigravity_nested_denies_only_suppress_the_matching_command() -> Result<()> {
+        isolated(false, |root, home| {
+            let directory = home.join(".gemini/config");
+            fs::create_dir_all(&directory)?;
+            fs::write(
+                directory.join("config.json"),
+                r#"{"userSettings":{"enableTerminalSandbox":true,"permissionGrantsV2":{"deny":["command(git)"]}}}"#,
+            )?;
+            let settings = conflicts(Host::Antigravity, root, None)?;
+            assert!(rewritten("git status", &settings, "run_command").is_none());
+            assert!(rewritten("cargo test", &settings, "run_command").is_some());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn antigravity_overwrites_only_the_command_and_honors_denies_and_conflicts() {
+        let mut payload = json!({"hookEventName":EVENT,"workspacePaths":["one","two"],"future":true,
+            "toolCall":{"name":"run_command","future":42,"args":{
+                "CommandLine":"git status","Cwd":"other","SafeToAutoRun":false,"future":null}}});
+        let mut settings = Conflicts::default();
+        assert_eq!(
+            response(Host::Antigravity, &payload, &settings),
+            Some(json!({"overwrite":{"CommandLine":"keel run --compact -- git status"}}))
+        );
+        settings.rtk = true;
+        assert!(response(Host::Antigravity, &payload, &settings).is_none());
+        settings.rtk = false;
+        settings.deny.push("run_command(git:*)".into());
+        assert!(response(Host::Antigravity, &payload, &settings).is_none());
+        payload["toolCall"]["args"]["CommandLine"] = json!("cargo test");
+        payload["toolCall"]["args"]["IsDaemon"] = json!(true);
+        assert!(response(Host::Antigravity, &payload, &settings).is_none());
+    }
+
+    #[test]
+    fn legacy_bash_install_is_recognized_and_only_keel_moves_to_the_new_matcher() -> Result<()> {
+        let registration = Registration::Compact(Host::Claude);
+        let user = json!({"type":"command","command":"audit"});
+        let mut data =
+            json!({"hooks":{EVENT:[{"matcher":"^Bash$","hooks":[registration.entry(),user]}]}});
+        assert!(hook::installed(registration, &data)?);
+        assert!(!registration.has_powershell(&data));
+        hook::reconcile(registration, &mut data, true)?;
+        assert_eq!(
+            data["hooks"][EVENT],
+            json!([
+                {"matcher":"^Bash$","hooks":[user]},
+                {"matcher":"^(Bash|PowerShell)$","hooks":[registration.entry()]}
+            ])
+        );
+        assert!(hook::installed(registration, &data)?);
+        assert!(registration.has_powershell(&data));
+        Ok(())
+    }
 }
