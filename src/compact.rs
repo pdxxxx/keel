@@ -1,4 +1,6 @@
+pub(crate) mod config;
 mod developer;
+pub(crate) mod filters;
 mod formats;
 mod operations;
 mod reducer;
@@ -9,24 +11,41 @@ pub use formats::Family;
 pub use reducer::{Outcome, Reducer, Summary, finish};
 pub use runner::{Completion, filter, run};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Profile {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Profile {
+    #[default]
+    Compact,
     Safe,
     Balanced,
     Aggressive,
     Full,
 }
 
+impl std::str::FromStr for Profile {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "compact" => Ok(Self::Compact),
+            "safe" => Ok(Self::Safe),
+            "balanced" => Ok(Self::Balanced),
+            "aggressive" => Ok(Self::Aggressive),
+            "full" => Ok(Self::Full),
+            _ => Err(()),
+        }
+    }
+}
+
 impl Profile {
-    fn current() -> Self {
-        static PROFILE: std::sync::LazyLock<Profile> =
-            std::sync::LazyLock::new(|| match std::env::var("KEEL_COMPACT_PROFILE").as_deref() {
-                Err(std::env::VarError::NotPresent) | Ok("balanced") => Profile::Balanced,
-                Ok("aggressive") => Profile::Aggressive,
-                Ok("full") => Profile::Full,
-                _ => Profile::Safe,
-            });
-        *PROFILE
+    // The streaming formatter only implements the four legacy profiles. In
+    // particular its rg grammar explicitly checks for Balanced or Aggressive.
+    // The whole-output engine uses CompactConfig::effective_profile directly.
+    pub(crate) fn current() -> Self {
+        match std::env::var("KEEL_COMPACT_PROFILE").as_deref() {
+            Err(std::env::VarError::NotPresent) => Self::Balanced,
+            Ok(value) => value.parse().unwrap_or(Self::Safe),
+            Err(_) => Self::Safe,
+        }
     }
 }
 

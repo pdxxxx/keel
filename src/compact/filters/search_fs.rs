@@ -1,0 +1,390 @@
+use super::{CompactConfig, Output, is_proof_or_critical, truncate_line};
+use regex::Regex;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::LazyLock,
+};
+
+pub(super) fn search(text: &str, c: &CompactConfig) -> Output {
+    static HIT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:(.+?):)?([0-9]+):(.+)?$").unwrap());
+    let mut out = Output::default();
+    let mut paths = HashMap::new();
+    let mut groups = Vec::<(&str, Vec<String>, usize)>::new();
+    let mut seen = HashSet::new();
+    let mut total = 0;
+    let mut overflow = 0;
+    let mut extra_files = HashSet::new();
+    for row in text.lines() {
+        let line = row.trim();
+        if is_proof_or_critical(row) {
+            out.push(row);
+            continue;
+        }
+        if line.is_empty() || line == "--" || !seen.insert(line) {
+            out.omitted += 1;
+            continue;
+        }
+        let (path, number, body) = if let Some(cap) = HIT.captures(line) {
+            (
+                cap.get(1).map_or("", |v| v.as_str()),
+                cap.get(2).unwrap().as_str(),
+                cap.get(3).map_or("", |v| v.as_str()),
+            )
+        } else if let Some(pos) = line.match_indices(':').find_map(|(i, _)| {
+            // A drive prefix in unnumbered grep output isn't a separator.
+            (!(i == 1 && line[2..].starts_with(['/', '\\']))).then_some(i)
+        }) {
+            (&line[..pos], "", &line[pos + 1..])
+        } else {
+            ("", "", line)
+        };
+        if total >= c.max_rg_total {
+            overflow += 1;
+            out.omitted += 1;
+            if !paths.contains_key(path) {
+                extra_files.insert(path);
+            }
+            continue;
+        }
+        let idx = *paths.entry(path).or_insert_with(|| {
+            groups.push((path, Vec::new(), 0));
+            groups.len() - 1
+        });
+        let (_, matches, more) = &mut groups[idx];
+        if matches.len() >= c.max_rg_per_file {
+            *more += 1;
+            out.omitted += 1;
+            continue;
+        }
+        let body = truncate_line(body.trim(), c.max_line_chars);
+        out.clipped |= matches!(body, Cow::Owned(_));
+        matches.push(if number.is_empty() {
+            body.into_owned()
+        } else {
+            format!("L{number}: {body}")
+        });
+        total += 1;
+    }
+    for (path, matches, more) in groups {
+        if !path.is_empty() {
+            out.push(path);
+        }
+        out.lines.extend(matches);
+        if more > 0 {
+            out.push(format!("  ... (+{more} more in file)"));
+        }
+    }
+    if overflow > 0 {
+        out.push(format!(
+            "[+{overflow} matches across {} more files omitted]",
+            extra_files.len()
+        ));
+    }
+    out
+}
+
+fn entry(row: &str) -> (&str, bool) {
+    // ls -lai, GNU long-iso, PowerShell's Mode/LastWriteTime/Length, cmd dir.
+    static LONG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"^(?:[0-9]+[ \t]+)?([d-])[rwxstST-]{9}[+@.]?[ \t]+[0-9]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+",
+        r"(?:[^ \t]+[ \t]+[0-9]+[ \t]+|[0-9-]+[ \t]+)[^ \t]+[ \t]+(.+)$"
+    )).unwrap()
+    });
+    static WINDOWS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:([a-zA-Z-]{5,7})[ \t]+)?[0-9./-]+[ \t]+[0-9:]+(?:[ \t]*[AP]M)?",
+            r"[ \t]+(?:(<DIR>|[0-9,]+)[ \t]+)?(.+)$"
+        ))
+        .unwrap()
+    });
+    if let Some(cap) = LONG.captures(row) {
+        return (cap.get(2).unwrap().as_str(), &cap[1] == "d");
+    }
+    if let Some(cap) = WINDOWS.captures(row) {
+        return (
+            cap.get(3).unwrap().as_str(),
+            cap.get(1).is_some_and(|m| m.as_str().starts_with('d'))
+                || cap.get(2).is_some_and(|m| m.as_str() == "<DIR>"),
+        );
+    }
+    (row, row.ends_with(['/', '\\']))
+}
+
+fn noise(path: &str) -> Option<&str> {
+    let mut end = 0;
+    for part in path.split_inclusive('/') {
+        end += part.len();
+        if matches!(
+            part,
+            "node_modules/"
+                | ".git/"
+                | "target/"
+                | "dist/"
+                | "build/"
+                | "__pycache__/"
+                | ".next/"
+                | "vendor/"
+        ) {
+            return Some(&path[..end]);
+        }
+    }
+    None
+}
+
+pub(super) fn list(text: &str, c: &CompactConfig) -> Output {
+    let mut out = Output::default();
+    let mut groups = BTreeMap::<String, Vec<String>>::new();
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut entries = 0;
+    let mut more = 0;
+    let mut parents = Vec::<&str>::new();
+    let mut directory = "";
+    for row in text.lines() {
+        let line = row.trim();
+        if is_proof_or_critical(row) {
+            out.push(row);
+            continue;
+        }
+        if let Some(dir) = line
+            .strip_prefix("Directory: ")
+            .or_else(|| line.strip_prefix("Directory of "))
+        {
+            directory = dir.trim();
+            out.omitted += 1;
+            continue;
+        }
+        if line.is_empty()
+            || ["total ", "Volume ", "Mode ", "---- ", "PSParentPath"]
+                .iter()
+                .any(|p| line.starts_with(p))
+            || line.contains("File(s)")
+            || line.contains("Dir(s)")
+        {
+            out.omitted += 1;
+            continue;
+        }
+        let (name, is_dir) = entry(line);
+        if matches!(name, "." | "..") {
+            out.omitted += 1;
+            continue;
+        }
+        let mut path = if let Some((prefix, leaf)) = row.trim_end().split_once("── ") {
+            let depth = prefix.chars().count() / 4;
+            parents.truncate(depth);
+            parents.push(leaf);
+            parents.join("/")
+        } else if !directory.is_empty() {
+            format!("{directory}/{name}")
+        } else {
+            name.to_owned()
+        };
+        path = path.replace('\\', "/");
+        if is_dir && !path.ends_with('/') {
+            path.push('/');
+        }
+        if let Some(dir) = noise(&path) {
+            *counts.entry(dir.to_owned()).or_default() += 1;
+            out.omitted += 1;
+            continue;
+        }
+        if entries >= c.max_fs_entries {
+            more += 1;
+            out.omitted += 1;
+            continue;
+        }
+        entries += 1;
+        let (parent, base) = path
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .unwrap_or(("", path.trim_end_matches('/')));
+        let label = if parent.is_empty() && path.starts_with('/') {
+            "/".to_owned()
+        } else if parent.is_empty() {
+            if is_dir {
+                "dirs".to_owned()
+            } else {
+                "files".to_owned()
+            }
+        } else {
+            format!("{parent}/")
+        };
+        groups
+            .entry(label)
+            .or_default()
+            .push(format!("{}{}", base, if is_dir { "/" } else { "" }));
+    }
+    for (dir, names) in groups {
+        out.push(format!("{dir}: {}", names.join(", ")));
+    }
+    for (dir, count) in counts {
+        out.push(format!("{dir} ({count} entries)"));
+    }
+    if more > 0 {
+        out.push(format!("(+{more} more entries)"));
+    }
+    out
+}
+
+pub(super) fn read(text: &str, c: &CompactConfig) -> Output {
+    let mut out = Output::default();
+    let n = text.lines().count();
+    let limit = c.max_generic_lines;
+    let middle = limit..n.saturating_sub(limit);
+    let mut blank = false;
+    let mut start = None;
+    for (i, row) in text.lines().enumerate() {
+        if middle.contains(&i) && !is_proof_or_critical(row) {
+            start.get_or_insert(i + 1);
+            out.omitted += 1;
+            continue;
+        }
+        if let Some(first) = start.take() {
+            out.push(format!("[... lines {first}-{i} omitted ...]"));
+            blank = false;
+        }
+        if blank && row.trim().is_empty() {
+            out.omitted += 1;
+            continue;
+        }
+        blank = row.trim().is_empty();
+        out.line(row, c.max_line_chars);
+    }
+    if let Some(first) = start {
+        out.push(format!("[... lines {first}-{n} omitted ...]"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Family, compress, fixture};
+    use super::*;
+
+    #[test]
+    fn two_hundred_hits_group_by_path_and_budget_both_axes() {
+        let mut raw = String::new();
+        for i in 0..200 {
+            raw.push_str(&format!("src/components/navigation/routes/module_{:02}.ts:{}:    export const heading = 'Results';\n",i/10,i%10+1));
+        }
+        raw.push_str("src/last.rs:300: SKIP unavailable database\nsrc/last.rs:301: EXECUTED slow case\nrg: error: unreadable input\n");
+        for cmd in [
+            "rg -n Results",
+            "git grep -n Results",
+            "grep -rn Results",
+            "Select-String Results",
+        ] {
+            let display = fixture(
+                Family::Rg,
+                cmd,
+                &raw,
+                2,
+                70,
+                &[
+                    "module_00.ts\nL1: export",
+                    "(+4 more in file)",
+                    "[+127 matches across 12 more files omitted]",
+                    "SKIP unavailable database",
+                    "EXECUTED slow case",
+                    "rg: error: unreadable input",
+                ],
+            );
+            assert_eq!(display.lines().filter(|s| s.starts_with('L')).count(), 45);
+        }
+        let raw = format!(
+            "C:\\src\\app.js:43:{}\n--\nC:\\src\\app.js:44: value\nC:\\src\\app.js:44: value\n",
+            "界".repeat(2200)
+        );
+        let outcome = compress(Family::Rg, None, &raw, None, &Default::default());
+        assert!(outcome.display.starts_with("C:\\src\\app.js\nL43: 界"));
+        assert!(outcome.display.ends_with("...\nL44: value\n"));
+        assert_eq!(outcome.omitted_lines, 2);
+    }
+
+    #[test]
+    fn ls_find_fd_and_powershell_preserve_names_and_noise_counts() {
+        let mut raw =
+            "total 12344\ndrwxr-xr-x  5 developer staff     160 Dec  1 12:00 src\n".to_owned();
+        let mut find = String::new();
+        let mut ps = String::from(
+            "    Directory: C:\\work\nMode   LastWriteTime Length Name\n----   ------------- ------ ----\nd----    12/13/2026   4:23 PM      src\n",
+        );
+        for i in 0..240 {
+            raw.push_str(&format!(
+                "-rw-r--r--  1 developer staff    1345 Dec  4 12:31 module {i}.rs\n"
+            ));
+            ps.push_str(&format!(
+                "-a---    12/13/2026   4:23 PM   1424 module {i}.rs\n"
+            ));
+            find.push_str(&format!(
+                "./node_modules/library/{i}/package.json\n./src/pages/view{i}.tsx\n"
+            ));
+        }
+        fixture(
+            Family::Generic,
+            "ls -la",
+            &raw,
+            0,
+            70,
+            &["dirs: src/", "files: module 0.rs", "(+181 more entries)"],
+        );
+        fixture(
+            Family::Generic,
+            "Get-ChildItem",
+            &ps,
+            0,
+            70,
+            &["C:/work/", "src/", "module 1.rs", "(+181 more entries)"],
+        );
+        for cmd in ["find .", "fd"] {
+            fixture(
+                Family::Generic,
+                cmd,
+                &find,
+                0,
+                70,
+                &[
+                    "./node_modules/ (240 entries)",
+                    "./src/pages/: view0.tsx",
+                    "(+180 more entries)",
+                ],
+            );
+        }
+        assert_eq!(
+            entry("12/13/2026  04:23 PM    <DIR>          My Documents"),
+            ("My Documents", true)
+        );
+        let listing = ".\n├── src\n│   ├── main.rs\n│   └── lib.rs\n└── vendor\n    └── index.js\n";
+        let tree = list(listing, &Default::default()).lines.join("\n");
+        assert!(tree.contains("src/: main.rs, lib.rs") && tree.contains("vendor/ (1 entries)"));
+    }
+
+    #[test]
+    fn read_keeps_source_line_ranges_and_embedded_evidence() {
+        let mut raw = "line one\n\n\n\n".to_owned();
+        for i in 5..=400 {
+            if i == 201 {
+                raw.push_str("EXECUTED smoke\n");
+            } else {
+                raw.push_str(&format!("let view_{i} = load_view({i});\n"));
+            }
+        }
+        let display = fixture(
+            Family::Generic,
+            "Get-Content lib.rs",
+            &raw,
+            0,
+            65,
+            &[
+                "line one\n\nlet view_5",
+                "lines 61-200 omitted",
+                "EXECUTED smoke",
+                "lines 202-340 omitted",
+                "let view_400",
+            ],
+        );
+        assert!(!display.contains("\n\n\n"));
+    }
+}
