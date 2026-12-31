@@ -23,6 +23,7 @@ pub(crate) enum Host {
     Cursor,
     #[value(alias = "agy")]
     Antigravity,
+    Opencode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +61,9 @@ pub(crate) struct Report {
     updated: Vec<&'static str>,
     removed: Vec<&'static str>,
     skipped: Vec<&'static str>,
-    notes: Vec<&'static str>,
+    notes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    backups: Vec<String>,
 }
 
 impl Target {
@@ -82,6 +85,7 @@ impl FromStr for Target {
 }
 
 impl Host {
+    // Reminder and JSON migration hosts. OpenCode uses a standalone plugin.
     pub const ALL: [Self; 5] = [
         Self::Claude,
         Self::Codex,
@@ -97,12 +101,14 @@ impl Host {
             Self::Gemini => ".gemini/settings.json",
             Self::Cursor => ".cursor/hooks.json",
             Self::Antigravity => ".agents/hooks.json",
+            Self::Opencode => ".opencode/plugins/keel-compact.ts",
         }
     }
 
     pub(crate) fn global_file(self) -> &'static str {
         match self {
             Self::Antigravity => ".gemini/config/hooks.json",
+            Self::Opencode => ".config/opencode/plugins/keel-compact.ts",
             _ => self.file(),
         }
     }
@@ -114,6 +120,7 @@ impl Host {
             Self::Gemini => "gemini",
             Self::Cursor => "cursor",
             Self::Antigravity => "antigravity",
+            Self::Opencode => "opencode",
         }
     }
 
@@ -123,11 +130,12 @@ impl Host {
             Self::Gemini => "BeforeAgent",
             Self::Cursor => "sessionStart",
             Self::Antigravity => "SessionStart",
+            Self::Opencode => unreachable!("OpenCode has no reminder"),
         }
     }
 
     fn payload(self, text: &str) -> Value {
-        if text.is_empty() {
+        if text.is_empty() || self == Self::Opencode {
             return json!({});
         }
         match self {
@@ -165,6 +173,9 @@ impl Registration {
     fn event(self) -> &'static str {
         match self {
             Self::Reminder(host) => host.event(),
+            Self::Compact(Host::Opencode) => "tool.execute.before",
+            Self::Compact(Host::Cursor) => compact::cursor_gemini::CURSOR_EVENT,
+            Self::Compact(Host::Gemini) => compact::cursor_gemini::GEMINI_EVENT,
             Self::Compact(_) => compact::EVENT,
         }
     }
@@ -186,12 +197,13 @@ impl Registration {
         Ok(true)
     }
 
-    fn matcher(self, powershell: bool) -> &'static str {
+    fn matcher(self) -> &'static str {
         match self {
             Self::Reminder(Host::Gemini) => "*",
             Self::Reminder(_) => "",
             Self::Compact(Host::Antigravity) => "run_command",
-            Self::Compact(Host::Claude) if powershell => CLAUDE_POWERSHELL,
+            Self::Compact(Host::Claude) => CLAUDE_POWERSHELL,
+            Self::Compact(Host::Gemini) => compact::cursor_gemini::GEMINI_TOOL,
             Self::Compact(_) => "^Bash$",
         }
     }
@@ -201,13 +213,11 @@ impl Registration {
             && data[self.key()][self.event()]
                 .as_array()
                 .is_some_and(|groups| {
-                    let desired = self.entry();
                     groups.iter().any(|group| {
                         group["matcher"] == CLAUDE_POWERSHELL
-                            && group.as_object().is_some_and(|fields| fields.len() == 2)
                             && group["hooks"]
                                 .as_array()
-                                .is_some_and(|entries| entries.contains(&desired))
+                                .is_some_and(|entries| entries.iter().any(|entry| self.owns(entry)))
                     })
                 })
     }
@@ -215,6 +225,7 @@ impl Registration {
     fn command(self) -> String {
         match self {
             Self::Reminder(host) => format!("keel hook emit --host {}", host.name()),
+            Self::Compact(Host::Opencode) => "keel rewrite --stdin".into(),
             Self::Compact(host) => format!("keel hook emit --host {} --compact", host.name()),
         }
     }
@@ -225,7 +236,10 @@ impl Registration {
             entry["type"] = json!("command");
         }
         if self.host() == Host::Gemini {
-            entry["name"] = json!("keel-reminder");
+            entry["name"] = json!(match self {
+                Self::Reminder(_) => "keel-reminder",
+                Self::Compact(_) => "keel-compact",
+            });
         }
         entry
     }
@@ -259,6 +273,7 @@ impl Registration {
 
     fn owns(self, entry: &Value) -> bool {
         match self {
+            Self::Compact(Host::Opencode) => false,
             Self::Reminder(Host::Antigravity) | Self::Compact(_) => {
                 entry["command"] == self.command()
                     && entry.get("type").is_none_or(|kind| kind == "command")
@@ -302,7 +317,7 @@ fn resolved_settings_path(path: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn user_settings(root: &Path, file: &str) -> Result<bool> {
-    if Host::ALL
+    if compact::HOSTS
         .iter()
         .any(|host| file.eq_ignore_ascii_case(host.file()))
         && home().as_deref() == Some(root)
@@ -423,8 +438,7 @@ fn reconcile(
     install: bool,
 ) -> Result<bool> {
     let registration = registration.into();
-    let matcher = registration.matcher(registration.has_powershell(data));
-    reconcile_matcher(registration, data, install, matcher)
+    reconcile_matcher(registration, data, install, registration.matcher())
 }
 
 // Keep the first correctly placed entry in its original position. Never
@@ -477,6 +491,7 @@ fn reconcile_matcher(
     let direct = matches!(
         registration,
         Registration::Reminder(Host::Cursor | Host::Antigravity)
+            | Registration::Compact(Host::Cursor)
     );
     let desired = registration.entry();
     let mut keep = |entry: &mut Value, correct: bool| {
@@ -580,6 +595,12 @@ pub(crate) fn ablate(root: &Path, plan: &mut crate::snapshot::Plan) -> Result<()
             }
         }
     }
+    let file = Host::Opencode.file();
+    if let Some(bytes) = read_bytes(root, file)?
+        && compact::opencode::owned(&bytes)
+    {
+        plan.edit(file, &bytes, None);
+    }
     Ok(())
 }
 
@@ -590,7 +611,15 @@ fn installed(registration: impl Into<Registration>, data: &Value) -> Result<bool
         return Ok(false);
     }
     let mut normalized = data.clone();
-    let found = reconcile(registration, &mut normalized, true)?;
+    // Accept the Bash-only 4.x registration until the next explicit install.
+    let matcher = if registration == Registration::Compact(Host::Claude)
+        && !registration.has_powershell(data)
+    {
+        "^Bash$"
+    } else {
+        registration.matcher()
+    };
+    let found = reconcile_matcher(registration, &mut normalized, true, matcher)?;
     ensure!(
         found && normalized == *data,
         "Malformed or duplicate Keel hook for {}. Check {}.",
@@ -659,6 +688,16 @@ pub(crate) fn diagnose(
             }
         }
     }
+    match compact::opencode::status_opencode(root, false) {
+        Ok(true) => hooks.push(Registration::Compact(Host::Opencode).status(
+            root,
+            Host::Opencode.file(),
+            true,
+            false,
+        )),
+        Ok(false) => {}
+        Err(error) => warnings.push(format!("Cannot inspect OpenCode plugin: {error:#}")),
+    }
     hooks
 }
 
@@ -689,129 +728,216 @@ pub(crate) fn configure_with_powershell(
                 && compact_project.is_some()),
         "--powershell requires hook install --host claude --compact"
     );
-    let mut changes = Vec::new();
+    let hosts = if compact_project.is_some() {
+        compact::HOSTS.as_slice()
+    } else {
+        ensure!(
+            target.0 != Some(Host::Opencode),
+            "OpenCode supports --compact only"
+        );
+        Host::ALL.as_slice()
+    };
     let mut report = Report {
         global,
         dry_run,
         ..Report::default()
     };
-    let registrations = if compact_project.is_some() {
-        compact::HOSTS
-            .into_iter()
-            .filter(|host| target.0.is_none_or(|selected| selected == *host))
-            .map(Registration::Compact)
-            .collect::<Vec<_>>()
-    } else {
-        Host::ALL
-            .into_iter()
-            .filter(|host| target.0.is_none_or(|selected| selected == *host))
-            .map(Registration::Reminder)
-            .collect()
-    };
-    for registration in registrations {
-        let host = registration.host();
-        let file = if global {
-            host.global_file()
+    configure_selected(
+        root,
+        target.0.as_ref().map_or(hosts, std::slice::from_ref),
+        mode,
+        compact_project,
+        None,
+        &mut report,
+    )?;
+    Ok(report)
+}
+
+// Both JSON settings and plugins participate in the same preflight. Never
+// overwrite a file that changed between inspection and applying the plan.
+struct Change {
+    root: PathBuf,
+    file: &'static str,
+    before: Option<Vec<u8>>,
+    after: Option<Vec<u8>>,
+}
+
+impl Change {
+    fn apply(&self) -> Result<()> {
+        let path = self.root.join(self.file);
+        ensure!(
+            read_bytes(&self.root, self.file)? == self.before,
+            "File changed during planning: {}",
+            self.file
+        );
+        if let Some(bytes) = &self.after {
+            paths::write_bytes(&path, bytes, self.before.is_some())?;
         } else {
-            host.file()
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+}
+
+fn configure_selected(
+    root: &paths::RootSelection,
+    hosts: &[Host],
+    mode: Mode,
+    compact_project: Option<&Path>,
+    init: Option<&compact::init::InitOptions>,
+    report: &mut Report,
+) -> Result<()> {
+    let mut changes: Vec<(Change, bool)> = Vec::new();
+    let global = report.global;
+    for &host in hosts {
+        let registration = if compact_project.is_some() {
+            Registration::Compact(host)
+        } else {
+            Registration::Reminder(host)
         };
-        if global && host == Host::Claude {
-            if let Some(directory) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        let (directory, file) = if global && init.is_some() {
+            compact::user_file(host, &root.path)?
+        } else if global {
+            if host == Host::Claude
+                && let Some(directory) = std::env::var_os("CLAUDE_CONFIG_DIR")
+            {
                 ensure!(
                     Path::new(&directory) == root.path.join(".claude"),
                     "Global Claude hooks are unsupported with a redirected CLAUDE_CONFIG_DIR"
                 );
             }
-        } else if global && registration == Registration::Compact(Host::Codex) {
-            if let Some(directory) = std::env::var_os("CODEX_HOME") {
+            if registration == Registration::Compact(Host::Codex)
+                && let Some(directory) = std::env::var_os("CODEX_HOME")
+            {
                 ensure!(
                     Path::new(&directory) == root.path.join(".codex"),
                     "Global Codex hooks are unsupported with a redirected CODEX_HOME"
                 );
             }
-        } else if !global && mode != Mode::Status {
-            ensure!(
-                !redirected_settings(&root.path, file)?,
-                "Refusing a project edit of user settings"
-            );
-        }
-        let original = if root.fallback {
+            (root.path.clone(), host.global_file())
+        } else {
+            if mode != Mode::Status {
+                ensure!(
+                    !redirected_settings(&root.path, host.file())?,
+                    "Refusing a project edit of user settings"
+                );
+            }
+            (root.path.clone(), host.file())
+        };
+        let plugin = host == Host::Opencode;
+        let original = if root.fallback || plugin {
             None
         } else {
-            read(&root.path, file)?
+            read(&directory, file)?
         };
         let mut data = original
             .as_ref()
             .map_or_else(|| json!({}), |(_, value)| value.clone());
-        let previous_powershell = registration.has_powershell(&data);
-        let use_powershell = powershell || previous_powershell;
-        if let Some(project) = compact_project {
-            compact::preflight(
-                host,
-                project,
-                global,
-                mode,
-                use_powershell,
-                &mut report.notes,
-            )?;
+        let replace = mode == Mode::Install
+            && init.is_some_and(|options| options.replace_rtk)
+            && compact::init::remove_rtk(host, &mut data);
+        if let Some(project) = compact_project
+            && mode != Mode::Uninstall
+            && compact::preflight(host, project, global, mode, &data, &mut report.notes)?
+        {
+            if mode == Mode::Install {
+                ensure!(
+                    init.is_some(),
+                    "RTK shell hook detected for {}. Use keel compact init --replace-rtk to switch.",
+                    host.name()
+                );
+                report.skipped.push(file);
+                report.notes.push(if init.is_some_and(|options| options.replace_rtk) {
+                    format!("{}: RTK remains in a shared command, another scope or a plugin. Remove it there before installing Keel.", host.name())
+                } else {
+                    format!("{}: RTK detected; pass --replace-rtk to back up and switch to Keel.", host.name())
+                });
+                continue;
+            }
+            report.notes.push(format!(
+                "{}: RTK conflict. Compact rewrites are inactive.",
+                host.name()
+            ));
         }
-        let state = if mode == Mode::Status {
-            installed(registration, &data).with_context(|| file)?
+        let previous_powershell = registration.has_powershell(&data);
+        let (state, change) = if plugin {
+            use compact::opencode::*;
+            let installed = !root.fallback && status_opencode(&directory, global)?;
+            let change = match mode {
+                Mode::Install => install_opencode(&directory, global, true)?,
+                Mode::Uninstall => uninstall_opencode(&directory, global, true)?,
+                Mode::Status => None,
+            };
+            (installed, change)
+        } else if mode == Mode::Status {
+            (installed(registration, &data).with_context(|| file)?, None)
         } else {
             let install = mode == Mode::Install;
-            let matcher = registration.matcher(use_powershell);
-            let found = reconcile_matcher(registration, &mut data, install, matcher)
-                .with_context(|| file)?;
-            if (!install && !found) || original.as_ref().is_some_and(|(_, v)| *v == data) {
-                report.skipped.push(file);
-            } else {
-                let after = encode(host, &data)?;
-                if after.is_none() {
-                    report.removed.push(file);
-                } else if original.is_none() {
-                    report.created.push(file);
+            let found = reconcile(registration, &mut data, install).with_context(|| file)?;
+            let change =
+                if (!install && !found) || original.as_ref().is_some_and(|(_, v)| *v == data) {
+                    None
                 } else {
-                    report.updated.push(file);
-                }
-                changes.push((file, original.map(|(bytes, _)| bytes), after));
-            }
-            if dry_run { found } else { install }
+                    Some(Change {
+                        root: directory.clone(),
+                        file,
+                        before: original.map(|(bytes, _)| bytes),
+                        after: encode(host, &data)?,
+                    })
+                };
+            (found, change)
         };
-        let row = registration.status(
-            &root.path,
-            file,
-            state,
-            if dry_run {
-                previous_powershell
+        if let Some(change) = change {
+            let path = change.root.join(change.file);
+            ensure!(
+                !changes.iter().any(|(existing, _)| same_settings_path(
+                    &existing.root.join(existing.file),
+                    &path
+                )),
+                "Multiple hosts target the same settings file at {}",
+                paths::display(&path)
+            );
+            if replace {
+                report.backups.push(compact::init::backup(&change, true)?);
+            }
+            if change.after.is_none() {
+                report.removed.push(file);
+            } else if change.before.is_none() {
+                report.created.push(file);
             } else {
-                use_powershell
+                report.updated.push(file);
+            }
+            changes.push((change, replace));
+        } else if mode != Mode::Status {
+            report.skipped.push(file);
+        }
+        let apply = !report.dry_run && mode != Mode::Status;
+        let row = registration.status(
+            &directory,
+            file,
+            if apply { mode == Mode::Install } else { state },
+            if apply {
+                mode == Mode::Install
+            } else {
+                previous_powershell
             },
         );
         if let Some(note) = row.scope_note {
-            report.notes.push(note);
+            report.notes.push(note.into());
         }
         report.targets.push(row);
     }
-    // Inspect all selected files before writing any. A failed parse must never
-    // turn into an empty configuration, even with --target all.
-    if !dry_run {
-        for (file, before, after) in changes {
-            let path = root.path.join(file);
-            paths::check_write(&root.path, &path)?;
-            if let Some(bytes) = &before {
-                ensure!(
-                    fs::read(&path)? == *bytes,
-                    "File changed during planning: {file}"
-                );
-            }
-            if let Some(bytes) = after {
-                paths::write_bytes(&path, &bytes, before.is_some())?;
-            } else {
-                fs::remove_file(&path)?;
+    if !report.dry_run {
+        for (change, replace) in &changes {
+            if *replace {
+                compact::init::backup(change, false)?;
             }
         }
+        for (change, _) in changes {
+            change.apply()?;
+        }
     }
-    Ok(report)
+    Ok(())
 }
 
 const REMINDER: &str = "Lead with your judgment in the user's language. Skip pleasantries and templates. Flag faulty premises. When unclear, check code and Keel context first, then ask only about unresolved choices with recommended defaults. Sketch complex flows, architecture or tradeoffs (terminal ASCII, document Mermaid). State actual checks, results, gaps and risks.";
@@ -886,7 +1012,9 @@ fn context(start: Option<&Path>, explicit: bool) -> String {
         .and_then(|path| paths::select_root(path, explicit, false).ok())
         .filter(|root| !root.fallback && root.path.join(".keel/config.yaml").is_file())
     else {
-        let fallback = start.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
+        let fallback = start
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok());
         if fallback.as_deref().is_some_and(code_context_enabled) {
             return format!("{REMINDER}\n{CODE_CONTEXT_REMINDER}");
         }
@@ -967,6 +1095,10 @@ fn stdin_cwd(host: Host) -> Option<PathBuf> {
 }
 
 pub(crate) fn emit(host: Host, base: Option<&Path>) {
+    if host == Host::Opencode {
+        let _ = writeln!(io::stdout().lock(), "{{}}");
+        return;
+    }
     let input = stdin_cwd(host);
     let explicit = input.is_none() && base.is_some();
     let cwd = input
