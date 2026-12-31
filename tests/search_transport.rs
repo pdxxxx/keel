@@ -11,6 +11,7 @@ use tempfile::TempDir;
 
 const SEARCH: &[&str] = &["code", "search", "needle", "--no-sync"];
 const HEADER: &str = "X-Keel-Request-Id";
+const SENTINEL: &str = "keel-secret-sentinel";
 
 struct Fixture {
     root: TempDir,
@@ -37,7 +38,7 @@ impl Fixture {
         fs::write(
             self.root.path().join(".keel/config.local.yaml"),
             format!(
-                "context:\n  url: {scheme}://{}\n  key: synthetic-private\n  watch: false\n  syncMem: off\n  timeoutMs: {timeout}\n",
+                "context:\n  url: {scheme}://{}\n  key: {SENTINEL}\n  watch: false\n  syncMem: off\n  timeoutMs: {timeout}\n",
                 self.address
             ),
         )
@@ -69,7 +70,7 @@ impl Fixture {
         let output = self.command(args).output().unwrap();
         for bytes in [&output.stdout, &output.stderr] {
             let text = String::from_utf8_lossy(bytes);
-            assert!(!text.contains("private") && !text.contains(&self.address.to_string()));
+            assert!(!text.contains(SENTINEL) && !text.contains(&self.address.to_string()));
         }
         output
     }
@@ -96,7 +97,7 @@ impl Fixture {
             .read_line(&mut line)
             .unwrap();
         assert!(child.wait().unwrap().success());
-        assert!(!line.contains("private"));
+        assert!(!line.contains(SENTINEL));
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert_ne!(reply["result"]["isError"], true);
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -192,9 +193,9 @@ fn cli_and_mcp_share_safe_diagnostics_and_keep_indexing_evidence() {
             let stages =
                 json!([{"stage":"planner","outcome":"ok"},{"stage":"recall","outcome":"degraded"}]);
             let issues = json!([
-                {"source":"baseline","reason":"database_error","message":"private"},
-                {"source":"private","reason":"database_timeout"},
-                {"source":"symbol","reason":"private"},
+                {"source":"baseline","reason":"database_error","message":SENTINEL},
+                {"source":SENTINEL,"reason":"database_timeout"},
+                {"source":"symbol","reason":SENTINEL},
                 {"source":"baseline","reason":"database_error"},
                 {"source":"graph","reason":"search_timeout"},
                 {"source":"metadata","reason":"database_timeout"},
@@ -207,7 +208,7 @@ fn cli_and_mcp_share_safe_diagnostics_and_keep_indexing_evidence() {
                 json!({
                     "mode":"semantic","hits":[],"freshness":"indexing","indexingPending":2,
                     "recallIssues":issues,"stageOutcomes":stages,"degradedReason":"database_error",
-                    "transport":{"requestId":"private"},"requestId":"private"
+                    "transport":{"requestId":SENTINEL},"requestId":SENTINEL
                 }),
             );
         },
@@ -258,7 +259,7 @@ fn only_one_exact_echo_confirms_the_local_id_and_budget_favors_hits() {
                 0 => String::new(),
                 1 => format!("{HEADER}: {}\r\n", "f".repeat(32)),
                 2 => format!("{HEADER}: {id}\r\nx-keel-request-id: {id}\r\n"),
-                3 => format!("{HEADER}: {id},private\r\n"),
+                3 => format!("{HEADER}: {id},{SENTINEL}\r\n"),
                 4 => format!("{HEADER}: {}\r\n", "A".repeat(32)),
                 _ => format!("{HEADER}: {id}\r\n"),
             };
@@ -311,7 +312,7 @@ fn auth_rate_limit_provider_and_database_failures_are_never_replayed() {
         (408, "search_timeout"),
         (500, "database_error"),
         (504, "database_timeout"),
-        (503, "private"),
+        (503, SENTINEL),
     ];
     let requests = serve(
         |index, request, socket| {
@@ -321,7 +322,7 @@ fn auth_rate_limit_provider_and_database_failures_are_never_replayed() {
                 socket,
                 status,
                 &format!("{HEADER}: {id}\r\n"),
-                json!({"error":{"code":code,"message":"private"}}),
+                json!({"error":{"code":code,"message":SENTINEL}}),
             );
         },
         |fixture| {
