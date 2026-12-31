@@ -4,10 +4,10 @@ Keel is a single pure-Rust executable (`keel`) that serves both the CLI and the 
 
 ## Design choices
 
-Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity) already handles planning, code search, and sub-agent scheduling well. Keel stays strictly in the repository contract, local memory, and verification layer:
+Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity, Gemini CLI) already handles planning, code search, and sub-agent scheduling well. Keel stays strictly in the repository contract, local memory, and verification layer:
 
 - No custom sub-agent definitions or dispatch rules.
-- No blocking hooks, tool orchestration, blanket interception or automatic host registration. Only an explicit `keel hook install` opts into a reversible, script-free reminder. `emit` reads context at prompt or session start and always exits 0. The sole `PreToolUse` exception is a separately installed, fail-open shell input rewrite, never a `PermissionRequest` handler.
+- `keel init` and `keel update` never register hooks. Explicit reminders only read context and always fail open. The sole interception exception is opt-in shell rewriting. Never answer `PermissionRequest`, grant blanket approval or change host trust.
 - No Python or Node.js runtime required to run `keel` (the npm package `@pdxxxx/keel` is a zero-dependency launcher that downloads the SHA-256 verified Rust binary from GitHub Releases).
 - No built-in LLM API calls.
 - Optional remote semantic context uses a synchronous HTTP client; see [remote context](docs/remote-context.md). The service returns pointers, and Keel hydrates local code and memory without introducing an LLM runtime.
@@ -20,6 +20,9 @@ Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity
   - `mcp.rs` & `mcp_root.rs` — stdio JSON-RPC 2.0 MCP server (`2024-11-05`, 17 tools, per-call `root`, `initialize` `rootUri`/`workspaceFolders`, homeless-cwd write guard, `--lock-root`)
   - `init.rs` & `doctor.rs` — non-destructive `init`, template-only `update`, strict config & marker `doctor`
   - `hook.rs` — host configuration, advisory context and native output formats. `git.rs` bounds the read-only status process group.
+  - `hook/compact.rs` and `hook/compact/` — JSON adapters, the managed OpenCode plugin and the batch installer
+  - `compact/` — lexical rewrite, Windows launch, filtering, profiles and the verification reducer
+  - `compact_store/` — local transcript retention, recovery and aggregate counters
   - `repos.rs` & `linked.rs` — canonical, bounded one-hop repository selection shared by CLI and MCP
   - `context.rs` — read-only aggregation of tasks, changes, body-aware rules, project memory, and current-root hotspots
   - `plan.rs` — gate selection, required obligations and one-hop contract triggers shared by preview and execution
@@ -66,9 +69,7 @@ Explain why this invariant exists.
 
 ### Optional host reminders
 
-The managed block and six skills work without hooks. An explicit reminder install registers only `keel hook emit --host <host>`. Claude and Codex use `UserPromptSubmit`, Gemini uses `BeforeAgent` Cursor uses `sessionStart` and Antigravity uses `SessionStart`. Only `--global` selects home settings for editing. See the [host settings and commands](./docs/guide/commands.md#keel-hook).
-
-Independently, `keel hook install --host codex --compact` (or `--host claude` or `--host antigravity`) opts into a [shell input rewrite](./docs/compact-hooks.md). The offline, read-only handler proposes `keel run --compact -- …` only for allowlisted Bash or `run_command` inputs, never runs them and exits 0 without changes on uncertainty. Claude receives `updatedInput` alone. Antigravity receives only `overwrite.CommandLine`. Codex requires a paired `PreToolUse` `allow` and `updatedInput`; this is not an answer to `PermissionRequest`. The host checks the rewritten action, which may match different rules. Never alter host trust or policy. Neither `init`, `update` nor a reminder install enables compaction.
+The managed block and six skills work without hooks. An explicit reminder install registers only `keel hook emit --host <host>`. Claude and Codex use `UserPromptSubmit`, Gemini uses `BeforeAgent`, Cursor uses `sessionStart` and Antigravity uses `SessionStart`. For `keel hook`, only `--global` selects home settings. See the [host settings and commands](./docs/guide/commands.md#keel-hook).
 
 The following defaults apply in `.keel/config.yaml`. The local file overrides individual fields. These switches never install hooks.
 
@@ -79,7 +80,32 @@ hooks:
   gitTimeoutMs: 200
 ```
 
-The emitter uses a nonempty `cwd` or the first nonempty `workspace_roots` entry from stdin before falling back to the working directory. Outside a Keel project it skips all task and Git work. Inside one, it lists the two newest open tasks with unresolved questions by descending ID, counts any additional tasks and shows up to five active invariant IDs matching changed files. A zero timeout disables Git. A timeout terminates the process group and drops only that signal. The host receives `{}` when there is no context. No response contains an allow or deny decision.
+The emitter uses a nonempty `cwd` or the first nonempty `workspace_roots` entry from stdin before falling back to the working directory. Outside a Keel project it skips all task and Git work. Inside one, it lists the two newest open tasks with unresolved questions by descending ID, counts any additional tasks and shows up to five active invariant IDs matching changed files. A zero timeout disables Git. A timeout terminates the process group and drops only that signal. The host receives `{}` when there is no context. Reminder responses never contain an allow or deny decision.
+
+### Compact in Keel 5.0.0
+
+[`keel compact init`](./docs/compact-hooks.md) detects hosts in the user scope by default. `--local` selects all six repository targets unless `--host` limits the list. `keel hook install --host <host> --compact` defaults to the project. Neither command enables reminders implicitly. Explicit `--replace-rtk` on `compact init` backs up competing JSON registrations before writing. Foreign plugins remain untouched.
+
+```mermaid
+flowchart LR
+    A[Five JSON hook adapters] -->|Command and applicable deny patterns| B[Offline lexical rewrite]
+    C[OpenCode V1 and V2 plugin] -->|keel rewrite --stdin| B
+    B -->|Proposal or no change| D[Host]
+    D -->|Runs wrapped command| E[keel run --compact]
+    E --> F[Independent stream filters]
+    F --> G[Display and child status]
+    F --> H[Optional local transcript and counters]
+```
+
+`keel rewrite` and the adapters share `crate::compact::rewrite_command`. It uses blacklist exclusions, preserves eligible chains and rejects a proposal if a recognized destructive form or supplied deny pattern matches. The lexical engine never executes the input. JSON adapters check applicable `permissions.deny` entries. The CLI receives no host policy. The host controls execution.
+
+- Claude Code (Bash and PowerShell) and Codex pair `PreToolUse` `permissionDecision: "allow"` only with the exact `updatedInput` rewrite.
+- Antigravity changes only `overwrite.CommandLine`. Cursor registers `beforeShellExecution` and also accepts shell `preToolUse`. Gemini CLI uses `BeforeTool`. Cursor and Gemini pair their decisions with changed shell input.
+- OpenCode loads one managed TypeScript module for V1 `tool.execute.before` and V2 `execute.before` and calls `keel rewrite --stdin`.
+
+The [runner](./docs/compact-engine.md) starts the child once. Windows runs recognized npm, pnpm, yarn and npx shims via Node, falls back to `cmd.exe /d /s /c` for other `.cmd` and `.bat` files and manages filtered children in a Job Object. The default `compact` profile processes each eligible stream up to 8 MiB as a whole. Larger streams use `balanced` blocks. [`compact.toml`](./docs/compact-profiles.md) controls profiles, custom filters, budgets and the recovery footer. Project `.keel/compact.toml` overlays user settings.
+
+[Storage](./docs/compact-storage.md) defaults to a 256 MiB LRU limit across retained plaintext transcripts. Each expires after 24 hours. `keel output show <id> --full` resolves a unique lowercase hexadecimal prefix of at least eight characters within the project. The short stderr footer requires a saved transcript and truncation or command failure.
 
 ### Verification gates (`.keel/config.yaml`)
 

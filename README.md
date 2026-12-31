@@ -4,7 +4,7 @@
 
 # keel
 
-**Path-scoped rules, session memory, output compaction, semantic code search, and targeted checks for Claude Code, Codex, Antigravity, and Cursor.**
+**Path-scoped rules, session memory, output compaction, semantic code search, and targeted checks for Claude Code, Codex, Antigravity, OpenCode, Cursor and Gemini CLI.**
 
 <p>
   <a href="https://www.npmjs.com/package/@pdxxxx/keel"><img src="https://img.shields.io/npm/v/%40pdxxxx%2Fkeel?style=flat-square&color=cb3837" alt="npm version" /></a>
@@ -33,7 +33,7 @@
 - **Load only rules for changed files**: long instruction files get skimmed or ignored; `keel rules match --git` returns only the rules matching your current git diff.
 - **Run matching checks and report coverage**: `keel verify --git` runs only the checks tied to edited paths and prints `executed`, `coverage`, and `gaps`.
 - **Search past sessions locally**: when you start a new session or switch tools, `keel mem search` searches local logs across Claude Code, Codex, Antigravity, OpenCode, Gemini, `.keel/`, and custom dirs.
-- **Shrink noisy command output & search code semantically**: `keel run --compact` (and opt-in hooks for Claude Code, Codex, and Antigravity) trims verbose build, test, git, and ops logs while saving full output locally for `keel output show`; opt-in `keel code search` adds semantic retrieval merged with live local edits.
+- **Read shorter logs and search the code.** `keel run --compact` summarizes noisy output. Use `keel output show` to inspect saved originals and `keel code search` for opt-in semantic retrieval with local edits.
 
 Keel is a single Rust binary that stores project rules, optional task specs, and check commands under `.keel/`, searches local session logs across seven sources, compresses shell output locally, exposes 17 tools over stdio MCP, and ships a one-click `.mcpb` extension for Claude Desktop. [Opt-in remote context](docs/remote-context.md) adds semantic code and memory search while reading matched excerpts directly from local files.
 
@@ -101,14 +101,14 @@ keel migrate cleanup --dry-run   # preview safe removal (backed up; undo with `k
 For an existing npm installation (Node.js 20+):
 
 ```sh
-npm install -g @pdxxxx/keel@latest && keel --version
+npm install -g @pdxxxx/keel@5.0.0 && keel --version
 ```
 
-Confirm the printed version matches the latest release (currently `keel 4.12.0`). Restart persistent MCP servers and run `keel update --dry-run` to preview updated managed guidance and skills. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
+For this version, confirm the output is `keel 5.0.0`. Restart persistent MCP servers and run `keel update --dry-run` to preview updated managed guidance and skills. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
 
 ## Commands
 
-Global flags include `-C, --root <PATH>` and `--json`. Repository writes require a real `.keel/config.yaml` or `.git` marker except during `init`. Use `--global` explicitly for home hook settings. Repository reports include `root` and `rootFallback`, with lists under `items`. `hook emit` uses native host JSON, `run` and `compact` use streams, and `output list --json` returns a path-free array.
+Global flags include `-C, --root <PATH>` and `--json`. Repository writes require a real `.keel/config.yaml` or `.git` marker except during `init`. `keel hook` defaults to project settings. `keel compact init` defaults to home settings. Repository reports include `root` and `rootFallback`, with lists under `items`. `hook emit` uses native host JSON, `run` and `compact --format` use streams, and `output list --json` returns a path-free array.
 
 | Command | Description |
 | --- | --- |
@@ -116,7 +116,8 @@ Global flags include `-C, --root <PATH>` and `--json`. Repository writes require
 | `keel update` | Refreshes managed blocks and templates; use `--dry-run` to preview. |
 | `keel doctor` | Validates `.keel/config.yaml`, managed `AGENTS.md` and `CLAUDE.md` markers, repository hook settings, `git`, and stale rules. |
 | `keel desktop` | Inspect, install, or remove a project-locked Claude Desktop MCP entry. Desktop Code shares Claude Code hooks. |
-| `keel hook` | `install`, `status`, `uninstall` and read-only `emit` for Claude, Codex, Antigravity, Gemini and Cursor. |
+| `keel hook` | Manage five hosts' reminders and six hosts' optional shell rewrites. OpenCode uses a plugin for Compact only. |
+| `keel compact init` / `keel rewrite` | [Set up shell integration](docs/compact-hooks.md) or preview a proposed command offline without executing it. |
 | `keel run` / `compact` | [Run literal arguments once or reduce stdin](docs/compact-engine.md). For configured gates use [`keel verify --compact`](docs/compact-verify.md). |
 | `keel output` / `gain` | [List and recover local outputs, or summarize measured characters](docs/compact-storage.md). Automatic aggregate reporting is on for trusted user-configured destinations. |
 | `keel rules` | `list`, `match [paths...] [--body] [--git \| --staged \| --base <ref>]`, `show <id>`, `add <id>`, `check [--stale \| --strict]`. |
@@ -133,9 +134,23 @@ Global flags include `-C, --root <PATH>` and `--json`. Repository writes require
 
 Start a new session with `keel context`. Gates can declare `env` and `os`; ignore `.keel/config.local.yaml` in Git and use it for machine-specific repo paths, jobs, and memory sources. Project memory includes sessions from sibling Git worktrees by default without rescanning their rules or tasks. Use `--no-worktrees` for this checkout only.
 
-For human-readable output in a capture host, use `keel run --compact -- cargo test --locked`. For a pipeline or exact output, use `keel run --full -- cargo test --locked`. Find saved IDs with `keel output list`, then `keel output show <id>` without rerunning. Compact saves eligible output locally as plain text by default, including secrets. Before sensitive commands, set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` to disable storage. Trusted user-configured servers automatically receive aggregate counters for registered projects, never original output. Set `KEEL_COMPACT_AUTO_SYNC=off` to opt out. `keel gain --sync` still sends just this project.
+## Compact in Keel 5.0.0
 
-Claude Code, Codex and Antigravity support [separate opt-in shell rewrites](docs/compact-hooks.md). Preview with `keel hook install --host codex --compact --dry-run`. Codex requires `PreToolUse` `allow` alongside the allowlisted `updatedInput`; Keel never answers `PermissionRequest`. Review hook trust and rules for the wrapped command. Do not stack automatic rewriters with RTK.
+```sh
+keel rewrite 'cd app && npm test'
+keel run --compact -- cargo test --locked
+keel compact init --dry-run
+keel compact init --host claude,codex --status
+keel output list
+```
+
+`keel rewrite` previews a shell change offline. `run --compact` runs a command once for a human-readable view. The default `compact` profile summarizes whole streams, including Git, search, build, test and CI output. For exact data use `keel run --full -- cargo test --locked`. On Windows, Keel runs recognized npm, pnpm, yarn and npx shims via Node and falls back to `cmd.exe` for other `.cmd` and `.bat` files.
+
+**Automatic rewriting is opt-in.** `keel compact init` detects global installations of Claude Code (Bash and PowerShell), Codex, Antigravity, OpenCode (V1 and V2 plugin), Cursor and Gemini CLI. Review the preview before omitting `--dry-run`. Select a subset with `--host claude,codex`. For a repository use `--local --host codex`. Check host permissions and [RTK migration](docs/compact-hooks.md#rtk-coexistence-and-rollback) before switching.
+
+Tune profiles and custom filters in [`~/.config/keel/compact.toml` or `.keel/compact.toml`](docs/compact-profiles.md). For a retained output, use `keel output show <id> --full` with a unique prefix of at least 8 lowercase hex characters. If Keel saves the transcript, truncation or failure can trigger a short ID hint on stderr. The shared LRU cache defaults to 256 MiB.
+
+**Privacy.** [Eligible output](docs/compact-storage.md) is stored locally as plain text, including secrets. Set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` before sensitive work. Registered projects automatically send aggregate counters to trusted user-configured services. `KEEL_COMPACT_AUTO_SYNC=off` disables scheduling. `keel gain --sync` sends this project's counters manually.
 
 ## Search while editing
 

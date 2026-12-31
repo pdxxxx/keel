@@ -8,9 +8,11 @@ cargo clippy --offline --locked --test compact_bench -- -D warnings
 rustfmt --edition 2024 --check --config skip_children=true tests/compact_bench.rs
 ```
 
-[The test](../tests/compact_bench.rs) generates all input locally. Each invocation uses a temporary marked repository and private home, disables automatic sync, and selects the profile and storage mode in the child process. The runner checks use a small fixture program compiled by `rustc` with the names `go`, `docker` and `rg`. It checks its arguments, records one invocation, writes separate streams and exits with code 43. The suite needs no services, installed hooks, real transcripts or installations of those three tools.
+[The test](https://github.com/pdxxxx/keel/blob/main/tests/compact_bench.rs) generates all input locally. Each invocation uses a temporary marked repository and private home, disables automatic sync, and selects the profile and storage mode in the child process. The runner checks use a small fixture program compiled by `rustc` with the names `go`, `docker` and `rg`. It checks its arguments, records one invocation, writes separate streams and exits with code 43. The suite needs no services, installed hooks, real transcripts or installations of those three tools.
 
 ## Fixed comparison
+
+The following matrix covers the legacy block profiles and passthrough. The default `compact` profile in Keel 5.0.0 uses [whole-output filters](./compact-engine.md). Measure it separately with `KEEL_COMPACT_PROFILE=compact` before drawing conclusions about its reduction or retention.
 
 The matrix prints one JSON line per explicit `KEEL_COMPACT_PROFILE` value. Select objects with `suite == "compact_bench"` and use `profile`, `totals` and `families`. To run just the matrix, including the fallback comparisons, use
 
@@ -40,11 +42,11 @@ For each family and the entire profile, calculate `reduction = 1 - sum(outputCha
 - `inputChars`, `outputChars`, `inputBytes` and `outputBytes` count both streams. Display includes all annotations, legends, whitespace and line endings. Every native fixture ends stdout with LF and checks stderr byte for byte.
 - `growthChars` and `growthBytes` sum positive increases case by case. Savings elsewhere cannot hide growth. `unchangedCases` counts exact copies. `reducedCases` requires both measures to shrink. `hits` counts those reductions that also pass display evidence checks. `evidenceFailures` counts cases that fail those checks, including any change under `full`.
 - The matrix requests full storage. `recoverable` counts cases with a listed original. Each is read once via `output show <id> --full`. `successfulRecoveries` requires identical original bytes. `deliveryChars` and `deliveryBytes` report the extra cost of those reads separately. Add them to display totals only when modeling a reader who retrieves every available original. They exclude metadata queries.
-- Read the test exit status too. A JSON row describes the display and recovery measurements. The suite also checks meter accuracy, profile defaults, native execution and selector behavior.
+- Read the test exit status too. A JSON row describes the display and recovery measurements. The suite also checks meter accuracy, invalid-profile fallback, native execution and selector behavior.
 
 ## Acceptance
 
-`safe`, `balanced`, `aggressive` and `full` share the corpus. An unknown profile must reproduce `safe`. An absent variable must reproduce `balanced`. Those duplicate comparisons stay outside the totals. The full profile must reproduce the input exactly. Balanced and aggressive must reduce the long path context and short-status fixtures. There is no minimum aggregate percentage.
+`safe`, `balanced`, `aggressive` and `full` share the corpus. An unknown profile must reproduce `safe`. The invalid-value comparison stays outside the totals. The full profile must reproduce the input exactly. Balanced and aggressive must reduce the long path context and short-status fixtures. There is no minimum aggregate percentage.
 
 The separate numbered-match test prints `suite == "numbered_matches"` rows for storage off and counts-only. Aggressive must reduce this input while preserving every location and the common text. In the matrix, distinct hits that share a prefix must expand back to the exact original from the displayed legend and rows.
 
@@ -68,7 +70,7 @@ The decoder receives only the displayed text. A same-path legend allows a row be
 
 ## Mixed Git patches and numbered search hits
 
-Run the [independent CLI checks](../tests/compact_followup.rs) with
+Run the [independent CLI checks](https://github.com/pdxxxx/keel/blob/main/tests/compact_followup.rs) with
 
 ```sh
 cargo test --offline --locked --test compact_followup -- --nocapture

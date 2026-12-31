@@ -1,29 +1,82 @@
 # Compact display profiles
 
-Set `KEEL_COMPACT_PROFILE` in the environment that starts Keel. Keel reads it once per process. The same selection applies to `keel compact --format …` and eligible human output from `keel run`, including `run --compact`. Start a fresh process to change profiles.
+Keel 5.0.0 defaults to `compact` for eligible `keel run` output and `keel compact --format …`. The `run --compact` switch permits captured output and generic filtering. It does **not** override the selected profile.
 
-| Value | Human display |
+| Profile | Human display |
 | --- | --- |
-| `safe` | Keep individual test results, build progress, patch text and log timestamps. Shorten repeated search paths, short status directories, recognized source or package prefixes, and identical ordinary log blocks with an exact count. |
-| `balanced` | Default when unset. Use routine progress and test summaries, share paths across search windows, factor exact bodies or indentation, and shorten Git framing. |
-| `aggressive` | Also try inclusive spans of consecutive identical search records and longer shared text prefixes. Use the stronger rendering only when it saves both bytes and characters. |
-| `full` | Copy human stdin literally and let a native child inherit its handles. These bypasses produce no Compact measurement or transcript. |
+| `compact` | High compression. Filter each eligible stream as a whole up to 8 MiB, then fall back to `balanced` blocks for larger streams. Can omit lines, clip text and cluster similar errors. |
+| `safe` | Keep individual test results, build progress, patches and timestamps. Use exact repetition counts and reversible abbreviations for recognized paths and prefixes. |
+| `balanced` | Use the 4.13 block formatter with progress and test summaries, shared paths, repeated text references and shorter Git framing. |
+| `aggressive` | Extend `balanced` with inclusive spans of identical search hits and longer shared prefixes when they save both bytes and characters. |
+| `full` | Copy stdin unchanged and let a child inherit its streams. These bypasses produce no measurement or transcript. |
 
-Values are case sensitive. An empty, unrecognized or undecodable value selects `safe`.
+The 4.13 profiles retain reversible Git and search conventions described below. Routine progress summaries in `balanced` and `aggressive` can omit individual lines. Explicit JSON summaries can also lose detail. For exact bytes use `full` or `keel run --full -- …`.
+
+## Configuration
+
+Keel starts with the first readable, valid user file in this order.
+
+1. The file named by `KEEL_COMPACT_CONFIG`, if set.
+2. `~/.config/keel/compact.toml`.
+3. On Windows, `%APPDATA%\keel\compact.toml`.
+
+In a marked project, `.keel/compact.toml` then overrides the keys it supplies. Lists are replaced in full. A malformed layer or an unknown profile in a file is skipped. No files are required. These are the built-in defaults.
+
+```toml
+profile = "compact"
+footer = true
+max_cache_mb = 256
+max_rg_per_file = 6
+max_rg_total = 45
+max_diff_lines = 120
+max_diff_context = 1
+max_log_entries = 25
+max_fs_entries = 60
+max_generic_lines = 60
+max_line_chars = 200
+passthrough_commands = []
+custom_filters = []
+```
+
+`KEEL_COMPACT_PROFILE` overrides the file. Names are case sensitive. An empty, unknown or undecodable environment value selects `safe`. `KEEL_COMPACT_MAX_CACHE_MB` overrides the [cache budget](./compact-storage.md#what-is-stored). `footer = false` hides the short recovery hint for the `compact` profile.
 
 ```sh
 KEEL_COMPACT_PROFILE=aggressive keel run --compact -- rg -n handler src
 KEEL_COMPACT_PROFILE=safe keel compact --format git-status < status.txt
 ```
 
-In PowerShell, set the process variable before starting Keel.
+In PowerShell, set the variable in the process that starts Keel.
 
 ```powershell
 $env:KEEL_COMPACT_PROFILE = 'balanced'
-keel run --compact -- git diff
+keel run --compact -- git --no-pager diff
 ```
 
+### Custom filters
+
+For a project-specific view, put the following in `.keel/compact.toml`. If starting from the defaults above, replace `passthrough_commands` and remove `custom_filters = []` before adding the array of tables.
+
+```toml
+passthrough_commands = ["my-export"]
+
+[[custom_filters]]
+name = "workspace checks"
+match_command = '^npm run check($| )'
+strip_lines = ['^DEBUG ']
+keep_lines = ['^(step |result |DEBUG )']
+max_lines = 12
+head_lines = 8
+tail_lines = 4
+max_line_chars = 160
+```
+
+For `keel run --compact -- npm run check`, the first matching command regex takes precedence over built-in filters. Keel matches the original argv joined with spaces, without shell quoting. Stdin has no command hint. The example keeps ordinary `step` and `result` lines and drops `DEBUG` even though it matches both lists. A nonempty `keep_lines` restricts ordinary rows to matches. Recognized critical and proof lines bypass those exclusions and can exceed the window. A bad command pattern is skipped. Invalid line patterns leave the display unchanged.
+
+`passthrough_commands` excludes executable names from [automatic rewriting](./compact-hooks.md#what-is-rewritten), ignoring case, directory and common Windows executable suffixes. For a manually wrapped command, the whole-output filter compares each entry with the exact, case-sensitive command hint or a space-delimited prefix. This setting does not disable recording.
+
 ## Reading search results
+
+These legends apply to the 4.13 block formatter. The default whole-output view can omit hits.
 
 The original first hit identifies the file. Under `[rg :N: -N- = same path]`, restore the current path immediately before a leading `:N:` match or `-N-` context row. A literal `--` separates windows. Balanced and aggressive can carry that path across a separator. A new path or diagnostic requires a fresh full path. Bare numbered records have no implied filename.
 
@@ -49,6 +102,6 @@ Keel compares complete renderings including markers. Ambiguous paths, conflictin
 
 ## Precedence and storage
 
-`run --full` and global `--json` on `run` force inheritance. Machine formats and existing terminal and command checks take precedence. `compact --format json` explicitly asks for a JSON summary in every profile. Verification uses its own gate status, output modes and limits. `verify --full` retains the configured tail and `--failures-only` still filters successful gates.
+`run --full` and global `--json` on `run` force inheritance. Command, terminal and machine-data checks still apply. [Verification](./compact-verify.md) uses a separate bounded streaming reducer. It maps `compact` to `balanced` for that path. `verify --full` keeps the configured tail limit.
 
-Keel displays blocks before it can finish saving an original. The new search and Git legends work directly from the display with storage off, counts only, or a failed save. Counts include markers and unchanged measured runs. Storage and privacy settings are independent of the display profile. [Engine details](./compact-engine.md) · [Local storage](./compact-storage.md) · [Verification](./compact-verify.md)
+[Local storage](./compact-storage.md) is separate from display. The search and Git legends can be read with storage off, with counts only or after a failed save. Only a retained transcript can restore content that the display omitted. See the [engine guide](./compact-engine.md) for stream limits.

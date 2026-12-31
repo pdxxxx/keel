@@ -3,7 +3,7 @@
 全局选项（适用于所有命令）：
 
 - `-C, --root <PATH>`：指定目标仓库或其内部任意子目录
-- `--json`：报告以 JSON 输出；`run` 透传原始流，`compact` 仍是标准输入过滤器
+- `--json`：报告以 JSON 输出；`run` 透传原始流，`compact --format` 仍是标准输入过滤器
 
 ## `keel init`
 
@@ -50,6 +50,9 @@ keel doctor
 ## Compact 命令
 
 ```sh
+keel compact init --dry-run
+keel compact init --local --host codex --status
+keel rewrite 'cd app && npm test'
 keel run --compact -- cargo test --locked
 keel run --full -- cargo test --locked
 keel compact --format cargo-test < tests.log
@@ -58,9 +61,9 @@ keel output show <id> --lines 1:20
 keel gain --project --daily --json
 ```
 
-[`run`](../../compact-engine.md) 在当前目录按原参数执行一次，默认透传重定向输出。宿主捕获文本供人阅读时可显式加 `--compact`，管道请用 `--full`。`compact` 不执行命令。在有标记的仓库里，`output list` 按保存顺序倒序列出元数据，JSON 为不含路径的数组。`show --full` 读取已保存的完整输出，不重跑。
+[`run`](../../compact-engine.md) 在当前目录执行一次命令，默认透传重定向输出。用 `--compact` 压缩捕获的文本，管道用 `--full`。Windows 支持 `.cmd` 和 `.bat`。`compact --format` 读取标准输入，`keel rewrite` 只离线预览改写。5.0.0 默认档位是 `compact`，可在 [`compact.toml`](../../compact-profiles.md) 中调整。`output list` 按时间倒序列出已存原文的元数据，JSON 为不含路径的数组。`output show <id> --full` 接受至少 8 位小写十六进制的唯一前缀，读取已存原文，无需重跑。
 
-[本地缓存](../../compact-storage.md)默认明文保存符合条件的完整输出，包含其中的敏感信息。文件沿用操作系统默认权限，大日志可能占满磁盘。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。用户已配置可信服务端时，默认在后台合并上报已注册项目的聚合计数，不发送输出原文。用 `KEEL_COMPACT_AUTO_SYNC=off` 关闭自动上报，或在用户配置的 `context` 下设置 `compactAutoSync: false`。`keel gain --sync` 立即上报当前项目，加 `--dry-run` 只预览。
+[本地缓存](../../compact-storage.md)默认明文保存符合条件的完整输出，包含其中的敏感信息。文件沿用操作系统默认权限，LRU 原文缓存默认上限为 256 MiB。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。用户已配置可信服务端时，默认在后台合并上报已注册项目的聚合计数，不发送输出原文。用 `KEEL_COMPACT_AUTO_SYNC=off` 关闭自动上报，或在用户配置的 `context` 下设置 `compactAutoSync: false`。`keel gain --sync` 立即上报当前项目，加 `--dry-run` 只预览。
 
 ## Claude Desktop
 
@@ -81,7 +84,7 @@ keel desktop uninstall --global --dry-run
 keel hook install --host claude-desktop-code --compact --with-reminder --global --powershell --dry-run
 ```
 
-`--powershell` 只在显式安装时将 PowerShell 加入 Bash 匹配范围。省略时保留已有选择。改回只用 Bash，先卸载该 Compact 注册，再不带 `--powershell` 重新安装。权限规则、沙箱和不支持的输入仍可能使改写不生效。
+5.0.0 默认匹配 Bash 和 PowerShell。`--powershell` 为兼容旧命令而保留，仅能与单个 Claude 宿主的 `hook install --compact` 一起使用。省略它也会注册两种工具。
 
 完全退出并重新打开 Claude Desktop。在新对话中仅要求调用 `keel_context` 并核实实际返回的项目。配置文件、扩展清单或进程内自检都不能代替真实调用。[详细说明](../../claude-desktop.md)。
 
@@ -98,26 +101,13 @@ keel hook install --global --host codex,claude,antigravity --compact --with-remi
 安装前统一预检，之后按序写入，不改变信任、沙箱或权限策略。Antigravity 在新会话开始时注入提醒，
 仅改写 `run_command` 的命令参数；非交互环境可能因无法确认而拒绝执行。
 
-下方注册的是提醒。用 `keel hook install --host codex --compact --dry-run` 预览[命令改写](../../compact-hooks.md)，也可以把 `codex` 换成 `claude` 或 `antigravity`。去掉 `--dry-run` 才会安装。查询或卸载用 `status` 或 `uninstall`，保留相同的 `--host` 和 `--compact`。Codex 仅在命中白名单时收到配对的 `PreToolUse` `allow` 和新输入，Keel 不处理 `PermissionRequest`。请检查宿主信任和包装命令权限，不要与 RTK 自动改写叠加。
+[命令改写](../../compact-hooks.md)可用 `keel compact init` 启用。默认检测用户范围的 Claude Code、Codex、Antigravity、OpenCode、Cursor 和 Gemini CLI。`--local` 默认选择项目内的六种宿主。用 `--host claude,codex` 限定范围，`--dry-run` 预览，`--status` 查看，`--uninstall` 卸载。切换 RTK 前请检查冲突，仅显式加 `--replace-rtk` 才会先备份再替换选中的 JSON 注册项。
 
-三者均支持带参数的单条开发命令，例如 `rg -n -C2 --type rust "pub fn" src`、`git -C crates/api status -sb`、`uv run --no-sync pytest -q`、`node --test --test-concurrency=2` 和 `ctest --test-dir build --output-on-failure`。搜索词、过滤条件或带空格的相对路径可整体加引号；Windows 支持 `.\src\compact` 这类路径。不会自动包装 Windows 的 `.cmd`、`.ps1` 启动脚本、管道、重定向或机器输出。仅在可信项目中开启。
+也可用 `keel hook install --host codex --compact --dry-run` 预览仓库级改写。去掉 `--dry-run` 才会写入。`keel hook` 默认操作项目配置，`--global` 改用用户配置。OpenCode 使用托管插件，仅支持 Compact。Claude Code 和 Codex 只在 `PreToolUse` 改写时同时返回 `allow` 和对应的 `updatedInput`，不处理 `PermissionRequest`。请核对宿主权限。
 
-**常见运维和 CI 查询**也能使用这三个宿主的自动压缩。按子命令及参数匹配，不按工具名整体放行。[完整示例与边界](../../compact-hooks.md#operations-and-ci)。
+改写按黑名单跳过交互式命令、持续追踪、机器输出等形式。运行时另行识别[运维与 CI 命令](../../compact-hooks.md#operations-and-ci)，如 `docker compose ps`、`kubectl get pods -A` 和 `gh run list --limit 10`。识别为运维表格或日志的命令默认只记录统计。其他命令仍可能进入通用过滤器并保存原文。
 
-| 场景 | 支持的示例 |
-| --- | --- |
-| 容器 | `docker compose ps`、`docker stats --no-stream`、`podman logs --tail 100 api` |
-| 集群 | `kubectl get pods -A -o wide`、`kubectl top nodes`、`kubectl logs deployment/api --tail=100`、`helm list -A` |
-| 服务与日志 | `systemctl --no-pager status api.service`、`journalctl -u api -n 80 --no-pager`、`tail -n 100 app.log` |
-| 主机资源 | `df -h /`、`du -sh build`、`free -h`、`tasklist /svc` |
-| 流水线 | `gh run list --limit 10`、`gh pr checks 42`、`glab ci list`、`aws codebuild list-builds --output table --no-cli-pager` |
-| 基础设施 | `terraform validate`、`tofu fmt -check`、`ansible-playbook --syntax-check site.yml`、`shellcheck scripts/build.sh` |
-
-表格保留每行，缩短列间空白；连续重复的普通日志保留首尾和省略数量。容器日志、`kubectl logs`、`journalctl`、`head` 和 `tail` 要求明确指定 1–10,000 行。持续追踪、部署、删除、重启、凭据读取及 JSON/YAML 输出不自动改写，不等于禁止宿主执行。
-
-匹配到的运维命令和清单表格默认只记统计，不生成原文恢复 ID。显式设置 `KEEL_COMPACT_STORAGE=full` 才会明文保留原文，`off` 禁用记录。屏幕和 Agent 仍能看到输出，请勿把含有敏感信息的日志交给 Agent。
-
-`init` 与 `update` 都不会安装 Hook。可先运行 `keel hook install --target codex --dry-run --json` 预览，去掉 `--dry-run` 才会写入。宿主需要能通过 PATH 找到 `keel`。
+下方命令管理提醒。`init` 与 `update` 都不会安装 Hook。可先运行 `keel hook install --target codex --dry-run --json` 预览，去掉 `--dry-run` 才会写入。宿主需要能通过 PATH 找到 `keel`。
 
 ```sh
 keel hook install --target <host|all> [--global] [--dry-run]
@@ -136,7 +126,7 @@ keel hook emit --host <host>
 
 在 Codex 中打开 `/hooks`，核对并信任这条命令。`keel hook status` 只检查注册状态。返回的 `hookSpecificOutput.hookEventName` 为 `UserPromptSubmit`，供宿主把提醒加入当前轮次。参见 [Codex Hook 文档](https://developers.openai.com/codex/hooks/)。
 
-默认相对于有仓库标记的根目录操作。只有加上 `--global` 才会改用用户主目录。安装和卸载拒绝符号链接，保留其他配置和 Hook，JSON 排版可能变化。`all` 表示全部五家。`status` 默认检查全部，返回文件、命令及生效粒度。Cursor 和 Antigravity 只在会话开始时注入，其他三家每轮生效。
+默认相对于有仓库标记的根目录操作。只有加上 `--global` 才会改用用户主目录。安装和卸载拒绝符号链接，保留其他配置和 Hook，JSON 排版可能变化。提醒模式的 `all` 表示全部五家。`status` 默认检查全部，返回文件、命令及生效粒度。Cursor 和 Antigravity 只在会话开始时注入，其他三家每轮生效。
 
 宿主直接调用 `emit`，无需额外脚本。它优先使用标准输入中非空的 `cwd`，其次取 `workspace_roots` 中第一个非空路径（Cursor）或 `workspacePaths`（Antigravity），最后回退到工作目录。它只补充上下文，不拦截工具。即使输入损坏或 Git 出错也以 0 退出。没有 `.keel/config.yaml` 时跳过任务与 Git 检查。
 

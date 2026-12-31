@@ -3,7 +3,7 @@
 Global flags available on every command:
 
 - `-C, --root <PATH>` — target repository or any directory inside it
-- `--json` — print machine-readable reports; `run` inherits streams and `compact` remains a stdin filter
+- `--json` — print machine-readable reports; `run` inherits streams and `compact --format` remains a stdin filter
 
 ## `keel init`
 
@@ -50,6 +50,9 @@ The current repository stays the base. Use repeated `--repo <name|path>` to add 
 ## Compact commands
 
 ```sh
+keel compact init --dry-run
+keel compact init --local --host codex --status
+keel rewrite 'cd app && npm test'
 keel run --compact -- cargo test --locked
 keel run --full -- cargo test --locked
 keel compact --format cargo-test < tests.log
@@ -58,9 +61,9 @@ keel output show <id> --lines 1:20
 keel gain --project --daily --json
 ```
 
-[Run](../compact-engine.md) passes literal arguments once in the current directory. Bare `run` inherits redirected streams. Use `--compact` for captured human-readable text, not pipelines, and `--full` to bypass filtering. `compact` never executes a command. In a marked repository, `output list` returns only retained metadata (a path-free JSON array), newest first. `show --full` reads the saved transcript, not a replay.
+[`run`](../compact-engine.md) runs once in the current directory and inherits redirected streams by default. Use `--compact` for captured human-readable text and `--full` for pipelines. Windows supports `.cmd` and `.bat`. `compact --format` reads stdin. `keel rewrite` previews a change offline. The default 5.0.0 profile is `compact`, configurable in [`compact.toml`](../compact-profiles.md). `output list` returns retained metadata as a path-free JSON array with `--json`, newest first. `output show <id> --full` reads the saved transcript using a unique prefix of at least 8 lowercase hex characters.
 
-The [local cache](../compact-storage.md) saves complete eligible output as plain text by default, including secrets. Files use ordinary OS permissions. Large logs can fill the disk. Set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` to disable storage before sensitive work. For a trusted user-configured endpoint, registered projects automatically report aggregate counts (not transcripts) in the background. Disable it with `KEEL_COMPACT_AUTO_SYNC=off`. Use `keel gain --sync` for an immediate single-project upload, or add `--dry-run` to preview without sending.
+The [local cache](../compact-storage.md) saves complete eligible output as plain text by default, including secrets. Files use ordinary OS permissions. The LRU transcript budget defaults to 256 MiB. Set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` to disable storage before sensitive work. For a trusted user-configured endpoint, registered projects automatically report aggregate counts (not transcripts) in the background. Disable it with `KEEL_COMPACT_AUTO_SYNC=off`. Use `keel gain --sync` for an immediate single-project upload, or add `--dry-run` to preview without sending.
 
 ## Claude Desktop
 
@@ -85,11 +88,13 @@ keel hook install --global --host codex,claude,antigravity --compact --with-remi
 Remove `--dry-run` to apply. A registered hook or saved trust record is not proof
 that a running host accepts the rewritten command. See [host diagnostics](../compact-hooks.md#check-and-repair-several-hosts).
 
-The registrations below are reminders. Separately, preview a [shell rewrite](../compact-hooks.md) with `keel hook install --host codex --compact --dry-run` or substitute `claude` or `antigravity`. Remove `--dry-run` to opt in. Use `status` or `uninstall` with the same host and `--compact`. For Codex, review hook trust and the wrapped command's rules: Keel pairs `PreToolUse` `allow` with an allowlisted input change only, never `PermissionRequest`. Do not stack rewrites with RTK.
+For [shell rewriting](../compact-hooks.md), `keel compact init` detects user installations of Claude Code, Codex, Antigravity, OpenCode, Cursor and Gemini CLI. `--local` defaults to all six project targets. Use `--host claude,codex` to narrow the selection, `--dry-run` to preview, `--status` to inspect and `--uninstall` to remove. Check RTK conflicts first. Only explicit `--replace-rtk` backs up and replaces competing JSON registrations.
 
-All three can also compact [operations and CI](../compact-hooks.md#operations-and-ci) such as `docker compose ps`, `kubectl get pods -A`, `journalctl -u api -n 50 --no-pager` and `gh run list --limit 10`. Only recognized finite requests are rewritten. These views default to counts without saved output.
+Alternatively, preview project settings with `keel hook install --host codex --compact --dry-run`. Omit `--dry-run` to install. `keel hook` defaults to project settings and accepts `--global` for user settings. OpenCode uses a plugin for Compact only. Claude Code and Codex pair `PreToolUse` `allow` with an exact `updatedInput` rewrite only. Keel never answers `PermissionRequest`. Review host permissions.
 
-`init` and `update` leave host settings alone. Preview a reminder with `keel hook install --target codex --dry-run --json`. Remove `--dry-run` to register it. The host needs `keel` on its PATH.
+A blacklist skips recognized interactive, streaming and machine-output forms. The runner separately classifies [operations and CI](../compact-hooks.md#operations-and-ci) queries such as `docker compose ps`, `kubectl get pods -A` and `gh run list --limit 10`. Recognized operations tables and logs default to counts only. Other commands can take the generic path and save plaintext.
+
+The commands below manage reminders. `init` and `update` leave host settings alone. Preview a reminder with `keel hook install --target codex --dry-run --json`. Remove `--dry-run` to register it. The host needs `keel` on its PATH.
 
 ```sh
 keel hook install --target <host|all> [--global] [--dry-run]
@@ -108,7 +113,7 @@ keel hook emit --host <host>
 
 For Codex, open `/hooks` to review and trust the exact command. `keel hook status` checks registration only. The Codex response includes `hookSpecificOutput.hookEventName` set to `UserPromptSubmit` so the host can attach the reminder to the turn. See the [Codex hooks reference](https://developers.openai.com/codex/hooks/).
 
-Paths are relative to a marked repository unless you pass `--global` to select your home directory. Install and uninstall refuse symbolic links and preserve other settings and hooks, although JSON formatting can change. `all` selects all five hosts. Status defaults to all and reports the file, command and granularity. Cursor and Antigravity receive context only at session start. The other three run per prompt.
+Paths are relative to a marked repository unless you pass `--global` to select your home directory. Install and uninstall refuse symbolic links and preserve other settings and hooks, although JSON formatting can change. For reminders, `all` selects all five hosts. Status defaults to all and reports the file, command and granularity. Cursor and Antigravity receive context only at session start. The other three run per prompt.
 
 The host invokes `emit` directly, without scripts. It uses a nonempty `cwd` from stdin, then the first nonempty path in `workspace_roots` (Cursor) or `workspacePaths` (Antigravity), then the working directory. It always exits 0, including on malformed input or Git failure. It never intercepts tools. Without `.keel/config.yaml` it skips task and Git reads.
 
