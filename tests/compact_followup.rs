@@ -668,7 +668,7 @@ fn profiles_and_machine_streams_keep_their_public_behavior() {
         assert!(safe == input);
         assert!(render(format, &input, Some("unknown")) == safe);
         assert!(render(format, &input, Some("full")) == input);
-        assert!(render(format, &input, None) == render(format, &input, Some("balanced")));
+        assert!(render(format, &input, None) == render(format, &input, Some("compact")));
         for machine in [json!({"data":input}).to_string(), input.replace('\n', "\0")] {
             for profile in ["balanced", "aggressive"] {
                 let project = Project::new();

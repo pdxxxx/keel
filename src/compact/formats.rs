@@ -535,8 +535,7 @@ impl Family {
         }
     }
 
-    pub(super) fn structured(self, raw: &str) -> Option<String> {
-        let profile = Profile::current();
+    pub(super) fn structured(self, raw: &str, profile: Profile) -> Option<String> {
         if self == Self::Json {
             return summarize_json(raw);
         }
@@ -544,7 +543,7 @@ impl Family {
             return None;
         }
         match self {
-            Self::Rg => rg::group_matches(raw),
+            Self::Rg => rg::group_with_profile(raw, profile),
             Self::GitStatus | Self::GitDiff | Self::GitLog => git::display(self, raw, profile),
             Self::Log | Self::Developer | Self::OpsLog if profile == Profile::Safe => {
                 super::operations::exact_repeats(raw)

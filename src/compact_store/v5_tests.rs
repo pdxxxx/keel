@@ -5,7 +5,7 @@ fn budget_defaults_to_256_mib_and_accepts_zero() {
     const TEST: &str = "compact_store::v5_tests::budget_defaults_to_256_mib_and_accepts_zero";
     if env::var("KEEL_COMPACT_FIXTURE").as_deref() == Ok(TEST) {
         let expected = env::var("KEEL_TEST_BYTES").unwrap().parse::<u64>().unwrap();
-        assert_eq!(ledger::cache_budget(), expected);
+        assert_eq!(ledger::cache_budget(None), expected);
         return;
     }
     for (mb, expected) in [

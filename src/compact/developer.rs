@@ -727,6 +727,7 @@ pub(super) fn shell_family(command: &str) -> Option<Family> {
     family(&words(command)?)
 }
 
+#[cfg(test)]
 pub(crate) fn codex_command(command: &str) -> bool {
     shell_family(command).is_some()
 }

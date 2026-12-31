@@ -4,7 +4,10 @@ pub(crate) mod init;
 pub(super) mod opencode;
 
 use super::{Host, Mode, Registration, Target, strict};
-use crate::paths;
+use crate::{
+    compact::{RewriteOutcome, config::CompactConfig},
+    paths,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -68,6 +71,7 @@ struct Conflicts {
     disabled: bool,
     compact_scope: Option<&'static str>,
     deny: Vec<String>,
+    extra_passthrough: Vec<String>,
 }
 
 pub(super) fn user_file(host: Host, home: &Path) -> Result<(PathBuf, &'static str)> {
@@ -331,45 +335,22 @@ pub(super) fn preflight(
     Ok(conflicts.rtk)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum RewriteResult {
-    Rewritten(String),
-    Passthrough,
-    Denied,
-}
-
-fn rewrite_shell_command(command: &str, deny_patterns: &[String]) -> RewriteResult {
-    // WAVE2_WIRE: delegate to crate::compact::rewrite_command
-    // The existing finite argv parser excludes wrappers, mutation, interactive
-    // forms, shell syntax, redirects, and machine-readable output.
-    if !crate::compact::codex_command(command) {
-        return RewriteResult::Passthrough;
-    }
-    let wrapped = format!("keel run --compact -- {command}");
-    for rule in deny_patterns {
-        // Claude supports both legacy "git:*" and "git *" word boundaries.
-        let pattern = rule.strip_suffix(":*").or_else(|| rule.strip_suffix(" *"));
-        let glob = regex::escape(&pattern.unwrap_or(rule).to_lowercase()).replace(r"\*", ".*");
-        let suffix = if pattern.is_some() { "(?: .*)?" } else { "" };
-        let regex = regex::RegexBuilder::new(&format!("^{glob}{suffix}$"))
-            .size_limit(64 * 1024)
-            .build();
-        if regex.map_or(true, |pattern| {
-            [command, &wrapped].iter().any(|value| {
-                let value = value.to_lowercase();
-                pattern.is_match(&value) || pattern.is_match(&value.replace(['\'', '"'], ""))
-            })
-        }) {
-            return RewriteResult::Denied;
-        }
-    }
-    RewriteResult::Rewritten(wrapped)
+fn rewrite_shell_command(
+    command: &str,
+    deny_patterns: &[String],
+    extra_passthrough: &[String],
+) -> RewriteOutcome {
+    crate::compact::rewrite_command(command, deny_patterns, extra_passthrough)
 }
 
 fn rewritten(command: &str, conflicts: &Conflicts, tool: &str) -> Option<String> {
-    match rewrite_shell_command(command, &conflicts.patterns(tool)) {
-        RewriteResult::Rewritten(command) => Some(command),
-        RewriteResult::Denied | RewriteResult::Passthrough => None,
+    match rewrite_shell_command(
+        command,
+        &conflicts.patterns(tool),
+        &conflicts.extra_passthrough,
+    ) {
+        RewriteOutcome::Rewritten(command) => Some(command),
+        RewriteOutcome::Denied | RewriteOutcome::Passthrough => None,
     }
 }
 
@@ -458,7 +439,9 @@ fn proposal(host: Host) -> Option<Vec<u8>> {
     } else {
         &root.path
     };
-    let settings = conflicts(host, settings_root, None).ok()?;
+    let mut settings = conflicts(host, settings_root, None).ok()?;
+    settings.extra_passthrough =
+        CompactConfig::load((!root.fallback).then_some(settings_root)).passthrough_commands;
     if matches!(host, Host::Codex | Host::Antigravity)
         && (settings.compact_scope.is_none()
             || (root.fallback && settings.compact_scope == Some("project")))
@@ -630,13 +613,13 @@ mod tests {
             for command in [
                 "rm -rf .",
                 "git reset --hard",
-                "git push",
+                "git push --force",
                 "keel run --compact -- git status",
                 "rtk git status",
                 "git add -p",
                 "git status > out",
                 "git status | cat",
-                "git status && echo x",
+                "git status && git reset --hard",
             ] {
                 assert!(
                     response(host, &request("Bash", command), &Conflicts::default()).is_none(),
@@ -651,16 +634,16 @@ mod tests {
             assert!(response(host, &payload, &Conflicts::default()).is_none());
         }
         assert_eq!(
-            rewrite_shell_command("git status", &["git *".into()]),
-            RewriteResult::Denied
+            rewrite_shell_command("git status", &["git *".into()], &[]),
+            RewriteOutcome::Denied
         );
         assert_eq!(
-            rewrite_shell_command("git diff", &["keel:*".into()]),
-            RewriteResult::Denied
+            rewrite_shell_command("git diff", &["keel:*".into()], &[]),
+            RewriteOutcome::Denied
         );
         assert_eq!(
-            rewrite_shell_command("git status", &["*".into()]),
-            RewriteResult::Denied
+            rewrite_shell_command("git status", &["*".into()], &[]),
+            RewriteOutcome::Denied
         );
     }
 

@@ -90,7 +90,7 @@ pub(crate) fn record(
     // Discard oversized stages before fsync and publication. The aggregate
     // run is still recorded, without evicting other recoverable captures.
     let payload = retained
-        .filter(|text| mode == Storage::Output && text.fits_budget())
+        .filter(|text| mode == Storage::Output && text.fits_budget(ledger.budget()))
         .and_then(|text| text.publish(locked.as_ref()?).ok());
     let (destination, automatic) = context_client::usage::binding(&project.root);
     let run = Run {

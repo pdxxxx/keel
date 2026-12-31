@@ -68,10 +68,6 @@ fn read(path: &Path) -> Option<toml::Table> {
 impl CompactConfig {
     /// An explicit file replaces the user file. Project keys overlay only
     /// those settings they specify, replacing lists as a unit.
-    #[allow(
-        dead_code,
-        reason = "configuration entry point for the runner integration"
-    )]
     pub fn load(root: Option<&Path>) -> Self {
         let paths = [
             env::var_os("KEEL_COMPACT_CONFIG").map(PathBuf::from),
@@ -93,12 +89,12 @@ impl CompactConfig {
     }
 
     pub fn effective_profile(&self) -> Profile {
-        env::var("KEEL_COMPACT_PROFILE")
-            .ok()
-            .as_deref()
-            .or(self.profile.as_deref())
-            .and_then(|p| p.parse().ok())
-            .unwrap_or_default()
+        Profile::from_env().unwrap_or_else(|| {
+            self.profile
+                .as_deref()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or_default()
+        })
     }
 }
 

@@ -89,7 +89,6 @@ impl Output {
     }
 }
 
-#[allow(dead_code, reason = "whole-output API for the runner integration")]
 pub fn compress(
     family: Family,
     command_hint: Option<&str>,

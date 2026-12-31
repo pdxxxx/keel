@@ -14,12 +14,21 @@ pub(super) fn rewrite(host: Host, payload: &Value, conflicts: &Conflicts) -> Opt
         .get("hook_event_name")
         .or_else(|| payload.get("hookEventName"));
     match host {
-        Host::Cursor if event.is_none_or(|name| name == CURSOR_EVENT) => {
-            let original = payload
-                .get("command")
-                .unwrap_or(&input["command"])
-                .as_str()?;
-            let command = rewritten(original, conflicts, "Shell")?;
+        Host::Cursor => {
+            let tool = match event {
+                Some(name) if name == "preToolUse" => match payload["tool_name"].as_str()? {
+                    tool @ ("Shell" | "Bash") => tool,
+                    _ => return None,
+                },
+                Some(name) if name != CURSOR_EVENT => return None,
+                _ => "Shell",
+            };
+            let flat = payload.get("command");
+            let nested = input.get("command");
+            if flat.is_some() && nested.is_some() && flat != nested {
+                return None;
+            }
+            let command = rewritten(nested.or(flat)?.as_str()?, conflicts, tool)?;
             Some(json!({"permission":"allow","updated_input":{"command":command}}))
         }
         Host::Gemini if event.is_none_or(|name| name == GEMINI_EVENT) => {
@@ -114,6 +123,27 @@ mod tests {
         for payload in [
             json!({"command":"rm -rf /"}),
             json!({"command":"git status","hook_event_name":"beforeMCPExecution"}),
+        ] {
+            assert!(rewrite(Host::Cursor, &payload, &settings).is_none());
+        }
+    }
+
+    #[test]
+    fn cursor_pre_tool_use_requires_an_unambiguous_shell_command() {
+        let settings = Conflicts::default();
+        for payload in [
+            json!({"hook_event_name":"preToolUse","tool_name":"Shell","tool_input":{"command":"git status"}}),
+            json!({"hookEventName":"preToolUse","tool_name":"Bash","command":"git status"}),
+        ] {
+            assert_eq!(
+                rewrite(Host::Cursor, &payload, &settings).unwrap()["updated_input"]["command"],
+                "keel run --compact -- git status"
+            );
+        }
+        for payload in [
+            json!({"hook_event_name":"preToolUse","tool_name":"Read","command":"git status"}),
+            json!({"hook_event_name":"preToolUse","command":"git status"}),
+            json!({"hook_event_name":"preToolUse","tool_name":"Bash","command":"git status","tool_input":{"command":"git diff"}}),
         ] {
             assert!(rewrite(Host::Cursor, &payload, &settings).is_none());
         }

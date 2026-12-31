@@ -121,8 +121,8 @@ pub(crate) struct Transcript {
 }
 
 impl Transcript {
-    pub(super) fn fits_budget(&self) -> bool {
-        self.payload.bytes <= super::ledger::cache_budget()
+    pub(super) fn fits_budget(&self, budget: u64) -> bool {
+        self.payload.bytes <= budget
     }
 
     pub(super) fn publish(self, store: &Locked) -> Result<(String, Payload)> {

@@ -1,5 +1,6 @@
 use crate::{
     ablate,
+    compact::{self, RewriteOutcome, config::CompactConfig},
     config::Jobs,
     context, context_client, doctor, git, hook, init, linked, mcp, mem, migrate, paths, rules,
     snapshot::{self, Operation},
@@ -10,7 +11,7 @@ use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
 use std::{
     env,
-    io::{self, BufReader, BufWriter, IsTerminal, Write},
+    io::{self, BufReader, BufWriter, IsTerminal, Read, Write},
     path::PathBuf,
 };
 
@@ -62,13 +63,31 @@ enum Action {
         #[arg(last = true, required = true, num_args = 1.., value_name = "COMMAND")]
         argv: Vec<std::ffi::OsString>,
     },
-    #[command(about = "Reduce stdin as text without executing anything", after_help = COMPACT_STORAGE_HELP)]
-    Compact {
+    #[command(about = "Propose a shell rewrite offline without executing it")]
+    Rewrite {
         #[arg(
             long,
+            conflicts_with = "command",
+            help = "Read up to 64 KiB from stdin"
+        )]
+        stdin: bool,
+        #[arg(
+            trailing_var_arg = true,
+            required_unless_present = "stdin",
+            value_name = "COMMAND"
+        )]
+        command: Vec<String>,
+    },
+    #[command(about = "Reduce stdin or configure Compact hooks", after_help = COMPACT_STORAGE_HELP, subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
+    Compact {
+        #[command(subcommand)]
+        command: Option<Compact>,
+        #[arg(
+            long,
+            required = true,
             help = "cargo-test, cargo-build, git-status, git-diff, git-log, pytest, node-test, rg, json, log or generic"
         )]
-        format: String,
+        format: Option<String>,
     },
     #[command(about = "Initialize Keel without replacing user configuration")]
     Init {
@@ -397,6 +416,31 @@ enum Rules {
         strict: bool,
     },
 }
+#[derive(Subcommand)]
+enum Compact {
+    /// Install or manage Compact hooks for detected hosts
+    Init {
+        #[arg(long, conflicts_with = "local", help = "Use home settings (default)")]
+        global: bool,
+        #[arg(long, help = "Use repository settings")]
+        local: bool,
+        #[arg(
+            long,
+            value_name = "HOST[,HOST...]|all",
+            help = "Select claude, codex, antigravity, opencode, cursor, gemini or all"
+        )]
+        host: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        status: bool,
+        #[arg(long)]
+        uninstall: bool,
+        #[arg(long, help = "Back up and replace conflicting RTK registrations")]
+        replace_rtk: bool,
+    },
+}
+
 #[derive(Args)]
 struct HookEdit {
     #[arg(
@@ -409,7 +453,7 @@ struct HookEdit {
     target: Vec<hook::Target>,
     #[arg(
         long,
-        help = "Manage the independent shell rewrite for claude, codex or antigravity"
+        help = "Manage shell rewriting for claude, codex, antigravity, opencode, cursor, gemini or all"
     )]
     compact: bool,
     #[arg(long, requires = "compact", help = "Also manage reminders for the named Compact hosts")]
@@ -437,10 +481,13 @@ enum Hook {
             long,
             visible_alias = "host",
             default_value = "all",
-            value_name = "claude|claude-desktop-code|codex|antigravity|gemini|cursor|all"
+            value_name = "claude|claude-desktop-code|codex|antigravity|opencode|cursor|gemini|all"
         )]
         target: hook::Target,
-        #[arg(long, help = "Check shell compaction instead of reminders")]
+        #[arg(
+            long,
+            help = "Check shell rewriting for claude, codex, antigravity, opencode, cursor, gemini or all"
+        )]
         compact: bool,
         #[arg(long)]
         global: bool,
@@ -649,7 +696,7 @@ fn refs(names: &[String]) -> Vec<&str> {
 }
 
 impl Cli {
-    fn record_completion(&self, completion: Option<crate::compact::Completion>) {
+    fn record_completion(&self, completion: Option<compact::Completion>, child_ok: Option<bool>) {
         let Some(selection) = self.resolved.as_ref().filter(|root| !root.fallback) else {
             return;
         };
@@ -662,10 +709,68 @@ impl Cli {
             result.input_chars,
             result.output_chars,
             result.retained,
-        ) && !self.json && io::stdout().is_terminal() && io::stderr().is_terminal()
+        ) && !self.json
         {
-            let _ = writeln!(io::stderr().lock(), "keel: recover with keel output show {id}");
+            match result.compact_footer {
+                Some(true) if result.truncated || child_ok == Some(false) => {
+                    let short_id = &id[..id.len().min(8)];
+                    let reason = if result.omitted_lines > 0 {
+                        format!("{} lines omitted", result.omitted_lines)
+                    } else if result.truncated {
+                        "output truncated".to_owned()
+                    } else {
+                        "command failed".to_owned()
+                    };
+                    let newline = if result.stderr_unterminated { "\n" } else { "" };
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "{newline}[keel: {reason} | full: keel output show {short_id}]"
+                    );
+                }
+                None if io::stdout().is_terminal() && io::stderr().is_terminal() => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "keel: recover with keel output show {id}"
+                    );
+                }
+                _ => {}
+            }
         }
+    }
+
+    fn rewrite(&self, base: &std::path::Path, stdin: bool, command: &[String]) -> Result<()> {
+        const LIMIT: u64 = 64 * 1024;
+        let input = if stdin {
+            let mut bytes = Vec::new();
+            io::stdin().lock().take(LIMIT + 1).read_to_end(&mut bytes)?;
+            // Never propose a rewrite of a truncated or lossy command.
+            if bytes.len() as u64 > LIMIT {
+                String::new()
+            } else {
+                String::from_utf8(bytes)
+                    .unwrap_or_default()
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned()
+            }
+        } else {
+            command.join(" ")
+        };
+        let root = paths::select_root(base, self.root.is_some(), false)
+            .ok()
+            .filter(|r| !r.fallback);
+        let config = CompactConfig::load(root.as_ref().map(|r| r.path.as_path()));
+        let (outcome, command) =
+            match compact::rewrite_command(&input, &[], &config.passthrough_commands) {
+                RewriteOutcome::Rewritten(command) => ("rewritten", Some(command)),
+                RewriteOutcome::Passthrough => ("passthrough", None),
+                RewriteOutcome::Denied => ("denied", None),
+            };
+        if self.json {
+            self.print(&serde_json::json!({"outcome":outcome,"command":command}))?;
+        } else if let Some(command) = command {
+            writeln!(io::stdout().lock(), "{command}")?;
+        }
+        Ok(())
     }
 
     fn print_search(&self, result: &serde_json::Value) -> Result<()> {
@@ -845,6 +950,48 @@ pub(crate) fn run() -> Result<()> {
         .root
         .as_ref()
         .map_or_else(|| cwd.clone(), |path| cwd.join(path));
+    if let Action::Rewrite { stdin, command } = &cli.command {
+        return cli.rewrite(&base, *stdin, command);
+    }
+    if let Action::Compact {
+        command:
+            Some(Compact::Init {
+                local,
+                host,
+                dry_run,
+                status,
+                uninstall,
+                replace_rtk,
+                ..
+            }),
+        ..
+    } = &cli.command
+    {
+        use clap::ValueEnum;
+        let hosts = match host.as_deref() {
+            None => None,
+            Some("all") => Some(hook::compact::HOSTS.to_vec()),
+            Some(names) => Some(
+                names
+                    .split(',')
+                    .map(|name| hook::Host::from_str(name, false).map_err(anyhow::Error::msg))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+        };
+        let opts = hook::compact::init::InitOptions {
+            global: !local,
+            hosts,
+            dry_run: *dry_run,
+            status: *status,
+            uninstall: *uninstall,
+            replace_rtk: *replace_rtk,
+        };
+        return cli.print(&hook::compact::init::run_init(
+            &base,
+            cli.root.is_some(),
+            &opts,
+        )?);
+    }
     if let Action::Update {
         global: true,
         host: Some(host),
@@ -987,12 +1134,15 @@ pub(crate) fn run() -> Result<()> {
         Action::Run { full, compact, argv } => {
             let (status, completion) =
                 crate::compact::run(argv, *full || cli.json, *compact, capture_root)?;
-            cli.record_completion(completion);
+            cli.record_completion(completion, Some(status.success()));
             crate::exit_with_child(status)
         }
-        Action::Compact { format } => {
+        Action::Compact {
+            format: Some(format),
+            ..
+        } => {
             let family = crate::compact::Family::named(format);
-            cli.record_completion(crate::compact::filter(family, capture_root)?);
+            cli.record_completion(compact::filter(family, capture_root)?, None);
             Ok(())
         }
         Action::Output(Output::List) => {
@@ -1376,6 +1526,7 @@ pub(crate) fn run() -> Result<()> {
             opts.backup.dry_run,
             opts.force,
         )?),
+        Action::Rewrite { .. } | Action::Compact { .. } => unreachable!(),
         Action::Mcp { .. } | Action::Hook(_) | Action::Desktop(_) => Ok(()),
     }
 }

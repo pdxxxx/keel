@@ -48,7 +48,10 @@ fn filter(format: &str, bytes: &[u8]) -> Vec<u8> {
     let home = tempfile::tempdir().unwrap();
     fs::create_dir(home.path().join(".keel")).unwrap();
     let result = feed(
-        keel(home.path()).args(["compact", "--format", format]),
+        // These fixtures verify the reversible formatter's legends and sampling.
+        keel(home.path())
+            .env("KEEL_COMPACT_PROFILE", "balanced")
+            .args(["compact", "--format", format]),
         bytes,
     );
     assert!(
@@ -430,15 +433,17 @@ fn only_explicit_json_summarizes_and_records_machine_stdin() {
     assert_eq!(metadata(&["gain", "--project"])["totals"]["runs"], 0);
     assert_eq!(metadata(&["output", "list"]), json!([]));
     let small = format!("[\t{}0]\n", "{\"event\":\"task\"}, ".repeat(40));
-    for (input, reduced) in [(&small, true), (&large, false)] {
+    for (input, reduced) in [(&small, false), (&large, true)] {
         let output = feed(
             command().args(["compact", "--format", "json"]),
             input.as_bytes(),
         );
-        assert!(output.status.success() && output.stderr.is_empty());
+        assert!(output.status.success());
         if reduced {
+            assert!(output.stderr.starts_with(b"[keel: "));
             assert!(output.stdout.len() < input.len());
         } else {
+            assert!(output.stderr.is_empty());
             assert!(output.stdout == input.as_bytes());
         }
         let entries = metadata(&["output", "list"]);

@@ -734,14 +734,10 @@ fn profile_matrix() {
             for bucket in [&mut totals, families.entry(case.family).or_default()] {
                 bucket.record(&input, &output, evidence, delivery.as_deref());
             }
-            let alias = match profile {
-                "safe" => Some(Some("unexpected-value")),
-                "balanced" => Some(None),
-                _ => None,
-            };
-            if let Some(alias) = alias {
+            if profile == "safe" {
                 check(
-                    case.display(&Project::new(), alias, tools.path()) == display,
+                    case.display(&Project::new(), Some("unexpected-value"), tools.path())
+                        == display,
                     "profile fallback differs",
                 );
             }
@@ -1084,15 +1080,15 @@ mod cross_file {
     fn compare_profiles(input: &str, paired: bool) {
         let control = render(input, "safe");
         let mut displays = Vec::new();
-        for profile in [Some("balanced"), None, Some("aggressive")] {
-            let bytes = Project::new().filter(profile, "off", "rg", input.as_bytes());
+        for profile in ["balanced", "aggressive"] {
+            let bytes = Project::new().filter(Some(profile), "off", "rg", input.as_bytes());
             let display = String::from_utf8(bytes).unwrap();
             println!(
                 "{}",
                 serde_json::json!({
                     "suite": "rg_cross_file",
                     "layout": if paired { "paired" } else { "lone" },
-                    "profile": profile.unwrap_or("default"),
+                    "profile": profile,
                     "inputChars": input.chars().count(),
                     "inputBytes": input.len(),
                     "safeChars": control.chars().count(),

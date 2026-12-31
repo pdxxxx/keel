@@ -8,6 +8,7 @@ pub(crate) mod rewrite;
 mod runner;
 pub(crate) mod win_exec;
 
+#[cfg(test)]
 pub(crate) use developer::codex_command;
 pub use formats::Family;
 pub use reducer::{Outcome, Reducer, Summary, finish};
@@ -40,15 +41,25 @@ impl std::str::FromStr for Profile {
 }
 
 impl Profile {
-    // The streaming formatter only implements the four legacy profiles. In
-    // particular its rg grammar explicitly checks for Balanced or Aggressive.
-    // The whole-output engine uses CompactConfig::effective_profile directly.
-    pub(crate) fn current() -> Self {
+    fn from_env() -> Option<Self> {
         match std::env::var("KEEL_COMPACT_PROFILE").as_deref() {
-            Err(std::env::VarError::NotPresent) => Self::Balanced,
-            Ok(value) => value.parse().unwrap_or(Self::Safe),
-            Err(_) => Self::Safe,
+            Err(std::env::VarError::NotPresent) => None,
+            Ok(value) => Some(value.parse().unwrap_or(Self::Safe)),
+            Err(_) => Some(Self::Safe),
         }
+    }
+
+    // Verification and oversized streams use the legacy block formatter.
+    fn streaming(self) -> Self {
+        if self == Self::Compact {
+            Self::Balanced
+        } else {
+            self
+        }
+    }
+
+    fn current() -> Self {
+        Self::from_env().unwrap_or_default().streaming()
     }
 }
 

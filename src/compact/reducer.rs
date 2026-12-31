@@ -119,15 +119,20 @@ impl Reducer {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn block(family: Family, raw: &str) -> String {
+        Self::block_with_profile(family, raw, Profile::current())
+    }
+
+    pub(super) fn block_with_profile(family: Family, raw: &str, profile: Profile) -> String {
         if matches!(
             family,
             Family::Rg | Family::GitStatus | Family::GitDiff | Family::GitLog
-        ) || matches!(Profile::current(), Profile::Safe | Profile::Full)
+        ) || matches!(profile, Profile::Safe | Profile::Full)
         {
             if raw.len() <= BLOCK_BYTES
                 && family.human_text(raw)
-                && let Some(display) = family.structured(raw)
+                && let Some(display) = family.structured(raw, profile)
                 && shorter(&display, raw)
             {
                 return display;
@@ -137,7 +142,7 @@ impl Reducer {
         let mut stream = Self::new(family);
         stream.push(raw.as_bytes());
         stream.close();
-        stream.render(BLOCK_BYTES)
+        stream.render(BLOCK_BYTES, profile)
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
@@ -302,7 +307,7 @@ impl Reducer {
         }
     }
 
-    fn render(self, limit: usize) -> String {
+    fn render(self, limit: usize, profile: Profile) -> String {
         let fits = !self.partial && self.chars <= limit as u64;
         let raw = self.original().unwrap_or_default();
         let mut structured = None;
@@ -311,7 +316,7 @@ impl Reducer {
                 if fits {
                     return raw.to_owned();
                 }
-            } else if let Some(display) = self.family.structured(raw) {
+            } else if let Some(display) = self.family.structured(raw, profile) {
                 let length = display.chars().count();
                 if length <= limit && shorter(&display, raw) {
                     if matches!(self.family, Family::Log | Family::Developer)
@@ -329,7 +334,7 @@ impl Reducer {
             && !self.invalid
             && (self.routine + self.repeats == 0
                 || self.clipped
-                || matches!(Profile::current(), Profile::Safe | Profile::Full))
+                || matches!(profile, Profile::Safe | Profile::Full))
         {
             return structured.unwrap_or_else(|| raw.to_owned());
         }
@@ -491,7 +496,11 @@ pub fn finish(
         limit.saturating_sub(metadata.len() + usize::from(!metadata.is_empty()) + separator);
     let stdout_limit = budget - stderr.chars.min((budget / 2) as u64) as usize;
     let stderr_limit = budget - stdout.chars.min(stdout_limit as u64) as usize;
-    let display = join(stdout.render(stdout_limit), &stderr.render(stderr_limit));
+    let profile = Profile::current();
+    let display = join(
+        stdout.render(stdout_limit, profile),
+        &stderr.render(stderr_limit, profile),
+    );
     let output = join(display, &metadata);
     Summary {
         family,

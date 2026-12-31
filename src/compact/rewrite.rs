@@ -383,6 +383,9 @@ fn streaming(name: &str, args: &[&str]) -> bool {
         || matches!(name, "docker" | "kubectl") && args.contains(&"logs");
     let watch = matches!(name, "vitest" | "jest" | "tsc" | "nodemon");
     args.iter().any(|arg| {
+        if matches!(*arg, "--watch=false" | "--follow=false") {
+            return false;
+        }
         matches!(
             arg.split('=').next(),
             Some("--follow" | "--watch" | "--serve")
@@ -403,6 +406,10 @@ fn streaming(name: &str, args: &[&str]) -> bool {
 
 fn interactive(name: &str, args: &[&str]) -> bool {
     match name {
+        "git" if args.first() == Some(&"add") => args
+            .iter()
+            .take_while(|arg| **arg != "--")
+            .any(|arg| matches!(*arg, "-p" | "--patch" | "-i" | "--interactive")),
         "vim" | "vi" | "nvim" | "nano" | "emacs" | "less" | "more" | "man" | "top" | "htop"
         | "btop" | "ssh" | "scp" | "sftp" | "telnet" | "tmux" | "screen" | "fzf" | "watch"
         | "gdb" | "lldb" | "psql" | "mysql" | "sqlite3" | "redis-cli" | "mongosh" => true,
@@ -526,7 +533,9 @@ fn shell_only(name: &str) -> bool {
 fn data_consumer(name: &str) -> bool {
     matches!(
         name,
-        "jq" | "awk"
+        "cat"
+            | "jq"
+            | "awk"
             | "sed"
             | "cut"
             | "sort"
@@ -660,6 +669,14 @@ fn inspect(command: &str, rules: &[Rule<'_>], extra: &[String], depth: u8) -> Re
             || extra.iter().any(|item| basename(item) == name)
         {
             continue;
+        }
+        // A host can explicitly deny the wrapper itself, including a single
+        // segment of a compound command or a command after env assignments.
+        if !rules.is_empty() {
+            let wrapped = format!("{WRAPPER}{}", words[offset..].join(" "));
+            if rules.iter().any(|rule| rule.matches(&wrapped)) {
+                return Denied;
+            }
         }
         positions.push(program.start);
     }

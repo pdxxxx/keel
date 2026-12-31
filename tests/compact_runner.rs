@@ -145,6 +145,7 @@ fn client(dir: &Path) -> Command {
 fn wrapper(dir: &Path, cargo: &Path, mode: &str, flags: &[&str]) -> Command {
     let mut command = client(dir);
     command
+        .env("KEEL_COMPACT_PROFILE", "balanced")
         .env(CASE, mode)
         .arg("run")
         .args(flags)
@@ -250,6 +251,7 @@ fn operations_run_once_preserve_evidence_and_only_retain_with_explicit_full_stor
         fs::write(repo.join("out"), raw).unwrap();
         fs::write(repo.join("err"), "warning: check pod\n").unwrap();
         let mut command = client(dir);
+        command.env("KEEL_COMPACT_PROFILE", "balanced");
         if let Some(mode) = mode {
             command.env("KEEL_COMPACT_STORAGE", mode);
         }

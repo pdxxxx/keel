@@ -8,7 +8,12 @@ const MAX_INPUT_BYTES: usize = crate::compact::reducer::BLOCK_BYTES;
 const MAX_CONTEXT_CANDIDATES: usize = 8;
 const MARKER: &str = "[rg :N: -N- = same path]";
 
+#[cfg(test)]
 pub(super) fn group_matches(raw: &str) -> Option<String> {
+    group_with_profile(raw, Profile::current())
+}
+
+pub(super) fn group_with_profile(raw: &str, profile: Profile) -> Option<String> {
     if raw.len() > MAX_INPUT_BYTES
         || !raw.contains('\n')
         || !safe_text(raw)
@@ -18,7 +23,6 @@ pub(super) fn group_matches(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let profile = Profile::current();
     let paths: HashSet<&str> = raw.split_inclusive('\n').filter_map(hit_path).collect();
     if paths.is_empty() {
         if !matches!(profile, Profile::Balanced | Profile::Aggressive) || !raw.lines().any(bare_hit)

@@ -16,10 +16,13 @@ const MIB: u64 = 1024 * 1024;
 const INVALID: &str = "Invalid or damaged Compact ledger";
 const FULL: &str = "Compact ledger capacity reached";
 
-pub(super) fn cache_budget() -> u64 {
+pub(super) fn cache_budget(root: Option<&Path>) -> u64 {
     std::env::var("KEEL_COMPACT_MAX_CACHE_MB")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
+        .or_else(|| {
+            root.map(|root| crate::compact::config::CompactConfig::load(Some(root)).max_cache_mb)
+        })
         .and_then(|mb| mb.checked_mul(MIB))
         .unwrap_or(256 * MIB)
 }
@@ -181,6 +184,9 @@ pub(super) struct Ledger {
     pub entries: Vec<Entry>,
     #[serde(skip)]
     retired: Vec<(String, Payload)>,
+    // Snapshot the project's policy for this transaction, never persist it.
+    #[serde(skip)]
+    budget: Option<u64>,
 }
 
 impl Ledger {
@@ -271,14 +277,19 @@ impl Ledger {
 
     pub(super) fn open(root: &Path, create: bool) -> Result<(Option<private::Locked>, Self)> {
         let locked = private::Locked::open(root, create)?;
-        let ledger = if let Some(store) = &locked
+        let mut ledger = if let Some(store) = &locked
             && let Some(bytes) = store.read()?
         {
             Self::decode(&bytes)?
         } else {
             Self::default()
         };
+        ledger.budget = Some(cache_budget(Some(root)));
         Ok((locked, ledger))
+    }
+
+    pub(super) fn budget(&self) -> u64 {
+        self.budget.unwrap_or_else(|| cache_budget(None))
     }
 
     pub(super) fn save(&mut self, locked: &Option<private::Locked>) -> Result<()> {
@@ -307,7 +318,7 @@ impl Ledger {
     // Entries are ordered least to most recently used. Keep the original capture
     // time for TTL and daily accounting, including after a successful recovery.
     fn limit_size(&mut self) {
-        let mut remaining = cache_budget();
+        let mut remaining = self.budget();
         let keep = self
             .entries
             .iter()
@@ -345,7 +356,7 @@ impl Ledger {
     }
 
     pub(super) fn record(&mut self, run: Run<'_>, now: DateTime<Utc>) -> Result<Option<String>> {
-        let budget = cache_budget();
+        let budget = self.budget();
         // A single over-budget capture cannot fit. Avoid sacrificing the rest
         // of the cache or returning an ID that would already be unavailable.
         let transcript = run.transcript.filter(|(id, payload)| {

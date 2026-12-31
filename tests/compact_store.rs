@@ -234,6 +234,7 @@ fn multi_megabyte_lines_and_json_survive_new_records_and_restart() {
         ),
     ] {
         let mut child = command(&home, &repo)
+            .env("KEEL_COMPACT_PROFILE", "balanced")
             .args(["compact", "--format", family])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

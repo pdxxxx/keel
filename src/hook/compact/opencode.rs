@@ -21,7 +21,7 @@ function rewrite(tool?: string, args?: Args) {
     })
     if (result.error || result.status !== 0) return
     const command = result.stdout.trimEnd()
-    if (command.startsWith("keel run --compact -- ") && !/[\r\n\0]/.test(command)) {
+    if (command.length > 0 && command !== args.command && command.includes("keel run --compact -- ") && !/[\r\n\0]/.test(command)) {
       args.command = command
     }
   } catch {
@@ -137,6 +137,7 @@ mod tests {
                 "execute.before",
                 "spawnSync(\"keel\", [\"rewrite\", \"--stdin\"]",
                 "timeout: 250",
+                r#"command.length > 0 && command !== args.command && command.includes("keel run --compact -- ") && !/[\r\n\0]/.test(command)"#,
             ] {
                 assert!(source.contains(symbol), "{symbol}");
             }

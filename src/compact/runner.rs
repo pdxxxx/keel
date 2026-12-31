@@ -1,6 +1,7 @@
 use super::formats::{JsonPrefix, TerminalText};
 use super::reducer::BLOCK_BYTES;
 use super::{Family, Profile, Reducer, rewrite, win_exec};
+use super::{config::CompactConfig, filters};
 use crate::compact_store::{Stream, Transcript, chunks};
 use command_group::CommandGroup;
 use std::ffi::OsString;
@@ -8,6 +9,8 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
+
+const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Completion {
@@ -18,6 +21,9 @@ pub struct Completion {
     pub omitted_lines: usize,
     /// Evidence was cut short, as distinct from routine lines being folded.
     pub truncated: bool,
+    /// None selects the legacy terminal-only recovery message.
+    pub(crate) compact_footer: Option<bool>,
+    pub(crate) stderr_unterminated: bool,
     pub(crate) retained: Option<Transcript>,
 }
 
@@ -27,11 +33,15 @@ struct Meter {
     output: u64,
     omitted_lines: usize,
     truncated: bool,
+    unterminated: bool,
     original: Stream,
 }
 
 impl Meter {
     fn add(&mut self, original: &str, display: &str) {
+        if !display.is_empty() {
+            self.unterminated = !display.ends_with('\n');
+        }
         self.input += original.chars().count() as u64;
         self.output += display.chars().count() as u64;
         self.original.push(original);
@@ -56,14 +66,25 @@ impl Meter {
         }
     }
 
-    fn finish(self, other: Self, family: Family) -> Completion {
+    fn finish(self, other: Self, family: Family, profile: Profile, footer: bool) -> Completion {
         Completion {
             family: family.id(),
+            compact_footer: (profile == Profile::Compact).then_some(footer),
+            stderr_unterminated: other.unterminated,
             input_chars: self.input + other.input,
             output_chars: self.output + other.output,
             omitted_lines: self.omitted_lines + other.omitted_lines,
             truncated: self.truncated || other.truncated,
             retained: self.original.finish(other.original),
+        }
+    }
+}
+
+fn read_chunk(source: &mut impl Read, chunk: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match source.read(chunk) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
         }
     }
 }
@@ -74,9 +95,17 @@ fn passthrough(
     mut target: impl Write,
 ) -> io::Result<Option<Meter>> {
     target.write_all(buffered)?;
-    target.flush()?;
-    io::copy(&mut source, &mut target)?;
-    Ok(None)
+    let mut chunk = [0; 8192];
+    loop {
+        // The child may be waiting for input after any short write, including
+        // a second prompt without a newline on a line-buffered terminal.
+        target.flush()?;
+        let size = read_chunk(&mut source, &mut chunk)?;
+        if size == 0 {
+            return Ok(None);
+        }
+        target.write_all(&chunk[..size])?;
+    }
 }
 
 struct Echo<'a, Input, Output>(&'a mut Input, &'a mut Output);
@@ -115,12 +144,128 @@ fn forward(
     Ok(terminal.complete().then_some(meter))
 }
 
+// Never hold a prompt while the child is waiting for input. Progress frames
+// can span several short reads, ending at the next newline.
+fn prompt(progress: &mut bool, bytes: &[u8], capacity: usize) -> bool {
+    if let Some(i) = bytes.iter().rposition(|b| *b == b'\n') {
+        *progress = bytes[i + 1..].contains(&b'\r');
+    } else {
+        *progress |= bytes.contains(&b'\r');
+    }
+    !bytes.is_empty() && bytes.len() < capacity && !*progress && !bytes.ends_with(b"\n")
+}
+
+enum Capture {
+    Streamed(Option<Meter>),
+    Buffered(String, Stream),
+}
+
+impl Capture {
+    fn display(
+        self,
+        mut target: impl Write,
+        family: Family,
+        hint: Option<&str>,
+        code: Option<i32>,
+        config: &CompactConfig,
+    ) -> io::Result<Option<Meter>> {
+        match self {
+            Self::Streamed(meter) => Ok(meter),
+            Self::Buffered(raw, mut original) => {
+                let result = filters::compress(family, hint, &raw, code, config);
+                target.write_all(result.display.as_bytes())?;
+                target.flush()?;
+                original.push(&raw);
+                Ok(Some(Meter {
+                    input: raw.chars().count() as u64,
+                    output: result.display.chars().count() as u64,
+                    omitted_lines: result.omitted_lines,
+                    truncated: result.truncated,
+                    unterminated: !result.display.is_empty() && !result.display.ends_with('\n'),
+                    original,
+                }))
+            }
+        }
+    }
+}
+
+fn drain(
+    mut source: impl Read,
+    target: impl Write,
+    family: Family,
+    interactive: bool,
+    original: Stream,
+    profile: Profile,
+) -> io::Result<Capture> {
+    if profile != Profile::Compact {
+        return transfer(source, target, family, interactive, original, profile)
+            .map(Capture::Streamed);
+    }
+    let mut chunk = [0; 8192];
+    let mut buffer = Vec::with_capacity(chunk.len());
+    let mut progress = false;
+    let mut validated = 0;
+    let mut prefix = if family == Family::Json {
+        JsonPrefix::Human
+    } else {
+        JsonPrefix::Leading
+    };
+    loop {
+        let size = read_chunk(&mut source, &mut chunk)?;
+        if size == 0 {
+            break;
+        }
+        let bytes = &chunk[..size];
+        if bytes.contains(&0) || (interactive && prompt(&mut progress, bytes, chunk.len())) {
+            return passthrough(&buffer, bytes.chain(source), target).map(Capture::Streamed);
+        }
+        if buffer.len() + size > CAPTURE_LIMIT {
+            // Replay the prefix exactly once through the bounded block reader,
+            // including any partial UTF-8 character at the capture boundary.
+            return transfer(
+                buffer.as_slice().chain(bytes).chain(source),
+                target,
+                family,
+                interactive,
+                original,
+                profile.streaming(),
+            )
+            .map(Capture::Streamed);
+        }
+        buffer.extend_from_slice(bytes);
+        // Recognize machine streams immediately and never send a known
+        // non-UTF-8 prefix through the fallback reducer. A trailing partial
+        // character is checked with the next read.
+        let pending = &buffer[validated..];
+        let text = match std::str::from_utf8(pending) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() => {
+                std::str::from_utf8(&pending[..error.valid_up_to()]).unwrap()
+            }
+            Err(_) => return passthrough(&buffer, source, target).map(Capture::Streamed),
+        };
+        validated += text.len();
+        prefix = prefix.advance(text);
+        if prefix == JsonPrefix::Machine {
+            return passthrough(&buffer, source, target).map(Capture::Streamed);
+        }
+    }
+    match String::from_utf8(buffer) {
+        Ok(text) if family.human_text(&text) => {
+            Ok(Capture::Buffered(text, family.transcript_stream(original)))
+        }
+        Ok(text) => passthrough(text.as_bytes(), io::empty(), target).map(Capture::Streamed),
+        Err(error) => passthrough(error.as_bytes(), io::empty(), target).map(Capture::Streamed),
+    }
+}
+
 fn transfer(
     mut source: impl Read,
     mut target: impl Write,
     family: Family,
     interactive: bool,
     original: Stream,
+    profile: Profile,
 ) -> io::Result<Option<Meter>> {
     let mut meter = Meter {
         original: family.transcript_stream(original),
@@ -135,28 +280,10 @@ fn transfer(
         JsonPrefix::Leading
     };
     loop {
-        let size = match source.read(&mut chunk) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
+        let size = read_chunk(&mut source, &mut chunk)?;
         let bytes = &chunk[..size];
         buffer.extend_from_slice(bytes);
-        if interactive {
-            // A progress update may span several short reads. A newline
-            // ends the update, so a later prompt still gets immediate I/O.
-            if let Some(i) = bytes.iter().rposition(|b| *b == b'\n') {
-                progress = bytes[i + 1..].contains(&b'\r');
-            } else {
-                progress |= bytes.contains(&b'\r');
-            }
-        }
-        if bytes.contains(&0)
-            || (interactive
-                && size != 0
-                && size < chunk.len()
-                && !progress
-                && !bytes.ends_with(b"\n"))
-        {
+        if bytes.contains(&0) || (interactive && prompt(&mut progress, bytes, chunk.len())) {
             return passthrough(&buffer, source, target);
         }
         if size != 0 && buffer.len() <= BLOCK_BYTES {
@@ -222,11 +349,11 @@ fn transfer(
             meter.add(raw, raw);
         }
         if !body.is_empty() {
-            let display = Reducer::block(family, body);
+            let display = Reducer::block_with_profile(family, body, profile);
             // Generic retains its own success-line recognition. For otherwise
             // unclassified logs, also fold repeated ordinary lines.
             let display = if family == Family::Generic && display == body && body.contains('\n') {
-                Reducer::block(Family::Log, body)
+                Reducer::block_with_profile(Family::Log, body, profile)
             } else {
                 display
             };
@@ -244,19 +371,23 @@ fn transfer(
 pub fn filter(family: Family, root: Option<&Path>) -> io::Result<Option<Completion>> {
     // Unknown stdin formats still require exact forwarding. Generic reduction
     // is enabled only by an explicit run --compact.
-    if family == Family::Generic || (family != Family::Json && Profile::current() == Profile::Full)
-    {
+    let config = CompactConfig::load(root);
+    let profile = config.effective_profile();
+    if family == Family::Generic || profile == Profile::Full {
         io::copy(&mut io::stdin().lock(), &mut io::stdout().lock())?;
         return Ok(None);
     }
-    let stream = transfer(
+    let mut output = io::stdout().lock();
+    let stream = drain(
         io::stdin().lock(),
-        io::stdout().lock(),
+        &mut output,
         family,
         false,
         Stream::new(root),
-    )?;
-    Ok(stream.map(|meter| meter.finish(Meter::default(), family)))
+        profile,
+    )?
+    .display(output, family, None, None, &config)?;
+    Ok(stream.map(|meter| meter.finish(Meter::default(), family, profile, config.footer)))
 }
 
 #[cfg(unix)]
@@ -285,14 +416,21 @@ pub fn run(
     let mut command = win_exec::prepare_command(program, args)?;
     let terminal = io::stdout().is_terminal() && io::stderr().is_terminal();
     let family = Family::from_argv(argv);
+    let config = CompactConfig::load(root);
+    let profile = config.effective_profile();
     if full
-        || Profile::current() == Profile::Full
+        || profile == Profile::Full
         || (!compact && !terminal)
         || !can_filter(family, argv, compact, terminal)
     {
         return inherit(&mut command).map(|status| (status, None));
     }
 
+    let command_hint = argv
+        .iter()
+        .map(|word| word.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
     let interactive = io::stdin().is_terminal();
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -317,10 +455,24 @@ pub fn run(
     let out_stream = Stream::new(root);
     let err_stream = Stream::new(root);
     let out = thread::spawn(move || {
-        transfer(stdout, io::stdout().lock(), family, interactive, out_stream)
+        drain(
+            stdout,
+            io::stdout().lock(),
+            family,
+            interactive,
+            out_stream,
+            profile,
+        )
     });
     let err = thread::spawn(move || {
-        transfer(stderr, io::stderr().lock(), family, interactive, err_stream)
+        drain(
+            stderr,
+            io::stderr().lock(),
+            family,
+            interactive,
+            err_stream,
+            profile,
+        )
     });
     #[cfg(windows)]
     let status = child.wait()?;
@@ -328,10 +480,25 @@ pub fn run(
     drop(group);
     #[cfg(unix)]
     let status = signals::wait(&mut process, || out.is_finished() && err.is_finished())?;
-    let completion = match (out.join(), err.join()) {
-        (Ok(Ok(stdout)), Ok(Ok(stderr))) => stdout
+    let stdout = out.join();
+    let stderr = err.join();
+    // If either pipe contains machine data, leave its buffered companion
+    // byte-exact too. No measurement or recovery hint for a partial pair.
+    let bypass = matches!(stdout, Ok(Ok(Capture::Streamed(None))))
+        || matches!(stderr, Ok(Ok(Capture::Streamed(None))));
+    let display = |capture: thread::Result<io::Result<Capture>>, target: &mut dyn Write| {
+        let capture = capture.map_err(|_| io::Error::other("stream reader panicked"))??;
+        if bypass && let Capture::Buffered(raw, _) = capture {
+            return passthrough(raw.as_bytes(), io::empty(), target);
+        }
+        capture.display(target, family, Some(&command_hint), status.code(), &config)
+    };
+    let stdout = display(stdout, &mut io::stdout().lock());
+    let stderr = display(stderr, &mut io::stderr().lock());
+    let completion = match (stdout, stderr) {
+        (Ok(stdout), Ok(stderr)) => stdout
             .zip(stderr)
-            .map(|(stdout, stderr)| stdout.finish(stderr, family)),
+            .map(|(stdout, stderr)| stdout.finish(stderr, family, profile, config.footer)),
         _ => {
             let _ = writeln!(
                 io::stderr(),
@@ -425,6 +592,80 @@ mod signals {
 mod tests {
     use super::*;
 
+    fn transfer(
+        source: impl Read,
+        target: impl Write,
+        family: Family,
+        interactive: bool,
+        original: Stream,
+    ) -> io::Result<Option<Meter>> {
+        super::transfer(
+            source,
+            target,
+            family,
+            interactive,
+            original,
+            Profile::Balanced,
+        )
+    }
+
+    #[test]
+    fn compact_bypasses_prompts_binary_and_split_machine_prefixes() {
+        for (input, interactive) in [
+            (b"human line\nPassword: ".as_slice(), true),
+            (b"test example ... ok\n\xff", false),
+            (b"test example ... ok\n\0more", false),
+            (b" \r\n[ \ntrue, false]\n", false),
+            (b"\n[ \n-2.4e", false),
+        ] {
+            let mut output = io::BufWriter::new(Vec::new());
+            let capture = drain(
+                ShortReads {
+                    input,
+                    sizes: &[11, 1, 2],
+                    index: 0,
+                },
+                &mut output,
+                Family::Log,
+                interactive,
+                Stream::fixture(),
+                Profile::Compact,
+            )
+            .unwrap();
+            assert!(matches!(capture, Capture::Streamed(None)));
+            assert_eq!(output.get_ref(), input);
+        }
+    }
+
+    #[test]
+    fn capture_limit_replays_the_prefix_once_even_across_a_unicode_boundary() {
+        let line = "repeated log row\n";
+        let mut raw = line.repeat((CAPTURE_LIMIT - 1) / line.len());
+        raw.push_str(&".".repeat(CAPTURE_LIMIT - 1 - raw.len()));
+        raw.push_str("🦀\nerror: last line\n");
+        let mut output = Vec::new();
+        let capture = drain(
+            raw.as_bytes(),
+            &mut output,
+            Family::Log,
+            false,
+            Stream::fixture(),
+            Profile::Compact,
+        )
+        .unwrap();
+        let Capture::Streamed(Some(meter)) = capture else {
+            panic!("expected block transfer")
+        };
+        assert!(output.len() < raw.len() / 10);
+        assert!(output.ends_with("🦀\nerror: last line\n".as_bytes()));
+        assert_eq!(meter.input, raw.chars().count() as u64);
+        assert_eq!(
+            meter.output,
+            std::str::from_utf8(&output).unwrap().chars().count() as u64
+        );
+        assert!(meter.original.finish(Stream::default()).unwrap().text() == raw);
+    }
+
     #[test]
     fn generic_is_opt_in_and_preserves_machine_data() {
         for (arg, compact, expected) in [
@@ -489,7 +730,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let completion = out.finish(err, Family::Generic);
+        let completion = out.finish(err, Family::Generic, Profile::Balanced, false);
         let display = String::from_utf8(display).unwrap();
         assert!(display.contains("warn: important"));
         assert!(display.contains("100 routine lines omitted"));
@@ -597,7 +838,7 @@ mod tests {
                 assert_eq!(meter.input, text.chars().count() as u64);
                 assert_eq!(meter.output, display.chars().count() as u64);
                 let saved = meter
-                    .finish(Meter::default(), Family::Log)
+                    .finish(Meter::default(), Family::Log, Profile::Balanced, false)
                     .retained
                     .unwrap();
                 assert!(saved.text() == text);
@@ -619,7 +860,7 @@ mod tests {
             assert!(display == text.as_bytes());
             assert_eq!(meter.input, text.chars().count() as u64);
             assert_eq!(meter.input, meter.output);
-            let completion = meter.finish(Meter::default(), Family::Log);
+            let completion = meter.finish(Meter::default(), Family::Log, Profile::Balanced, false);
             assert!(completion.retained.unwrap().text() == text);
         }
     }
@@ -652,7 +893,8 @@ mod tests {
                     assert!(display.ends_with(&tail));
                     assert_eq!(measured.input, input.chars().count() as u64);
                     assert_eq!(measured.output, display.chars().count() as u64);
-                    let completion = measured.finish(Meter::default(), family);
+                    let completion =
+                        measured.finish(Meter::default(), family, Profile::Balanced, false);
                     assert_eq!(completion.retained.unwrap().text(), input);
                 }
             }
@@ -719,7 +961,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let completion = out.finish(err, family);
+        let completion = out.finish(err, family, Profile::Balanced, false);
         assert_eq!(completion.family, "cargo-test");
         assert_eq!(
             completion.retained.unwrap().text(),
@@ -750,7 +992,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let completion = meter.finish(Meter::default(), family);
+        let completion = meter.finish(Meter::default(), family, Profile::Balanced, false);
         assert_eq!(completion.retained.unwrap().text(), original);
         assert_eq!(completion.input_chars, original.chars().count() as u64);
         assert_eq!(

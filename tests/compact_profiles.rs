@@ -144,7 +144,10 @@ fn defaults_invalid_settings_and_explicit_summaries() {
         .collect::<String>();
     let compact = fixture.display("balanced", "cargo-test", &input);
     assert!(compact.contains("100 routine lines omitted"));
-    assert_eq!(fixture.display("unset", "cargo-test", &input), compact);
+    assert_eq!(
+        fixture.display("unset", "cargo-test", &input),
+        fixture.display("compact", "cargo-test", &input)
+    );
     assert_eq!(fixture.display("aggressive", "cargo-test", &input), compact);
     for profile in ["full", "safe", "", "unknown", "Aggressive", "balanced "] {
         assert_eq!(fixture.display(profile, "cargo-test", &input), input);
@@ -153,7 +156,15 @@ fn defaults_invalid_settings_and_explicit_summaries() {
     let summary = fixture.display("balanced", "json", &machine);
     assert!(summary.contains("array entries omitted"));
     for profile in PROFILES {
-        assert_eq!(fixture.display(profile, "json", &machine), summary);
+        assert_eq!(
+            fixture.display(profile, "json", &machine),
+            if profile == "full" {
+                &machine
+            } else {
+                &summary
+            }
+            .as_str()
+        );
         assert_eq!(fixture.display(profile, "rg", &machine), machine);
         for bytes in [&b"\xff\n"[..], b"a\0b", b"\x1b[2J\rprogress\n"] {
             assert_eq!(fixture.filter(profile, "log", "off", bytes), bytes);
@@ -172,7 +183,10 @@ fn numbered_bodies_keep_all_locations_or_an_explicit_exact_span() {
     let input = numbered();
     let text = "    render_entry(模块, 🦀);  ";
     let balanced = fixture.display("balanced", "rg", &input);
-    assert_eq!(fixture.display("unset", "rg", &input), balanced);
+    assert_eq!(
+        fixture.display("unset", "rg", &input),
+        fixture.display("compact", "rg", &input)
+    );
     assert_eq!(fixture.display("safe", "rg", &input), input);
     assert_eq!(fixture.display("unknown", "rg", &input), input);
     assert_eq!(fixture.display("full", "rg", &input), input);
@@ -311,7 +325,7 @@ fn check_source_hits(prefix: &str, input_chars: usize, expected_chars: usize) {
     );
     assert_eq!(input.chars().count(), input_chars);
     assert_eq!(expected.chars().count(), expected_chars);
-    for profile in ["balanced", "safe", "aggressive", "unknown", "unset", "full"] {
+    for profile in ["balanced", "safe", "aggressive", "unknown", "full"] {
         let display = fixture.display(profile, "rg", &input);
         println!(
             "search source {profile} chars {input_chars} {} bytes {} {}",
@@ -910,7 +924,7 @@ fn search_suffix_keeps_nonadjacent_numbers_columns_and_original_endings() {
         ));
         expected.push_str(&format!("{prefix}~{ending}{tail}{tail_ending}"));
     }
-    for profile in ["unset", "balanced", "aggressive"] {
+    for profile in ["balanced", "aggressive"] {
         let display = fixture.display(profile, "rg", &raw);
         println!(
             "suffix sample {profile} chars {} {} bytes {} {}",

@@ -55,6 +55,8 @@ impl Fixture {
         command
             .env("KEEL_CEILING_DIRS", self.temporary.path())
             .env("KEEL_COMPACT_STORAGE", storage)
+            // This suite reconstructs every source row from the 4.13 grammar.
+            .env("KEEL_COMPACT_PROFILE", "balanced")
             .env("KEEL_COMPACT_AUTO_SYNC", "off")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.home.join("gitconfig"))

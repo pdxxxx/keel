@@ -50,8 +50,6 @@ fn detected(home: &Path, host: Host) -> Result<bool> {
     })
 }
 
-// WAVE2_WIRE: the compact init CLI lives in src/cli.rs.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn run_init(root: &Path, explicit_root: bool, opts: &InitOptions) -> Result<InitReport> {
     ensure!(
         !(opts.status && opts.uninstall),

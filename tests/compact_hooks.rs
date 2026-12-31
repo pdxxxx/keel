@@ -163,6 +163,19 @@ impl Fixture {
     }
 }
 
+fn allowed(input: Value) -> Value {
+    json!({"hookSpecificOutput":{
+        "hookEventName":"PreToolUse",
+        "permissionDecision":"allow",
+        "permissionDecisionReason":"Keel compact auto-rewrite",
+        "updatedInput":input
+    }})
+}
+
+fn allowed_command(command: &str) -> Value {
+    allowed(json!({"command":command}))
+}
+
 fn payload(command: &str) -> Value {
     json!({
         "session_id":"synthetic", "transcript_path":"not-read", "cwd":"not-a-settings-root",
@@ -221,7 +234,7 @@ fn claude_proposes_exact_argv_and_preserves_supported_input_without_execution_or
             .env("KEEL_CONTEXT_KEY", "synthetic-only");
         assert_eq!(
             wire(command, "claude", request.to_string().as_bytes()),
-            json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":expected}})
+            allowed(expected)
         );
     }
     assert_eq!(before, fixture.snapshot());
@@ -243,9 +256,11 @@ fn desktop_code_shares_claude_hooks_and_only_upgrades_the_owned_entry() {
     let reminder = fixture.ok(&["hook", "install", "--host", DESKTOP]);
     assert_eq!(reminder["targets"][0]["host"], "claude");
     assert!(reminder["targets"][0].get("powershell").is_none());
-    assert_eq!(fixture.ok(INSTALL)["targets"][0]["powershell"], false);
+    assert_eq!(fixture.ok(INSTALL)["targets"][0]["powershell"], true);
     let foreign = json!({"type":"command","command":"audit"});
     let mut settings = fixture.settings();
+    // Simulate an existing 4.x Bash-only group shared with a user hook.
+    settings["hooks"]["PreToolUse"][0]["matcher"] = json!("^Bash$");
     settings["hooks"]["PreToolUse"][0]["hooks"]
         .as_array_mut()
         .unwrap()
@@ -254,7 +269,10 @@ fn desktop_code_shares_claude_hooks_and_only_upgrades_the_owned_entry() {
     let mut request = powershell_payload("git status");
     request["tool_input"]["description"] = json!("status");
     request["tool_input"]["timeout"] = json!(5000);
-    assert_eq!(fixture.dispatch(request.clone()), json!({}));
+    let expected = allowed(json!({
+        "command":"keel run --compact -- git status","description":"status","timeout":5000
+    }));
+    assert_eq!(fixture.dispatch(request.clone()), expected);
     let before = fixture.snapshot();
     let preview = fixture.ok(&[POWERSHELL, &["--dry-run"]].concat());
     assert_eq!(preview["targets"][0]["powershell"], false);
@@ -271,9 +289,6 @@ fn desktop_code_shares_claude_hooks_and_only_upgrades_the_owned_entry() {
             {"matcher":"^(Bash|PowerShell)$","hooks":[{"type":"command","command":COMPACT}]}
         ])
     );
-    let expected = json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{
-        "command":"keel run --compact -- git status","description":"status","timeout":5000
-    }}});
     assert_eq!(fixture.dispatch(request.clone()), expected);
     assert_eq!(
         wire(fixture.command(), DESKTOP, request.to_string().as_bytes()),
@@ -281,7 +296,7 @@ fn desktop_code_shares_claude_hooks_and_only_upgrades_the_owned_entry() {
     );
     assert_ne!(fixture.dispatch(payload("git status")), json!({}));
     fixture.ok(REMOVE);
-    assert_eq!(fixture.dispatch(request), json!({}));
+    assert_eq!(fixture.ok(STATUS)["targets"][0]["installed"], false);
     fixture.ok(&["hook", "uninstall", "--host", DESKTOP]);
     assert_eq!(
         fixture.settings(),
@@ -308,25 +323,30 @@ fn powershell_requires_a_single_claude_compact_install_and_fails_open_on_uncerta
     fixture.ok(&[POWERSHELL, &["--global"]].concat());
     let request = powershell_payload("cargo check");
     assert_ne!(fixture.dispatch(request.clone()), json!({}));
-    for command in [
-        "git status | Out-File log",
-        "git status; whoami",
-        "git $(pwd)",
-        "git status `n",
-        "git --% status",
-        "pwsh -c git status",
-    ] {
+    for command in ["git status | Out-File log", "git $(pwd)", "git status `n"] {
         assert_eq!(fixture.dispatch(powershell_payload(command)), json!({}));
     }
+    assert_eq!(
+        fixture.dispatch(powershell_payload("git status; whoami")),
+        allowed_command("keel run --compact -- git status; keel run --compact -- whoami")
+    );
+    for command in ["git --% status", "pwsh -c git status"] {
+        assert_eq!(
+            fixture.dispatch(powershell_payload(command)),
+            allowed_command(&format!("keel run --compact -- {command}"))
+        );
+    }
+    let mut extended = request.clone();
+    extended["unknown"] = json!(false);
+    extended["tool_input"]["unknown"] = json!(true);
+    assert_eq!(
+        fixture.dispatch(extended),
+        allowed(json!({"command":"keel run --compact -- cargo check","unknown":true}))
+    );
     for (field, value) in [
         ("permission_mode", json!("plan")),
         ("tool_name", json!("powershell")),
         ("hook_event_name", json!("PermissionRequest")),
-        (
-            "tool_input",
-            json!({"command":"cargo check","unknown":true}),
-        ),
-        ("unknown", json!(false)),
     ] {
         let mut invalid = request.clone();
         invalid[field] = value;
@@ -338,7 +358,10 @@ fn powershell_requires_a_single_claude_compact_install_and_fails_open_on_uncerta
             &local,
             json!({"permissions":{kind:["PowerShell(cargo *)"]}}).to_string(),
         );
-        assert_eq!(fixture.dispatch(request.clone()), json!({}));
+        assert_eq!(
+            fixture.dispatch(request.clone()) == json!({}),
+            kind == "deny"
+        );
     }
     let mut conflict = rtk("rtk rewrite");
     conflict["hooks"]["PreToolUse"][0]["matcher"] = json!("^PowerShell$");
@@ -361,7 +384,7 @@ fn powershell_requires_a_single_claude_compact_install_and_fails_open_on_uncerta
 }
 
 #[test]
-fn claude_accepts_session_metadata_and_existing_bypass_mode_without_granting_permission() {
+fn claude_preserves_session_metadata_and_honors_explicit_denies() {
     let fixture = Fixture::marked();
     let settings = fixture.home.join(SETTINGS);
     let mut config = json!({"permissions":{
@@ -380,16 +403,22 @@ fn claude_accepts_session_metadata_and_existing_bypass_mode_without_granting_per
     request["context_window"] = json!({"context_window_size":200000});
     request["tool_input"]["description"] = json!("Check 文");
     let before = fixture.snapshot();
-    let expected = json!({"hookSpecificOutput":{
-        "hookEventName":"PreToolUse",
-        "updatedInput":{"command":"keel run --compact -- git diff --cached","description":"Check 文"}
-    }});
+    let expected = allowed(
+        json!({"command":"keel run --compact -- git diff --cached","description":"Check 文"}),
+    );
     assert_eq!(fixture.dispatch(request.clone()), expected);
     assert_eq!(fixture.snapshot(), before);
     for kind in ["allow", "deny", "ask"] {
         config["permissions"][kind] = json!(["Bash(git *)"]);
         put(&settings, config.to_string());
-        assert_eq!(fixture.dispatch(request.clone()), json!({}));
+        assert_eq!(
+            fixture.dispatch(request.clone()),
+            if kind == "deny" {
+                json!({})
+            } else {
+                expected.clone()
+            }
+        );
         config["permissions"][kind] = json!([]);
     }
     for policy in [
@@ -398,69 +427,118 @@ fn claude_accepts_session_metadata_and_existing_bypass_mode_without_granting_per
         json!({"permissions":{"ask":["*"]}}),
     ] {
         put(&settings, policy.to_string());
-        assert_eq!(fixture.dispatch(request.clone()), json!({}));
+        assert_eq!(
+            fixture.dispatch(request.clone()),
+            if policy["disableAllHooks"] == true {
+                json!({})
+            } else {
+                expected.clone()
+            }
+        );
     }
     put(&settings, "{}");
     assert_eq!(fixture.dispatch(request), expected);
 }
 
 #[test]
-fn shell_syntax_wrappers_privilege_and_machine_or_interactive_commands_pass_through() {
+fn shell_hooks_share_compound_rewrites_and_skip_unsafe_or_machine_input() {
     let fixture = Fixture::marked();
     fixture.ok(INSTALL);
     fixture.ok(CODEX_INSTALL);
     fixture.ok(AG_INSTALL);
+    let check = |original: &str, rewritten: &str| {
+        let expected = allowed_command(rewritten);
+        assert_eq!(fixture.dispatch(payload(original)), expected, "{original}");
+        assert_eq!(
+            fixture.codex(fixture.codex_request(original)),
+            expected,
+            "{original}"
+        );
+        assert_eq!(
+            fixture.antigravity(fixture.ag_request(original)),
+            json!({"overwrite":{"CommandLine":rewritten}}),
+            "{original}"
+        );
+    };
     for original in [
-        "",
         "git",
-        " git status",
         "git status ",
         "git  status",
         "git\tstatus",
-        "git status\n",
-        "git status\r\nwhoami",
-        "git status && whoami",
-        "git status; whoami",
-        "git status || whoami",
-        "git status &",
-        "git status | cat",
-        "git status > x",
         "git status 2>&1",
         "git status <x",
         "git status # comment",
-        "git $(echo status)",
-        "git `echo status`",
         "git 'status'",
         "\"git\" status",
         "git sta\\tus",
         "git $what",
-        "git status\u{0000}",
         "git\u{00a0}status",
         "git status *",
-        "git status --porcelain=v1",
-        "git status -z",
-        "git add -p",
         "git commit",
         "git st",
-        "cargo test --message-format=json",
-        "cargo test -- --format json",
         "cargo test --help",
         "cargo run",
         "cargo +nightly test",
         #[cfg(windows)]
         "npm test",
+        "ls",
+        "pwsh -c git status",
+        "bash -c 'git status'",
+        "./git status",
+        "/bin/git status",
+        "C:\\tools\\git.exe status",
+        "git.exe status",
+    ] {
+        check(original, &format!("keel run --compact -- {original}"));
+    }
+    for (original, rewritten) in [
+        (" git status", " keel run --compact -- git status"),
+        (
+            "git status && whoami",
+            "keel run --compact -- git status && keel run --compact -- whoami",
+        ),
+        (
+            "git status; whoami",
+            "keel run --compact -- git status; keel run --compact -- whoami",
+        ),
+        (
+            "git status || whoami",
+            "keel run --compact -- git status || keel run --compact -- whoami",
+        ),
+        (
+            "CI=true cargo test",
+            "CI=true keel run --compact -- cargo test",
+        ),
+        (
+            "cd web && npm test",
+            "cd web && keel run --compact -- npm test",
+        ),
+    ] {
+        check(original, rewritten);
+    }
+    for original in [
+        "",
+        "git status\n",
+        "git status\r\nwhoami",
+        "git status &",
+        "git status | cat",
+        "git status > x",
+        "git $(echo status)",
+        "git `echo status`",
+        "git status\u{0000}",
+        "git status --porcelain=v1",
+        "git status -z",
+        "git add -p",
+        "cargo test --message-format=json",
+        "cargo test -- --format json",
         "python",
         "rg --json pattern",
-        "ls",
         "cd",
         "Get-ChildItem",
         "command git status",
         "env git status",
-        "CI=true cargo test",
         "sudo git status",
         "doas git status",
-        "pwsh -c git status",
-        "bash -c 'git status'",
         "rtk git status",
         "rtk bypass git status",
         "RTK.EXE git status",
@@ -468,10 +546,8 @@ fn shell_syntax_wrappers_privilege_and_machine_or_interactive_commands_pass_thro
         "keel run -- git status",
         "keel run --compact -- git status",
         "keel run --full -- git status",
-        "./git status",
-        "/bin/git status",
-        "C:\\tools\\git.exe status",
-        "git.exe status",
+        "git status && git reset --hard",
+        "cd web && git push --force",
     ] {
         assert_eq!(
             fixture.dispatch(payload(original)),
@@ -525,8 +601,19 @@ fn invalid_ambiguous_or_oversized_requests_are_empty_successes() {
         ("tool_input", json!(["git", "status"])),
     ] {
         let mut request = original.clone();
-        request[field] = value;
-        assert_eq!(fixture.dispatch(request), json!({}), "{field}");
+        request[field] = value.clone();
+        let rejected = matches!(field, "hook_event_name" | "tool_input")
+            || value == "Write"
+            || value == "plan";
+        assert_eq!(
+            fixture.dispatch(request),
+            if rejected {
+                json!({})
+            } else {
+                allowed_command("keel run --compact -- git status")
+            },
+            "{field}"
+        );
     }
     for (field, value) in [
         ("command", json!(false)),
@@ -543,7 +630,19 @@ fn invalid_ambiguous_or_oversized_requests_are_empty_successes() {
     ] {
         let mut request = original.clone();
         request["tool_input"][field] = value;
-        assert_eq!(fixture.dispatch(request), json!({}), "{field}");
+        if matches!(
+            field,
+            "command" | "dangerouslyDisableSandbox" | "run_in_background" | "sandbox_permissions"
+        ) || request["tool_input"]["description"]
+            .as_str()
+            .is_some_and(|s| s.len() >= 16384)
+        {
+            assert_eq!(fixture.dispatch(request), json!({}), "{field}");
+        } else {
+            let mut expected = request["tool_input"].clone();
+            expected["command"] = json!("keel run --compact -- git status");
+            assert_eq!(fixture.dispatch(request), allowed(expected), "{field}");
+        }
     }
 }
 
@@ -575,18 +674,129 @@ fn an_incomplete_unclosed_pipe_never_blocks_the_host() {
 }
 
 #[test]
-fn unsupported_hosts_never_install_or_make_permission_decisions() {
-    let fixture = Fixture::marked();
+fn compact_init_detects_home_hosts_and_honors_local_selection() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.home.join(".cursor")).unwrap();
     let before = fixture.snapshot();
-    for host in ["all", "gemini", "cursor"] {
-        for action in ["install", "uninstall"] {
-            let error = fixture.fail(&["hook", action, "--host", host, "--compact"]);
-            assert!(
-                error.to_ascii_lowercase().contains("unsupported"),
-                "{error}"
-            );
-        }
+    let preview = fixture.ok(&["compact", "init", "--global", "--dry-run"]);
+    assert_eq!(preview["global"], true);
+    assert_eq!(preview["created"], json!([".cursor/hooks.json"]));
+    assert_eq!(fixture.snapshot(), before);
+    let installed = fixture.ok(&["compact", "init"]);
+    assert_eq!(installed["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(installed["targets"][0]["event"], "beforeShellExecution");
+    assert!(fixture.home.join(".cursor/hooks.json").is_file());
+    assert_eq!(
+        fixture.ok(&["compact", "init", "--status"])["targets"],
+        installed["targets"]
+    );
+    fixture.ok(&["compact", "init", "--uninstall"]);
+    assert!(!fixture.home.join(".cursor/hooks.json").exists());
+    fixture.fail(&["compact", "init", "--local", "--global"]);
+    fixture.fail(&["compact", "init", "--host", "unknown"]);
+    fixture.fail(&["compact", "init", "--local", "--host", "claude"]);
+    fixture.fail(&["compact"]);
+    fixture.fail(&["compact", "--format", "log", "init"]);
+
+    let fixture = Fixture::marked();
+    let local = &["compact", "init", "--local", "--host", "opencode,gemini"];
+    let report = fixture.ok(local);
+    assert_eq!(report["global"], false);
+    assert_eq!(report["targets"].as_array().unwrap().len(), 2);
+    let plugin = fixture.project.join(".opencode/plugins/keel-compact.ts");
+    assert!(
+        fs::read_to_string(&plugin)
+            .unwrap()
+            .contains("command.includes(")
+    );
+    assert!(fixture.project.join(".gemini/settings.json").is_file());
+    let all = fixture.ok(&["compact", "init", "--local", "--host", "all", "--status"]);
+    let targets = all["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 6);
+    assert_eq!(targets.iter().filter(|t| t["installed"] == true).count(), 2);
+    fixture.ok(&[local.as_slice(), &["--uninstall"]].concat());
+    assert!(!plugin.exists());
+    assert!(!fixture.project.join(".gemini/settings.json").exists());
+}
+
+#[test]
+fn compact_init_only_replaces_rtk_explicitly_and_keeps_a_byte_exact_backup() {
+    let fixture = Fixture::marked();
+    let path = fixture.project.join(SETTINGS);
+    let backup = fixture
+        .project
+        .join(".claude/settings.json.pre-keel-rtk.bak");
+    let raw = format!("  {}\r\n", rtk("rtk rewrite"));
+    put(&path, &raw);
+    let before = fixture.snapshot();
+    let local = &["compact", "init", "--local", "--host", "claude"];
+    assert_eq!(fixture.ok(local)["skipped"], json!([SETTINGS]));
+    let replace = [local.as_slice(), &["--replace-rtk"]].concat();
+    let preview = fixture.ok(&[&replace[..], &["--dry-run"]].concat());
+    assert_eq!(preview["backups"].as_array().unwrap().len(), 1);
+    assert_eq!(fixture.snapshot(), before);
+    assert_eq!(fixture.ok(&replace)["updated"], json!([SETTINGS]));
+    assert_eq!(fs::read(backup).unwrap(), raw.as_bytes());
+    assert_eq!(
+        fixture.settings()["hooks"]["PreToolUse"][0]["matcher"],
+        "^(Bash|PowerShell)$"
+    );
+    put(
+        &fixture.project.join(".keel/compact.toml"),
+        "passthrough_commands = ['cargo']",
+    );
+    assert_eq!(fixture.dispatch(payload("cargo test")), json!({}));
+    assert_eq!(
+        fixture.dispatch(payload("cargo test && git status")),
+        allowed_command("cargo test && keel run --compact -- git status")
+    );
+    for deny in ["Bash(git *)", "Bash(keel:*)"] {
+        put(
+            &fixture.project.join(LOCAL),
+            json!({"permissions":{"deny":[deny]}}).to_string(),
+        );
+        assert_eq!(
+            fixture.dispatch(payload("cd src && CI=1 git status && npm test")),
+            json!({})
+        );
     }
+}
+
+#[test]
+fn compact_install_and_status_cover_all_six_hosts() {
+    let fixture = Fixture::marked();
+    let installed = fixture.ok(&["hook", "install", "--host", "all", "--compact"]);
+    let targets = installed["targets"].as_array().unwrap();
+    let names: Vec<_> = targets
+        .iter()
+        .map(|target| target["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "claude",
+            "codex",
+            "antigravity",
+            "opencode",
+            "cursor",
+            "gemini"
+        ]
+    );
+    assert!(targets.iter().all(|target| target["installed"] == true));
+    assert_eq!(
+        fixture.ok(&["hook", "status", "--compact"])["targets"],
+        installed["targets"]
+    );
+    fixture.ok(&["hook", "uninstall", "--host", "all", "--compact"]);
+    assert!(
+        fixture.ok(&["hook", "status", "--compact"])["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|target| target["installed"] == false)
+    );
+    let before = fixture.snapshot();
+    fixture.fail(&["hook", "install", "--host", "unknown", "--compact"]);
     assert_eq!(before, fixture.snapshot());
 }
 
@@ -704,7 +914,16 @@ fn antigravity_rejects_permission_requests_ambiguous_arguments_and_unsafe_comman
     ] {
         let mut request = original.clone();
         request[field] = value;
-        assert_eq!(fixture.antigravity(request), json!({}), "{field}");
+        let compatible = matches!(field, "workspacePaths" | "permissionOverrides" | "decision");
+        assert_eq!(
+            fixture.antigravity(request),
+            if compatible {
+                json!({"overwrite":{"CommandLine":"keel run --compact -- git status"}})
+            } else {
+                json!({})
+            },
+            "{field}"
+        );
     }
     for (field, value) in [
         ("CommandLine", json!(["git", "status"])),
@@ -719,7 +938,16 @@ fn antigravity_rejects_permission_requests_ambiguous_arguments_and_unsafe_comman
     ] {
         let mut request = original.clone();
         request["toolCall"]["args"][field] = value;
-        assert_eq!(fixture.antigravity(request), json!({}), "{field}");
+        let rejected = matches!(field, "CommandLine" | "IsDaemon" | "BypassSandbox");
+        assert_eq!(
+            fixture.antigravity(request),
+            if rejected {
+                json!({})
+            } else {
+                json!({"overwrite":{"CommandLine":"keel run --compact -- git status"}})
+            },
+            "{field}"
+        );
     }
     let duplicate = original.to_string().replace(
         "\"CommandLine\":",
@@ -730,9 +958,9 @@ fn antigravity_rejects_permission_requests_ambiguous_arguments_and_unsafe_comman
         json!({})
     );
     for command in [
-        "rg --pre other needle",
+        "rg --json needle",
         "docker logs -f web",
-        "kubectl get secrets",
+        "kubectl delete pod web",
     ] {
         assert_eq!(fixture.antigravity(fixture.ag_request(command)), json!({}));
         assert_eq!(fixture.dispatch(payload(command)), json!({}));
@@ -783,9 +1011,18 @@ fn antigravity_checks_rtk_and_command_policy_without_changing_settings_or_blocki
         (&cli, json!({"permissions":{"deny":["unsandboxed(git)"]}})),
     ] {
         put(file, settings.to_string());
-        assert_eq!(fixture.antigravity(request.clone()), json!({}));
+        assert_eq!(
+            fixture.antigravity(request.clone()),
+            json!({"overwrite":{"CommandLine":"keel run --compact -- docker ps"}})
+        );
         put(file, "{}");
     }
+    put(
+        &config,
+        json!({"permissions":{"deny":["command(docker)"]}}).to_string(),
+    );
+    assert_eq!(fixture.antigravity(request.clone()), json!({}));
+    put(&config, "{}");
     assert_ne!(fixture.antigravity(request.clone()), json!({}));
     put(&config, r#"{"plugins":{"rtk":true},"plugins":{}}"#);
     assert_eq!(fixture.antigravity(request), json!({}));
@@ -854,10 +1091,7 @@ fn codex_requires_a_separate_registration_and_only_pairs_allow_with_an_exact_rew
         "cargo check --all-targets",
     ] {
         let mut input = fixture.codex_request(original);
-        let expected = json!({"hookSpecificOutput":{
-            "hookEventName":"PreToolUse","permissionDecision":"allow",
-            "updatedInput":{"command":format!("keel run --compact -- {original}")}
-        }});
+        let expected = allowed_command(&format!("keel run --compact -- {original}"));
         assert_eq!(fixture.codex(input.clone()), expected);
         input["permission_mode"] = json!("bypassPermissions");
         input["agent_id"] = json!("fixture");
@@ -969,10 +1203,7 @@ fn developer_commands_are_parsed_not_prefix_matched() {
         );
         assert_eq!(
             fixture.dispatch(payload(command)),
-            json!({"hookSpecificOutput":{
-                "hookEventName":"PreToolUse",
-                "updatedInput":{"command":format!("keel run --compact -- {command}")}
-            }}),
+            allowed_command(&format!("keel run --compact -- {command}")),
             "{command}"
         );
     }
@@ -983,16 +1214,12 @@ fn developer_commands_are_parsed_not_prefix_matched() {
         "git -C .. status",
         "git -C . -c core.pager=more log",
         "git -C src push origin main",
-        "git status --porcelain",
         "git log --format=%H",
         "git diff --no-index a b",
         "git diff --cached --output out",
         "cargo test --config other.toml",
         "cargo check -p ../other",
         "cargo fmt --all",
-        "cargo test -- --json",
-        "cargo test --features --message-format=json",
-        "cargo test -- --skip --format=json",
         "cargo build --target-dir /tmp",
         "pytest -p plugin",
         "pytest --junitxml=out.xml",
@@ -1001,27 +1228,18 @@ fn developer_commands_are_parsed_not_prefix_matched() {
         "uv run --no-sync python -c print",
         "uv run --no-sync ruff check --fix",
         "python -m pip install demo",
-        "node --test --watch",
         "node --test --test-reporter tap",
         "node node_modules/typescript/bin/tsc --outDir dist",
         "node other/node_modules/typescript/bin/tsc --noEmit",
-        "node node_modules/vitest/vitest.mjs run --watch",
         "node node_modules/eslint/bin/eslint.js --fix src",
         "node other.js",
         "bun run publish",
         "deno fmt src",
         "rg --pre other needle",
-        "rg -n \"$(whoami)\" src",
         "rg -n -e 'read file' --pre tool src",
-        "rg -n -e --json needle",
-        "rg -n 'one'|more",
-        "rg -n 'one' 'two' > file",
         "rg -n 'a; b' src",
         "rg -n \"bad $env:TEMP\" src",
-        "rg -n \"unclosed src",
         "rg -n 'one'\"two\"",
-        "rg -n 'foo\nbar' src",
-        "rg -n --glob '*.rs' --json needle src",
         "rg -n -C bad needle src",
         "rg -n -e",
         "rg --files",
@@ -1053,7 +1271,31 @@ fn developer_commands_are_parsed_not_prefix_matched() {
         "dotnet build @args",
         "ruff check --fix src",
         "npm run deploy",
-        "go test ./...;whoami",
+    ] {
+        assert_eq!(
+            fixture.codex(fixture.codex_request(command)),
+            allowed_command(&format!("keel run --compact -- {command}")),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        fixture.codex(fixture.codex_request("go test ./...;whoami")),
+        allowed_command("keel run --compact -- go test ./...;keel run --compact -- whoami")
+    );
+    for command in [
+        "git status --porcelain",
+        "cargo test -- --json",
+        "cargo test --features --message-format=json",
+        "cargo test -- --skip --format=json",
+        "node --test --watch",
+        "node node_modules/vitest/vitest.mjs run --watch",
+        "rg -n \"$(whoami)\" src",
+        "rg -n -e --json needle",
+        "rg -n 'one'|more",
+        "rg -n 'one' 'two' > file",
+        "rg -n \"unclosed src",
+        "rg -n 'foo\nbar' src",
+        "rg -n --glob '*.rs' --json needle src",
     ] {
         assert_eq!(
             fixture.codex(fixture.codex_request(command)),
@@ -1168,27 +1410,21 @@ fn bash_hooks_accept_explicit_operations_without_executing_them() {
         let actual = fixture.codex(fixture.codex_request(command));
         assert_eq!(
             actual,
-            json!({"hookSpecificOutput":{
-                "hookEventName":"PreToolUse","permissionDecision":"allow",
-                "updatedInput":{"command":format!("keel run --compact -- {command}")}
-            }}),
+            allowed_command(&format!("keel run --compact -- {command}")),
             "{command}"
         );
     }
     for command in ["docker ps", "kubectl get pods"] {
         assert_eq!(
             fixture.dispatch(payload(command)),
-            json!({"hookSpecificOutput":{
-                "hookEventName":"PreToolUse",
-                "updatedInput":{"command":format!("keel run --compact -- {command}")}
-            }})
+            allowed_command(&format!("keel run --compact -- {command}"))
         );
     }
     assert_eq!(fixture.snapshot(), before);
 }
 
 #[test]
-fn codex_rejects_mutations_streams_secrets_and_unrecognized_operations() {
+fn codex_rewrites_general_operations_and_skips_streams_wrappers_and_denials() {
     let fixture = Fixture::marked();
     fixture.ok(CODEX_INSTALL);
     for command in [
@@ -1197,17 +1433,14 @@ fn codex_rejects_mutations_streams_secrets_and_unrecognized_operations() {
         "docker compose config",
         "docker compose down",
         "docker compose -f compose.yml up -d",
-        "docker compose logs -f --tail 50",
         "docker logs api",
         "docker logs --tail all api",
         "docker logs --tail -1 api",
         "docker logs --tail=10001 app",
         "docker logs -n10 --tail 50 app",
         "docker logs --since --tail 100 10m app",
-        "docker logs --tail=1 --follow api",
         "docker stats",
         "docker stats --no-stream=false",
-        "docker ps --format json",
         "docker ps -q",
         "podman system prune",
         "docker --host tcp://remote ps",
@@ -1219,35 +1452,23 @@ fn codex_rejects_mutations_streams_secrets_and_unrecognized_operations() {
         "kubectl describe secret/x",
         "kubectl describe pod/api",
         "kubectl describe service/api --kubeconfig foo",
-        "kubectl config view --raw",
-        "kubectl get pods -o json",
-        "kubectl -n prod get nodes --output=yaml",
-        "kubectl get pods --raw /api",
-        "kubectl get pods --watch",
         "kubectl get pods --token fake",
         "kubectl get --kubeconfig file pods",
         "kubectl get pods --sort-by=.data.token",
         "kubectl top pods --as root",
-        "kubectl delete pod demo",
         "kubectl apply -f web.yaml",
         "kubectl logs web --tail=-1",
         "kubectl logs web --tail=5 --tail=10",
-        "kubectl events --watch",
-        "kubectl logs web -f --tail=20",
         "kubectl logs app",
         "kubectl rollout status deployment/api",
         "kubectl rollout restart deployment/api",
         "helm get values api",
         "helm upgrade api charts/api",
-        "helm list --output json",
         "systemctl restart nginx",
         "systemctl status --host remote api",
         "systemctl show api",
-        "journalctl -n 10 -f",
         "journalctl -u -n100 api",
-        "journalctl -n 20 --output=json",
         "journalctl --vacuum-time=1d",
-        "tail -f app.log",
         "tail -n 10 /var/log/../../private.log",
         "head -n 10 .env",
         "df --output=source",
@@ -1257,18 +1478,14 @@ fn codex_rejects_mutations_streams_secrets_and_unrecognized_operations() {
         "vmstat 2",
         "grep -n pattern",
         "grep -n -f patterns.txt src",
-        "npm ls --json",
         "tasklist /fo csv",
         "gh run rerun 100",
         "gh run view 100 --log",
-        "gh run list --json name",
         "gh auth token",
         "gh pr merge 42",
         "glab ci run",
         "aws configure list",
-        "aws codebuild list-builds --output json --no-cli-pager",
         "aws codepipeline list-pipelines",
-        "terraform apply",
         "terraform plan",
         "terraform show",
         "terraform validate -json",
@@ -1282,16 +1499,46 @@ fn codex_rejects_mutations_streams_secrets_and_unrecognized_operations() {
         "git worktree remove tmp",
         "git stash pop",
         "uv pip install foo",
-        "python -m pip list --format json",
         "black src",
         "poetry publish",
-        "node node_modules/jest/bin/jest.js --ci --watch",
         "node node_modules/prettier/bin/prettier.cjs --write src",
         "bazel run //app:deploy",
         "zig build install",
         "php -r run",
         "ruby -e run",
-        "docker ps && whoami",
+    ] {
+        assert_eq!(
+            fixture.codex(fixture.codex_request(command)),
+            allowed_command(&format!("keel run --compact -- {command}")),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        fixture.codex(fixture.codex_request("docker ps && whoami")),
+        allowed_command("keel run --compact -- docker ps && keel run --compact -- whoami")
+    );
+    for command in [
+        "docker compose logs -f --tail 50",
+        "docker logs --tail=1 --follow api",
+        "docker ps --format json",
+        "kubectl config view --raw",
+        "kubectl get pods -o json",
+        "kubectl -n prod get nodes --output=yaml",
+        "kubectl get pods --raw /api",
+        "kubectl get pods --watch",
+        "kubectl delete pod demo",
+        "kubectl events --watch",
+        "kubectl logs web -f --tail=20",
+        "helm list --output json",
+        "journalctl -n 10 -f",
+        "journalctl -n 20 --output=json",
+        "tail -f app.log",
+        "npm ls --json",
+        "gh run list --json name",
+        "aws codebuild list-builds --output json --no-cli-pager",
+        "terraform apply",
+        "python -m pip list --format json",
+        "node node_modules/jest/bin/jest.js --ci --watch",
         "kubectl get pods | more",
         "sudo systemctl status api",
         "keel run --compact -- docker ps",
@@ -1332,7 +1579,19 @@ fn codex_never_answers_approval_requests_or_ambiguous_inputs() {
     ] {
         let mut request = original.clone();
         request[field] = value;
-        assert_eq!(fixture.codex(request), json!({}), "{field}");
+        if matches!(field, "permissionDecision" | "cwd" | "turn_id") {
+            assert_eq!(
+                fixture.codex(request),
+                allowed_command("keel run --compact -- git status")
+            );
+        } else if request["tool_input"]["timeout"] == 100 {
+            assert_eq!(
+                fixture.codex(request),
+                allowed(json!({"command":"keel run --compact -- git status","timeout":100}))
+            );
+        } else {
+            assert_eq!(fixture.codex(request), json!({}), "{field}");
+        }
     }
     let duplicate = original
         .to_string()
@@ -1433,7 +1692,7 @@ fn reminders_and_compact_have_independent_reversible_lifecycles() {
     );
     assert_eq!(
         fixture.settings()["hooks"]["PreToolUse"][1],
-        json!({"matcher":"^Bash$","hooks":[{"type":"command","command":COMPACT}]})
+        json!({"matcher":"^(Bash|PowerShell)$","hooks":[{"type":"command","command":COMPACT}]})
     );
     assert_eq!(reminder().stdout, original.stdout);
     let before = fixture.snapshot();
@@ -1597,7 +1856,7 @@ fn redirected_settings_are_never_project_edits_or_snapshot_targets() {
 }
 
 #[test]
-fn later_rtk_or_shell_policy_disables_rewrite_but_does_not_prevent_rollback() {
+fn later_rtk_disable_or_deny_suppresses_rewrite_but_does_not_prevent_rollback() {
     let fixture = Fixture::marked();
     let foreign = json!({"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"command":"rtk other"}]}],
         "Stop":[{"command":"rtk report"}]}});
@@ -1609,7 +1868,10 @@ fn later_rtk_or_shell_policy_disables_rewrite_but_does_not_prevent_rollback() {
             &fixture.project.join(LOCAL),
             json!({"permissions":{kind:["Bash(git *)"]}}).to_string(),
         );
-        assert_eq!(fixture.dispatch(payload("git status")), json!({}));
+        assert_eq!(
+            fixture.dispatch(payload("git status")) == json!({}),
+            kind == "deny"
+        );
     }
     for policy in [
         json!({"sandbox":{"enabled":true}}),
@@ -1617,7 +1879,10 @@ fn later_rtk_or_shell_policy_disables_rewrite_but_does_not_prevent_rollback() {
         json!({"disableAllHooks":true}),
     ] {
         put(&fixture.project.join(LOCAL), policy.to_string());
-        assert_eq!(fixture.dispatch(payload("git status")), json!({}));
+        assert_eq!(
+            fixture.dispatch(payload("git status")) == json!({}),
+            policy["disableAllHooks"] == true
+        );
     }
     let other = rtk("rtk rewrite").to_string();
     put(&fixture.project.join(LOCAL), &other);
@@ -1719,7 +1984,7 @@ fn compact_repair_keeps_foreign_groups_and_does_not_widen_the_matcher() {
         fixture.settings(),
         json!({"hooks":{"PreToolUse":[
             {"matcher":"Bash|Write","hooks":[foreign]},
-            {"matcher":"^Bash$","hooks":[entry]}
+            {"matcher":"^(Bash|PowerShell)$","hooks":[entry]}
         ]}})
     );
     fixture.ok(REMOVE);
@@ -1769,7 +2034,7 @@ fn migration_preserves_compact_and_ablation_restores_exact_bytes_only_after_conf
     assert_eq!(
         fixture.settings(),
         json!({"hooks":{
-            "PreToolUse":[{"matcher":"^Bash$","hooks":[{"type":"command","name":"keel-reminder","command":"rtk rewrite"}]}],
+            "PreToolUse":[{"matcher":"^(Bash|PowerShell)$","hooks":[{"type":"command","name":"keel-reminder","command":"rtk rewrite"}]}],
             "Stop":[{"command":"keep"}]
         }})
     );
