@@ -121,6 +121,10 @@ pub(crate) struct Transcript {
 }
 
 impl Transcript {
+    pub(super) fn fits_budget(&self) -> bool {
+        self.payload.bytes <= super::ledger::cache_budget()
+    }
+
     pub(super) fn publish(self, store: &Locked) -> Result<(String, Payload)> {
         let id = private::opaque_id()?;
         store.publish(&id, self.stage, self.payload.bytes)?;
@@ -258,7 +262,8 @@ impl Recovery {
             redacted: entry.redacted,
             preview: range.is_none() && end.is_some(),
             clipped,
-            credit: (!entry.recovered).then_some(Credit { project, entry }),
+            // A repeat delivery refreshes recency without earning another recovery.
+            credit: Some(Credit { project, entry }),
         })
     }
 

@@ -1,6 +1,6 @@
 use super::formats::{JsonPrefix, TerminalText};
 use super::reducer::BLOCK_BYTES;
-use super::{Family, Profile, Reducer};
+use super::{Family, Profile, Reducer, rewrite, win_exec};
 use crate::compact_store::{Stream, Transcript, chunks};
 use command_group::CommandGroup;
 use std::ffi::OsString;
@@ -14,6 +14,10 @@ pub struct Completion {
     pub family: &'static str,
     pub input_chars: u64,
     pub output_chars: u64,
+    /// Source lines removed, excluding summary notices inserted in their place.
+    pub omitted_lines: usize,
+    /// Evidence was cut short, as distinct from routine lines being folded.
+    pub truncated: bool,
     pub(crate) retained: Option<Transcript>,
 }
 
@@ -21,6 +25,8 @@ pub struct Completion {
 struct Meter {
     input: u64,
     output: u64,
+    omitted_lines: usize,
+    truncated: bool,
     original: Stream,
 }
 
@@ -29,6 +35,25 @@ impl Meter {
         self.input += original.chars().count() as u64;
         self.output += display.chars().count() as u64;
         self.original.push(original);
+        if original != display {
+            // Reducer::block returns the rendered block, including notices.
+            let mut kept = 0;
+            for line in display.lines() {
+                if matches!(
+                    line,
+                    "[truncated]" | "[truncated: evidence may be incomplete]"
+                ) {
+                    self.truncated = true;
+                } else if !(line.starts_with("[compact: ") && line.ends_with(" lines omitted]")
+                    || line.starts_with("[compact log: ")
+                    || line.starts_with("[compact diff: ")
+                    || line.ends_with(" identical context lines omitted here]"))
+                {
+                    kept += 1;
+                }
+            }
+            self.omitted_lines += original.lines().count().saturating_sub(kept);
+        }
     }
 
     fn finish(self, other: Self, family: Family) -> Completion {
@@ -36,6 +61,8 @@ impl Meter {
             family: family.id(),
             input_chars: self.input + other.input,
             output_chars: self.output + other.output,
+            omitted_lines: self.omitted_lines + other.omitted_lines,
+            truncated: self.truncated || other.truncated,
             retained: self.original.finish(other.original),
         }
     }
@@ -95,15 +122,13 @@ fn transfer(
     interactive: bool,
     original: Stream,
 ) -> io::Result<Option<Meter>> {
-    if family == Family::Generic {
-        return passthrough(&[], source, target);
-    }
     let mut meter = Meter {
         original: family.transcript_stream(original),
         ..Meter::default()
     };
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 8192];
+    let mut progress = false;
     let mut prefix = if family == Family::Json {
         JsonPrefix::Human
     } else {
@@ -116,8 +141,21 @@ fn transfer(
         };
         let bytes = &chunk[..size];
         buffer.extend_from_slice(bytes);
+        if interactive {
+            // A progress update may span several short reads. A newline
+            // ends the update, so a later prompt still gets immediate I/O.
+            if let Some(i) = bytes.iter().rposition(|b| *b == b'\n') {
+                progress = bytes[i + 1..].contains(&b'\r');
+            } else {
+                progress |= bytes.contains(&b'\r');
+            }
+        }
         if bytes.contains(&0)
-            || (interactive && size != 0 && size < chunk.len() && !bytes.ends_with(b"\n"))
+            || (interactive
+                && size != 0
+                && size < chunk.len()
+                && !progress
+                && !bytes.ends_with(b"\n"))
         {
             return passthrough(&buffer, source, target);
         }
@@ -130,6 +168,11 @@ fn transfer(
             buffer[..BLOCK_BYTES]
                 .iter()
                 .rposition(|byte| *byte == b'\n')
+                .or_else(|| {
+                    buffer[..BLOCK_BYTES]
+                        .iter()
+                        .rposition(|byte| *byte == b'\r')
+                })
                 .map(|index| index + 1)
         } else {
             None
@@ -180,6 +223,13 @@ fn transfer(
         }
         if !body.is_empty() {
             let display = Reducer::block(family, body);
+            // Generic retains its own success-line recognition. For otherwise
+            // unclassified logs, also fold repeated ordinary lines.
+            let display = if family == Family::Generic && display == body && body.contains('\n') {
+                Reducer::block(Family::Log, body)
+            } else {
+                display
+            };
             target.write_all(display.as_bytes())?;
             meter.add(body, &display);
         }
@@ -192,7 +242,10 @@ fn transfer(
 }
 
 pub fn filter(family: Family, root: Option<&Path>) -> io::Result<Option<Completion>> {
-    if family != Family::Json && Profile::current() == Profile::Full {
+    // Unknown stdin formats still require exact forwarding. Generic reduction
+    // is enabled only by an explicit run --compact.
+    if family == Family::Generic || (family != Family::Json && Profile::current() == Profile::Full)
+    {
         io::copy(&mut io::stdin().lock(), &mut io::stdout().lock())?;
         return Ok(None);
     }
@@ -229,24 +282,13 @@ pub fn run(
             "missing executable",
         ));
     };
-    #[cfg(windows)]
-    if std::path::Path::new(program)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "run requires a native executable, not a batch script",
-        ));
-    }
-    let mut command = Command::new(program);
-    command.args(args);
+    let mut command = win_exec::prepare_command(program, args)?;
     let terminal = io::stdout().is_terminal() && io::stderr().is_terminal();
     let family = Family::from_argv(argv);
     if full
         || Profile::current() == Profile::Full
         || (!compact && !terminal)
-        || !family.can_filter(argv, terminal)
+        || !can_filter(family, argv, compact, terminal)
     {
         return inherit(&mut command).map(|status| (status, None));
     }
@@ -299,6 +341,18 @@ pub fn run(
         }
     };
     Ok((status, completion))
+}
+
+fn can_filter(family: Family, argv: &[OsString], compact: bool, terminal: bool) -> bool {
+    if family != Family::Generic {
+        return family.can_filter(argv, terminal);
+    }
+    compact
+        && argv[1..]
+            .iter()
+            .map(|s| s.to_str())
+            .collect::<Option<Vec<_>>>()
+            .is_some_and(|args| !rewrite::machine_output(&args))
 }
 
 #[cfg(unix)]
@@ -370,6 +424,96 @@ mod signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_is_opt_in_and_preserves_machine_data() {
+        for (arg, compact, expected) in [
+            ("test", true, true),
+            ("test", false, false),
+            ("--json", true, false),
+            ("--format=json", true, false),
+            ("--null", true, false),
+        ] {
+            let argv = ["tool".into(), arg.into()];
+            for terminal in [true, false] {
+                assert_eq!(
+                    can_filter(Family::Generic, &argv, compact, terminal),
+                    expected
+                );
+            }
+        }
+        for raw in [
+            b"{\"items\":[]}\r\n".as_slice(),
+            b"[ 1,2 ]\n",
+            b"hello\0world",
+            b"\xff\xfe",
+        ] {
+            let mut display = Vec::new();
+            assert!(
+                transfer(raw, &mut display, Family::Generic, false, Stream::default())
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(display, raw);
+        }
+    }
+
+    #[test]
+    fn progress_across_short_reads_keeps_filtering_and_combines_metrics() {
+        let text = format!(
+            "\r10%\r20%\n{}warn: important\n",
+            "test mod::case ... ok\n".repeat(100)
+        );
+        let reader = ShortReads {
+            input: text.as_bytes(),
+            sizes: &[1, 2, 3, 8192],
+            index: 0,
+        };
+        let mut display = Vec::new();
+        let out = transfer(
+            reader,
+            &mut display,
+            Family::Generic,
+            true,
+            Stream::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let log = "another ordinary line\n".repeat(70);
+        let err = transfer(
+            log.as_bytes(),
+            &mut display,
+            Family::Generic,
+            true,
+            Stream::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let completion = out.finish(err, Family::Generic);
+        let display = String::from_utf8(display).unwrap();
+        assert!(display.contains("warn: important"));
+        assert!(display.contains("100 routine lines omitted"));
+        assert!(display.contains("69 repeated lines omitted"));
+        assert_eq!(completion.omitted_lines, 169);
+        assert!(!completion.truncated);
+        assert_eq!(completion.input_chars, (text.len() + log.len()) as u64);
+        assert_eq!(completion.output_chars, display.len() as u64);
+    }
+
+    #[test]
+    fn repeated_carriage_return_frames_do_not_overflow_the_block() {
+        let raw = "\rprogress".repeat(BLOCK_BYTES / 8);
+        let mut display = Vec::new();
+        let result = transfer(
+            raw.as_bytes(),
+            &mut display,
+            Family::Generic,
+            true,
+            Stream::default(),
+        );
+        assert!(result.unwrap().is_some());
+        assert_eq!(display, raw.as_bytes());
+    }
 
     struct ShortReads<'a> {
         input: &'a [u8],

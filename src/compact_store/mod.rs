@@ -7,6 +7,8 @@ mod sync;
 #[cfg(test)]
 mod tests;
 mod transcript;
+#[cfg(test)]
+mod v5_tests;
 
 use crate::{context_client, paths};
 use anyhow::{Context, Result, ensure};
@@ -85,8 +87,10 @@ pub(crate) fn record(
     }
     let project = Project::open(root)?;
     let (locked, mut ledger) = Ledger::open(&project.root, true)?;
+    // Discard oversized stages before fsync and publication. The aggregate
+    // run is still recorded, without evicting other recoverable captures.
     let payload = retained
-        .filter(|_| mode == Storage::Output)
+        .filter(|text| mode == Storage::Output && text.fits_budget())
         .and_then(|text| text.publish(locked.as_ref()?).ok());
     let (destination, automatic) = context_client::usage::binding(&project.root);
     let run = Run {
@@ -133,8 +137,10 @@ pub(crate) fn list(root: &Path) -> Result<Vec<OutputInfo>> {
 }
 
 fn list_project(project: Project, limit: usize) -> Result<Vec<OutputInfo>> {
-    let (locked, ledger) = Ledger::open(&project.root, false)?;
+    let (locked, mut ledger) = Ledger::open(&project.root, false)?;
     let now = Utc::now();
+    // Recovery changes eviction order, but listings still show newest captures first.
+    ledger.entries.sort_by_key(|entry| entry.created);
     let sources: std::collections::HashSet<_> = ledger
         .buckets
         .iter()
@@ -185,26 +191,39 @@ pub(crate) fn show(root: &Path, id: &str, full: bool, lines: Option<&str>) -> Re
 }
 
 fn recover(project: Project, id: &str, full: bool, lines: Option<&str>) -> Result<Recovery> {
-    ensure!(ledger::hex(id, 32), UNAVAILABLE);
+    ensure!(
+        (8..=32).contains(&id.len()) && ledger::hex(id, id.len()),
+        UNAVAILABLE
+    );
     let range = lines.map(line_range).transpose()?;
     let (locked, mut ledger) = Ledger::open(&project.root, false)?;
     let now = Utc::now();
-    let index = ledger
-        .entries
-        .iter()
-        .position(|entry| entry.id == id)
-        .context(UNAVAILABLE)?;
-    let entry = &ledger.entries[index];
-    ensure!(
-        ledger.buckets.iter().any(|bucket| {
-            bucket.snapshot.workspace_key == project.key && entry.matches(&bucket.snapshot)
-        }),
-        UNAVAILABLE
-    );
-    if !entry.current(now) {
-        ledger.save_recovery(locked, now)?;
-        anyhow::bail!(UNAVAILABLE);
+    let mut index = None;
+    let mut expired = false;
+    for (i, entry) in ledger.entries.iter().enumerate() {
+        if !entry.id.starts_with(id)
+            || !ledger.buckets.iter().any(|bucket| {
+                bucket.snapshot.workspace_key == project.key && entry.matches(&bucket.snapshot)
+            })
+        {
+            continue;
+        }
+        if !entry.current(now) {
+            expired = true;
+            continue;
+        }
+        ensure!(
+            index.is_none(),
+            "Ambiguous output ID prefix; provide more hex characters"
+        );
+        index = Some(i);
     }
+    let Some(index) = index else {
+        if expired {
+            ledger.save_recovery(locked, now)?;
+        }
+        anyhow::bail!(UNAVAILABLE);
+    };
     let entry = ledger.entries.swap_remove(index);
     drop(ledger);
     Recovery::open(locked.context(UNAVAILABLE)?, project, entry, full, range)
@@ -260,11 +279,13 @@ impl Credit {
         );
         let (locked, mut current) = Ledger::open(&project.root, false)?;
         let now = Utc::now();
-        let entry = current
+        let index = current
             .entries
-            .iter_mut()
-            .find(|entry| entry.same_capture(&self.entry) && entry.current(now))
+            .iter()
+            .position(|entry| entry.same_capture(&self.entry) && entry.current(now))
             .context(UNAVAILABLE)?;
+        let most_recent = index + 1 == current.entries.len();
+        let entry = &mut current.entries[index];
         let bucket = current
             .buckets
             .iter_mut()
@@ -272,7 +293,7 @@ impl Credit {
                 bucket.snapshot.workspace_key == project.key && entry.matches(&bucket.snapshot)
             })
             .context(UNAVAILABLE)?;
-        if entry.recovered {
+        if entry.recovered && most_recent {
             return Ok(());
         }
         if let Some(payload) = &entry.payload {
@@ -281,12 +302,17 @@ impl Credit {
                 .context(UNAVAILABLE)?
                 .output(&entry.id, payload.bytes)?;
         }
-        entry.recovered = true;
-        bucket.snapshot.recovered_runs += 1;
-        bucket.snapshot.revision += 1;
+        let first = !entry.recovered;
+        if first {
+            entry.recovered = true;
+            bucket.snapshot.recovered_runs += 1;
+            bucket.snapshot.revision += 1;
+        }
         let destination = bucket.destination.clone();
+        current.entries[index..].rotate_left(1);
         current.save_recovery(locked, now)?;
-        if schedule
+        if first
+            && schedule
             && let Some(scope) = destination
             && context_client::usage::automatic(&project.root).as_ref() == Some(&scope)
             && let Ok(Some(store)) = private::Locked::open(&project.root, false)

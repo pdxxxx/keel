@@ -12,8 +12,17 @@ use std::{
 const MAX_COUNT: u64 = 9_007_199_254_740_991;
 const VERSION: u8 = 5;
 const TTL: i64 = 24 * 60 * 60;
+const MIB: u64 = 1024 * 1024;
 const INVALID: &str = "Invalid or damaged Compact ledger";
 const FULL: &str = "Compact ledger capacity reached";
+
+pub(super) fn cache_budget() -> u64 {
+    std::env::var("KEEL_COMPACT_MAX_CACHE_MB")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|mb| mb.checked_mul(MIB))
+        .unwrap_or(256 * MIB)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +43,10 @@ pub(super) fn family(value: &str) -> &str {
     match value {
         "cargo-test" | "cargo-build" | "git-status" | "git-diff" | "git-log" | "pytest"
         | "node-test" | "rg" | "json" | "log" => value,
+        "git-action" => "git-status",
+        "cargo-check" | "cargo-clippy" => "cargo-build",
+        "file-list" | "file-read" | "js-build" | "go-test" | "developer" | "ops-log"
+        | "ops-table" => "log",
         _ => "generic",
     }
 }
@@ -125,6 +138,12 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    fn bytes(&self) -> u64 {
+        self.payload
+            .as_ref()
+            .map_or(self.text.len() as u64, |p| p.bytes)
+    }
+
     pub(super) fn same_capture(&self, other: &Self) -> bool {
         self.id == other.id
             && self.source_id == other.source_id
@@ -262,11 +281,12 @@ impl Ledger {
         Ok((locked, ledger))
     }
 
-    pub(super) fn save(&self, locked: &Option<private::Locked>) -> Result<()> {
+    pub(super) fn save(&mut self, locked: &Option<private::Locked>) -> Result<()> {
+        self.limit_size();
         let store = locked.as_ref().context(INVALID)?;
         store.save(&self.encode()?)?;
-        for (id, payload) in &self.retired {
-            let _ = store.discard(id, payload);
+        for (id, payload) in self.retired.drain(..) {
+            let _ = store.discard(&id, &payload);
         }
         Ok(())
     }
@@ -277,12 +297,39 @@ impl Ledger {
         now: DateTime<Utc>,
     ) -> Result<()> {
         self.expire(now);
+        self.limit_size();
         let store = locked.context(INVALID)?;
         store.save(&self.encode()?)?;
         store.cleanup_after_unlock(self.retired);
         Ok(())
     }
 
+    // Entries are ordered least to most recently used. Keep the original capture
+    // time for TTL and daily accounting, including after a successful recovery.
+    fn limit_size(&mut self) {
+        let mut remaining = cache_budget();
+        let keep = self
+            .entries
+            .iter()
+            .rev()
+            .take_while(|entry| {
+                if let Some(rest) = remaining.checked_sub(entry.bytes()) {
+                    remaining = rest;
+                    true
+                } else {
+                    false
+                }
+            })
+            .count();
+        for entry in self.entries.drain(..self.entries.len() - keep) {
+            if let Some(payload) = entry.payload {
+                self.retired.push((entry.id, payload));
+            }
+        }
+    }
+
+    // Only capture and recovery drive expiry. A sync acknowledgement must
+    // not advance the retention clock or discard unrelated daily buckets.
     pub(super) fn expire(&mut self, now: DateTime<Utc>) {
         self.entries.retain_mut(|entry| {
             if now.timestamp() - entry.created < TTL {
@@ -298,6 +345,16 @@ impl Ledger {
     }
 
     pub(super) fn record(&mut self, run: Run<'_>, now: DateTime<Utc>) -> Result<Option<String>> {
+        let budget = cache_budget();
+        // A single over-budget capture cannot fit. Avoid sacrificing the rest
+        // of the cache or returning an ID that would already be unavailable.
+        let transcript = run.transcript.filter(|(id, payload)| {
+            if payload.bytes <= budget {
+                return true;
+            }
+            self.retired.push((id.clone(), payload.clone()));
+            false
+        });
         self.expire(now);
         let day = now.date_naive().to_string();
         let family = family(run.family);
@@ -351,7 +408,7 @@ impl Ledger {
             .context(FULL)?;
         ensure!(snapshot.valid(), FULL);
         bucket.expansion += run.output_chars.saturating_sub(run.input_chars);
-        let Some((id, payload)) = run.transcript else {
+        let Some((id, payload)) = transcript else {
             return Ok(None);
         };
         self.entries.push(Entry {
