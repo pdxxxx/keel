@@ -98,7 +98,7 @@ The lexical engine inserts `keel run --compact --` before eligible programs. It 
 
 ### Host responses
 
-The five JSON registrations call `keel hook emit --host <host> --compact`. The read-only handler has a 250 ms work budget, accepts up to 64 KiB of input and emits a proposal smaller than 16 KiB. Codex and Antigravity also require a matching installation in a single scope. It exits 0 with `{}` on timeout, malformed input, detected conflicts or no rewrite. An accepted wrapper still needs a working executable. Keel never answers `PermissionRequest` or sends a standalone allow.
+The five JSON registrations call `keel hook emit --host <host> --compact`. The read-only handler has a 1 s work budget, accepts up to 64 KiB of input and emits a proposal smaller than 16 KiB. Codex and Antigravity also require a matching installation in a single scope. It exits 0 with `{}` on timeout, malformed input, detected conflicts or no rewrite. An accepted wrapper still needs a working executable. Keel never answers `PermissionRequest` or sends a standalone allow.
 
 | Host | Input and response on a match |
 | --- | --- |

@@ -460,7 +460,7 @@ pub(crate) fn emit(host: Host) {
                 let _ = sender.send(proposal(host));
             })
             .ok()
-            .and_then(|_| receiver.recv_timeout(Duration::from_millis(250)).ok())
+            .and_then(|_| receiver.recv_timeout(Duration::from_millis(1000)).ok())
             .flatten()
     } else {
         None
