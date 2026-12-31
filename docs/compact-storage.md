@@ -9,7 +9,7 @@ in the Keel process environment **before running sensitive commands**:
 | --- | --- |
 | Unset | Measure eligible output. Save complete plain-text transcripts except for recognized operations and inventory views. |
 | `full` | Save complete eligible transcripts, including operations and inventory views, in plain text. |
-| `counts` | Keep measurements without storing new transcripts. Existing IDs remain readable. |
+| `counts` | Keep measurements. Existing CLI list, preview, `--lines` and `--full` remain available. |
 | `off` or an unknown value | Disable recording, reading and uploading. |
 
 [Operations and CI](./compact-hooks.md#operations-and-ci) views use the `log` measurement bucket. For matched commands, the default counts-only rule applies to both native streams and to recognized verification gates. This is a command classification, not secret detection. Piping text into `keel compact --format log` does not identify its original command and follows the normal text storage policy.
@@ -27,6 +27,9 @@ keel output list --json
 keel output show <id>
 keel output show <id> --full
 keel output show <id> --lines 4:12 --json
+keel output show <id> --file src/lib.rs
+keel output show <id> --match 'error[E0308]'
+keel output show <id> --errors --json
 ```
 
 Use the same marked repository (or `-C` pointing into it). Keel resolves the
@@ -52,6 +55,35 @@ to stderr; JSON provides `text`, `partial`, `redacted`, `preview` and
 `clipped` instead. Successful JSON responses also use Keel's local root
 envelope. Do not confuse it with the upload payload.
 
+Choose one of `--full`, `--lines`, `--file`, `--match` and `--errors`. The last three
+require default or full storage. After checking the entire capture, Keel
+filters original records in order and preserves duplicates, line endings
+and the final newline state. A filter with zero matches succeeds with empty
+stdout or an empty JSON `text` string. It earns zero recovery credit.
+
+- `--match` finds a case-sensitive literal within each line. Punctuation is
+  literal. Supply 1–4,096 UTF-8 bytes without CR, LF or NUL. Use
+  `--match=-flag` for a leading dash.
+- `--file` compares an exact repository-relative path as text, including
+  case and separators. Keel never opens that path. Use up to 4,096 UTF-8
+  bytes and omit drive letters, absolute paths, empty components, `.`,
+  `..`, quotes, colons, controls, outer whitespace and rename arrows.
+  Supported records include numbered `rg` hits (`path:line:body`, also
+  with a column), Git short `XY path` status, standard tab-indented
+  modified/deleted/new-file labels and unified diff header pairs with
+  counted `@@` hunks. Both patch paths must agree after paired `a/` and
+  `b/` prefixes, with `/dev/null` allowed for creations and deletions.
+  Keel skips ambiguous headers, quoted paths and renames. A matching
+  Git patch can include its original `diff --git`, index and file-mode rows.
+- `--errors` recognizes diagnostic markers such as `error[E0308]`, `FAILED`,
+  panic, fatal, traceback and exception headers, plus an optional Rust
+  location and up to eight consecutive stack or source-context rows.
+  File and diagnostic recognition examines the first 16 KiB of a line.
+  A match returns the entire line. Literal matching scans all bytes.
+
+See [local MCP output recovery](./compact-output-mcp.md) for the separate
+process opt-in and response limits.
+
 ## Local measurements
 
 ```sh
@@ -71,8 +103,8 @@ input/output character counts, **not** bytes or preview lengths.
 negative. This is not a tokenizer, cost or billable usage. Search savings
 are unavailable. Recovery rate is distinct recovered records divided by
 runs (null with no runs). The first successful `output show` for an ID
-counts once in the original run's UTC bucket, whether it prints a preview,
-a range or the full text. Keel waits for the requested output to finish
+with nonempty text counts once in the original run's UTC bucket across
+previews, ranges, selectors, full reads and opted-in MCP reads. Keel waits for the requested output to finish
 writing and flushing. Opening an ID, an in-flight read, a failed write or
 a broken pipe does not count, even if the shell treats a broken pipe as
 success. Repeat and concurrent successful reads do not add more credit.
@@ -80,7 +112,8 @@ success. Repeat and concurrent successful reads do not add more credit.
 If saving the count fails **after** delivery, Keel reports that separately
 on stderr and does not print the output again. You can read the same ID
 again without rerunning the command or double-counting. Existing recovery
-counts are not recalculated. A new credit schedules the revised counters.
+counts are not recalculated. A new CLI credit can schedule the revised
+counters. MCP output reads update local counters only.
 
 ## What is stored
 

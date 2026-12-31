@@ -9,6 +9,27 @@ pub use formats::Family;
 pub use reducer::{Outcome, Reducer, Summary, finish};
 pub use runner::{Completion, filter, run};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Safe,
+    Balanced,
+    Aggressive,
+    Full,
+}
+
+impl Profile {
+    fn current() -> Self {
+        static PROFILE: std::sync::LazyLock<Profile> =
+            std::sync::LazyLock::new(|| match std::env::var("KEEL_COMPACT_PROFILE").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("balanced") => Profile::Balanced,
+                Ok("aggressive") => Profile::Aggressive,
+                Ok("full") => Profile::Full,
+                _ => Profile::Safe,
+            });
+        *PROFILE
+    }
+}
+
 impl Family {
     fn transcript_stream(
         self,

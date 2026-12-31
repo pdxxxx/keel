@@ -2,6 +2,7 @@ use super::{
     Credit, Project, Storage, UNAVAILABLE,
     ledger::{Entry, Payload},
     private::{self, Locked, Stage},
+    select::{self, Filter},
     storage,
 };
 use anyhow::{Context, Result, ensure};
@@ -172,6 +173,7 @@ pub(crate) struct Recovery {
     reader: Box<dyn Source>,
     length: u64,
     credit: Option<Credit>,
+    pub(super) filter: Option<Filter>,
     pub(super) partial: bool,
     pub(super) redacted: bool,
     pub(super) preview: bool,
@@ -251,6 +253,7 @@ impl Recovery {
         Ok(Self {
             reader,
             length: end.unwrap_or(position) - start,
+            filter: None,
             partial: entry.partial,
             redacted: entry.redacted,
             preview: range.is_none() && end.is_some(),
@@ -273,22 +276,70 @@ impl Recovery {
         let mut output = io::BufWriter::new(sink);
         let result = self.write_to(json, &mut output, notices);
         drop(output.into_parts());
-        result?;
-        if let Some(credit) = credit {
-            credit.commit().map_err(|_| {
+        if result? && let Some(credit) = credit {
+            credit.commit(true).map_err(|_| {
                 anyhow::anyhow!("Output delivered, but recovery accounting could not be confirmed")
             })?;
         }
         Ok(())
     }
 
+    fn visit(&mut self, mut emit: impl FnMut(&str) -> io::Result<()>) -> Result<bool> {
+        let mut delivered = false;
+        let mut accept = |part: &str| {
+            delivered |= !part.is_empty();
+            emit(part)
+        };
+        if let Some(filter) = self.filter.take() {
+            select::scan(&mut self.reader, self.length, filter, &mut accept)?;
+        } else {
+            let mut source = self.reader.by_ref().take(self.length);
+            chunks(&mut source, &mut accept)?;
+            ensure!(source.limit() == 0, UNAVAILABLE);
+        }
+        Ok(delivered)
+    }
+
+    pub(crate) fn bounded(mut self, budget: usize) -> Result<(serde_json::Value, Option<Credit>)> {
+        let mut text = String::new();
+        let mut remaining = budget;
+        let mut clipped = self.preview || self.clipped;
+        let delivered = self.visit(|part| {
+            for character in part.chars() {
+                let cost = match character {
+                    '\n' | '\r' | '\t' | '"' | '\\' => 2,
+                    _ => 1,
+                };
+                if cost > remaining {
+                    remaining = 0;
+                    clipped = true;
+                    if text.ends_with('\r') {
+                        text.pop();
+                    }
+                    break;
+                }
+                text.push(character);
+                remaining -= cost;
+            }
+            Ok(())
+        })?;
+        let result = serde_json::json!({
+            "text": text, "partial": self.partial, "redacted": self.redacted,
+            "preview": self.preview, "clipped": clipped
+        });
+        Ok((
+            result,
+            self.credit.filter(|_| delivered && !text.is_empty()),
+        ))
+    }
+
     fn write_to(
-        self,
+        mut self,
         json: Option<&crate::paths::RootSelection>,
         output: &mut impl Write,
         mut notices: impl Write,
-    ) -> Result<()> {
-        let mut source = self.reader.take(self.length);
+    ) -> Result<bool> {
+        let delivered;
         if let Some(root) = json {
             let flags = serde_json::json!({
                 "partial":self.partial, "redacted":self.redacted,
@@ -298,7 +349,7 @@ impl Recovery {
             fields.pop();
             output.write_all(&fields)?;
             output.write_all(b",\"text\":\"")?;
-            chunks(&mut source, |part| {
+            delivered = self.visit(|part| {
                 let encoded = serde_json::to_string(part)?;
                 output.write_all(&encoded.as_bytes()[1..encoded.len() - 1])
             })?;
@@ -320,11 +371,10 @@ impl Recovery {
                 writeln!(notices, "keel: requested range exceeds retained lines")?;
             }
             notices.flush()?;
-            io::copy(&mut source, output)?;
+            delivered = self.visit(|part| output.write_all(part.as_bytes()))?;
         }
-        ensure!(source.limit() == 0, UNAVAILABLE);
         output.flush()?;
-        Ok(())
+        Ok(delivered)
     }
 
     #[cfg(test)]

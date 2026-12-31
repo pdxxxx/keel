@@ -1,5 +1,5 @@
-use super::Family;
 use super::formats::Kind;
+use super::{Family, Profile};
 use crate::compact_store::{Stream, Transcript};
 use std::collections::VecDeque;
 
@@ -120,6 +120,20 @@ impl Reducer {
     }
 
     pub(super) fn block(family: Family, raw: &str) -> String {
+        if matches!(
+            family,
+            Family::Rg | Family::GitStatus | Family::GitDiff | Family::GitLog
+        ) || matches!(Profile::current(), Profile::Safe | Profile::Full)
+        {
+            if raw.len() <= BLOCK_BYTES
+                && family.human_text(raw)
+                && let Some(display) = family.structured(raw)
+                && shorter(&display, raw)
+            {
+                return display;
+            }
+            return raw.to_owned();
+        }
         let mut stream = Self::new(family);
         stream.push(raw.as_bytes());
         stream.close();
@@ -311,7 +325,12 @@ impl Reducer {
                 }
             }
         }
-        if fits && !self.invalid && (self.routine + self.repeats == 0 || self.clipped) {
+        if fits
+            && !self.invalid
+            && (self.routine + self.repeats == 0
+                || self.clipped
+                || matches!(Profile::current(), Profile::Safe | Profile::Full))
+        {
             return structured.unwrap_or_else(|| raw.to_owned());
         }
         let original = (fits && !self.invalid).then(|| raw.to_owned());

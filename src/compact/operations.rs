@@ -687,6 +687,27 @@ pub(super) fn logs(raw: &str) -> Option<String> {
     source_prefixes(source).or(folded)
 }
 
+pub(super) fn exact_repeats(raw: &str) -> Option<String> {
+    let first = raw.split_inclusive('\n').next()?;
+    if first.trim().is_empty()
+        || !first.is_ascii()
+        || first.contains('\x1b')
+        || first.strip_suffix("\r\n").unwrap_or(first).contains('\r')
+        || first.starts_with("[compact:")
+        || !ordinary(Family::OpsLog, first)
+        || raw.len() <= first.len()
+        || !raw
+            .as_bytes()
+            .chunks(first.len())
+            .all(|line| line == first.as_bytes())
+    {
+        return None;
+    }
+    let count = raw.len() / first.len();
+    let display = format!("[compact: next line repeated {count} times total]\n{first}");
+    (display.len() < raw.len()).then_some(display)
+}
+
 fn log_runs(raw: &str) -> Option<String> {
     let mut rows = raw.split_inclusive('\n').peekable();
     let mut display = String::new();

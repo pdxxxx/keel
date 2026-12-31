@@ -1,6 +1,6 @@
 use super::formats::{JsonPrefix, TerminalText};
 use super::reducer::BLOCK_BYTES;
-use super::{Family, Reducer};
+use super::{Family, Profile, Reducer};
 use crate::compact_store::{Stream, Transcript, chunks};
 use command_group::CommandGroup;
 use std::ffi::OsString;
@@ -192,6 +192,10 @@ fn transfer(
 }
 
 pub fn filter(family: Family, root: Option<&Path>) -> io::Result<Option<Completion>> {
+    if family != Family::Json && Profile::current() == Profile::Full {
+        io::copy(&mut io::stdin().lock(), &mut io::stdout().lock())?;
+        return Ok(None);
+    }
     let stream = transfer(
         io::stdin().lock(),
         io::stdout().lock(),
@@ -239,7 +243,11 @@ pub fn run(
     command.args(args);
     let terminal = io::stdout().is_terminal() && io::stderr().is_terminal();
     let family = Family::from_argv(argv);
-    if full || (!compact && !terminal) || !family.can_filter(argv, terminal) {
+    if full
+        || Profile::current() == Profile::Full
+        || (!compact && !terminal)
+        || !family.can_filter(argv, terminal)
+    {
         return inherit(&mut command).map(|status| (status, None));
     }
 

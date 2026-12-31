@@ -1,3 +1,4 @@
+use super::Profile;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::path::Path;
@@ -463,9 +464,11 @@ impl Family {
         }
         let lower = line.to_ascii_lowercase();
         if matches!(self, Self::OpsTable | Self::OpsLog)
-            && ["错误", "异常", "失败", "警告", "告警", "超时", "拒绝"]
-                .iter()
-                .any(|needle| line.contains(needle))
+            && [
+                "错误", "异常", "失败", "警告", "告警", "超时", "拒绝", "跳过", "退出",
+            ]
+            .iter()
+            .any(|needle| line.contains(needle))
         {
             return Kind::Diagnostic;
         }
@@ -495,6 +498,7 @@ impl Family {
                     diagnostic = true
                 }
                 "warn" | "degraded" | "pending" | "restarting" | "blocked" | "notready"
+                | "exit" | "exited" | "exitcode" | "exit_code"
                     if matches!(self, Self::OpsTable | Self::OpsLog) =>
                 {
                     signal = true
@@ -532,15 +536,24 @@ impl Family {
     }
 
     pub(super) fn structured(self, raw: &str) -> Option<String> {
+        let profile = Profile::current();
+        if self == Self::Json {
+            return summarize_json(raw);
+        }
+        if profile == Profile::Full {
+            return None;
+        }
         match self {
+            Self::Rg => rg::group_matches(raw),
+            Self::GitStatus | Self::GitDiff | Self::GitLog => git::display(self, raw, profile),
+            Self::Log | Self::Developer | Self::OpsLog if profile == Profile::Safe => {
+                super::operations::exact_repeats(raw)
+                    .or_else(|| super::operations::log_prefixes(raw))
+            }
+            _ if profile == Profile::Safe => None,
             Self::OpsTable => super::operations::table(raw),
             Self::OpsLog => super::operations::logs(raw),
             Self::Log | Self::Developer => super::operations::log_prefixes(raw),
-            Self::GitStatus => git::status(raw),
-            Self::GitDiff => git::diff(raw, |line| self.kind(line) == Kind::Ordinary),
-            Self::GitLog => git::log(raw),
-            Self::Rg => rg::group_matches(raw),
-            Self::Json => summarize_json(raw),
             _ => None,
         }
     }

@@ -2,6 +2,7 @@ mod auto;
 mod gain;
 mod ledger;
 mod private;
+mod select;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -128,7 +129,10 @@ pub(crate) struct OutputInfo {
 }
 
 pub(crate) fn list(root: &Path) -> Result<Vec<OutputInfo>> {
-    let project = Project::open(root)?;
+    list_project(Project::open(root)?, usize::MAX)
+}
+
+fn list_project(project: Project, limit: usize) -> Result<Vec<OutputInfo>> {
     let (locked, ledger) = Ledger::open(&project.root, false)?;
     let now = Utc::now();
     let sources: std::collections::HashSet<_> = ledger
@@ -149,6 +153,7 @@ pub(crate) fn list(root: &Path) -> Result<Vec<OutputInfo>> {
                     .is_some_and(|store| store.output(&entry.id, payload.bytes).is_ok())
             })
         })
+        .take(limit)
         .map(|entry| OutputInfo {
             output_id: entry.id,
             family: entry.family,
@@ -176,9 +181,12 @@ fn line_range(value: &str) -> Result<(usize, usize)> {
 }
 
 pub(crate) fn show(root: &Path, id: &str, full: bool, lines: Option<&str>) -> Result<Recovery> {
+    recover(Project::open(root)?, id, full, lines)
+}
+
+fn recover(project: Project, id: &str, full: bool, lines: Option<&str>) -> Result<Recovery> {
     ensure!(ledger::hex(id, 32), UNAVAILABLE);
     let range = lines.map(line_range).transpose()?;
-    let project = Project::open(root)?;
     let (locked, mut ledger) = Ledger::open(&project.root, false)?;
     let now = Utc::now();
     let index = ledger
@@ -202,13 +210,49 @@ pub(crate) fn show(root: &Path, id: &str, full: bool, lines: Option<&str>) -> Re
     Recovery::open(locked.context(UNAVAILABLE)?, project, entry, full, range)
 }
 
-struct Credit {
+pub(crate) struct OutputProject(Project);
+
+impl OutputProject {
+    pub(crate) fn open(root: &Path) -> Result<Self> {
+        ensure!(storage() == Storage::Output, UNAVAILABLE);
+        let project = Project::open(root)?;
+        ensure!(project.root == root, UNAVAILABLE);
+        Ok(Self(project))
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        private::Locked::open(&self.0.root, false).is_ok()
+    }
+
+    pub(crate) fn list(self, limit: usize) -> Result<Vec<OutputInfo>> {
+        list_project(self.0, limit)
+    }
+
+    pub(crate) fn show(self, id: &str, lines: Option<&str>) -> Result<Recovery> {
+        recover(self.0, id, false, lines)
+    }
+
+    pub(crate) fn select(
+        self,
+        id: &str,
+        file: Option<&str>,
+        literal: Option<&str>,
+        errors: bool,
+    ) -> Result<Recovery> {
+        let filter = select::Filter::new(file, literal, errors)?;
+        let mut recovery = recover(self.0, id, true, None)?;
+        recovery.filter = Some(filter);
+        Ok(recovery)
+    }
+}
+
+pub(crate) struct Credit {
     project: Project,
     entry: ledger::Entry,
 }
 
 impl Credit {
-    fn commit(self) -> Result<()> {
+    pub(crate) fn commit(self, schedule: bool) -> Result<()> {
         let project = Project::open(&self.project.root)?;
         ensure!(
             project.root == self.project.root && project.key == self.project.key,
@@ -242,7 +286,8 @@ impl Credit {
         bucket.snapshot.revision += 1;
         let destination = bucket.destination.clone();
         current.save_recovery(locked, now)?;
-        if let Some(scope) = destination
+        if schedule
+            && let Some(scope) = destination
             && context_client::usage::automatic(&project.root).as_ref() == Some(&scope)
             && let Ok(Some(store)) = private::Locked::open(&project.root, false)
         {

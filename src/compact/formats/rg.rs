@@ -1,24 +1,49 @@
+mod references;
+mod suffix;
+
+use super::{Family, Kind, Profile};
 use std::collections::HashSet;
 
-const MAX_INPUT_BYTES: usize = 256 * 1024;
+const MAX_INPUT_BYTES: usize = crate::compact::reducer::BLOCK_BYTES;
 const MAX_CONTEXT_CANDIDATES: usize = 8;
 const MARKER: &str = "[rg :N: -N- = same path]";
 
 pub(super) fn group_matches(raw: &str) -> Option<String> {
-    if raw.len() > MAX_INPUT_BYTES || !safe_text(raw) {
+    if raw.len() > MAX_INPUT_BYTES
+        || !raw.contains('\n')
+        || !safe_text(raw)
+        || raw
+            .lines()
+            .any(|line| continuation(line) || line.starts_with("[rg "))
+    {
         return None;
     }
+    let profile = Profile::current();
     let paths: HashSet<&str> = raw.split_inclusive('\n').filter_map(hit_path).collect();
     if paths.is_empty() {
-        return None;
+        if !matches!(profile, Profile::Balanced | Profile::Aggressive) || !raw.lines().any(bare_hit)
+        {
+            return None;
+        }
+        let numbered = factor_numbered(raw, false, profile);
+        if let Some(candidate) = suffix::factor(raw)
+            && shorter(&candidate, numbered.as_deref().unwrap_or(raw))
+        {
+            return Some(candidate);
+        }
+        return numbered;
     }
     let mut body = String::with_capacity(raw.len());
     let mut previous_path = None;
     let mut seen_hit = false;
     let mut grouped = false;
+    let mut allow_references =
+        paths.len() > 1 && matches!(profile, Profile::Balanced | Profile::Aggressive);
     for line in raw.split_inclusive('\n') {
-        if continuation(line) {
-            return None;
+        if profile != Profile::Safe && seen_hit && matches!(line, "--\n" | "--\r\n") {
+            allow_references = false;
+            body.push_str(line);
+            continue;
         }
         let hit = hit_path(line);
         let context = context_path(line, &paths);
@@ -26,8 +51,15 @@ pub(super) fn group_matches(raw: &str) -> Option<String> {
             (Some(path), Context::Absent) => Some((path, true)),
             (None, Context::Unique(path)) => Some((path, false)),
             _ => None,
-        };
-        if let Some((path, is_hit)) = record {
+        }
+        .and_then(|(path, is_hit)| {
+            let record = Numbered::parse(&line[path.len()..], true)?;
+            Some((path, is_hit, record.text))
+        });
+        allow_references &= matches!(record, Some((_, true, _)));
+        if let Some((path, is_hit, text)) = record
+            && can_share_path(text)
+        {
             if previous_path != Some(path) {
                 previous_path = Some(path);
                 seen_hit = false;
@@ -45,7 +77,7 @@ pub(super) fn group_matches(raw: &str) -> Option<String> {
             body.push_str(line);
         }
     }
-    if !grouped {
+    if !grouped && !allow_references {
         return None;
     }
     let ending = if raw
@@ -56,8 +88,341 @@ pub(super) fn group_matches(raw: &str) -> Option<String> {
     } else {
         "\n"
     };
-    let result = format!("{MARKER}{ending}{body}");
-    (result.len() < raw.len() && result.chars().count() < raw.chars().count()).then_some(result)
+    let mut best = None;
+    if grouped {
+        let numbered = if profile == Profile::Safe {
+            None
+        } else {
+            factor_numbered(&body, true, profile)
+        };
+        let display = numbered.as_deref().unwrap_or(&body);
+        let current = format!("{MARKER}{ending}{display}");
+        if shorter(&current, raw) {
+            best = Some(current);
+        }
+    }
+    if allow_references && let Some(referenced) = references::factor(&body, ending) {
+        let candidate = if grouped {
+            format!("{MARKER}{ending}{referenced}")
+        } else {
+            referenced
+        };
+        if shorter(&candidate, best.as_deref().unwrap_or(raw)) {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+fn shorter(candidate: &str, current: &str) -> bool {
+    candidate.len() < current.len() && candidate.chars().count() < current.chars().count()
+}
+
+fn can_share_path(text: &str) -> bool {
+    let line = text.trim().to_ascii_lowercase();
+    if log_prefix(&line) {
+        return false;
+    }
+    let message = line
+        .split(['"', '\'', '`', '|', '(', '{', ';'])
+        .next()
+        .unwrap_or_default();
+    match Family::OpsLog.kind(message) {
+        Kind::Ordinary => return true,
+        Kind::Total => return false,
+        _ => {}
+    }
+    if diagnostic_prefix(&line)
+        || message.split_once(": ").is_some_and(|(tag, detail)| {
+            !tag.contains(char::is_whitespace) && diagnostic_prefix(detail.trim_start())
+        })
+    {
+        return false;
+    }
+    ![
+        " exited ",
+        " exit code",
+        " exit status",
+        " level=",
+        " http/",
+        ": error:",
+        ": warning:",
+    ]
+    .iter()
+    .any(|boundary| message.contains(boundary))
+}
+
+fn assigned_call(suffix: &str) -> bool {
+    let suffix = suffix.trim_start();
+    let value = suffix
+        .strip_prefix('=')
+        .and_then(|value| value.strip_suffix(';'))
+        .or_else(|| suffix.strip_prefix(':')?.strip_suffix(','));
+    let Some((name, arguments)) = value.and_then(|value| value.trim_start().split_once('(')) else {
+        return false;
+    };
+    arguments.ends_with(')')
+        && name.contains('.')
+        && name.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|character| character.is_alphanumeric() || character == '_')
+        })
+}
+
+fn diagnostic_prefix(line: &str) -> bool {
+    let label = line
+        .split([' ', '\t', ':', '[', '=', '!', '：'])
+        .next()
+        .unwrap_or_default();
+    let suffix = &line[label.len()..];
+    if !label.is_empty()
+        && !suffix.starts_with("::")
+        && !suffix.starts_with("!(")
+        && (label.bytes().all(|byte| byte.is_ascii_alphabetic()) || label == "exit_code")
+    {
+        return match Family::OpsTable.kind(label) {
+            Kind::Ordinary => false,
+            Kind::Signal if !label.starts_with("exit") && !label.starts_with("warn") => {
+                !assigned_call(suffix)
+            }
+            _ => true,
+        };
+    }
+    [
+        "错误",
+        "异常",
+        "失败",
+        "警告",
+        "告警",
+        "超时",
+        "拒绝",
+        "跳过",
+        "退出",
+        "执行失败",
+        "进程退出",
+        "命令退出",
+    ]
+    .iter()
+    .any(|label| line.starts_with(label))
+}
+
+fn log_prefix(line: &str) -> bool {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = &line[digits..];
+    if digits == 2 && rest.starts_with(':') || digits == 4 && rest.starts_with(['-', '/']) {
+        return true;
+    }
+    if digits == 3
+        && line.starts_with(['4', '5'])
+        && rest.trim_start().starts_with(char::is_alphabetic)
+    {
+        return true;
+    }
+    let (label, detail) = line.split_once(' ').unwrap_or((line, ""));
+    match label {
+        "get" | "put" | "post" | "patch" | "delete" | "head" | "options" => detail.starts_with('/'),
+        "command" | "process" | "child" => detail.contains("exit"),
+        "http" | "status:" | "info" | "debug" | "trace" => true,
+        _ => [
+            "[",
+            "--> ",
+            "not ok ",
+            "✖ ",
+            "e   ",
+            "cargo:warning",
+            "level=",
+            "http/",
+            "status=",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix)),
+    }
+}
+
+fn bare_hit(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(number, _)| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Numbered<'input> {
+    row: &'input str,
+    number: &'input str,
+    ordinal: u64,
+    suffix: &'input str,
+    text: &'input str,
+    ending: &'input str,
+}
+
+impl<'input> Numbered<'input> {
+    fn parse(row: &'input str, grouped: bool) -> Option<Self> {
+        let line = row.trim_end_matches(['\r', '\n']);
+        let start = usize::from(grouped);
+        let digits = line.get(start..)?;
+        let offset = digits.bytes().take_while(u8::is_ascii_digit).count();
+        let number = &digits[..offset];
+        let ordinal = number.parse::<u64>().ok()?;
+        if ordinal == 0 {
+            return None;
+        }
+        let delimiter = *digits.as_bytes().get(offset)?;
+        if !matches!(delimiter, b':' | b'-') || grouped && line.as_bytes()[0] != delimiter {
+            return None;
+        }
+        let mut text = &digits[offset + 1..];
+        if delimiter == b':' && bare_hit(text) {
+            let (column, body) = text.split_once(':')?;
+            if column.parse::<u64>().ok()? == 0 {
+                return None;
+            }
+            text = body;
+        }
+        if !grouped
+            && delimiter == b'-'
+            && text.split_once('-').is_some_and(|(part, _)| {
+                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            row,
+            number,
+            ordinal,
+            suffix: &line[start + offset..line.len() - text.len()],
+            text,
+            ending: &row[line.len()..],
+        })
+    }
+
+    fn consecutive(self, next: Self) -> bool {
+        !self.number.starts_with('0')
+            && !next.number.starts_with('0')
+            && self.suffix == next.suffix
+            && self.ordinal.checked_add(1) == Some(next.ordinal)
+    }
+}
+
+fn common_prefix<'input>(
+    first: &'input str,
+    second: &str,
+    grouped: bool,
+    profile: Profile,
+) -> &'input str {
+    let indentation_only = profile == Profile::Balanced && (grouped || first.starts_with("   "));
+    let mut end = 0;
+    for ((index, left), right) in first.char_indices().zip(second.chars()) {
+        if left != right || indentation_only && left != ' ' {
+            break;
+        }
+        if matches!(left, ' ' | '\t' | '.' | '/' | '(' | ':' | '=') {
+            end = index + left.len_utf8();
+        }
+    }
+    let prefix = &first[..end];
+    if profile == Profile::Balanced && !indentation_only && !prefix.contains(['(', '=', '.', ':']) {
+        return "";
+    }
+    prefix
+}
+
+fn factor_numbered(raw: &str, grouped: bool, profile: Profile) -> Option<String> {
+    let balanced = numbered_runs(raw, grouped, Profile::Balanced);
+    if profile == Profile::Aggressive
+        && let Some(stronger) = numbered_runs(raw, grouped, profile)
+        && balanced
+            .as_ref()
+            .is_none_or(|other| shorter(&stronger, other))
+    {
+        return Some(stronger);
+    }
+    balanced
+}
+
+fn numbered_runs(raw: &str, grouped: bool, profile: Profile) -> Option<String> {
+    let mut rows = raw
+        .split_inclusive('\n')
+        .map(|row| {
+            let record = Numbered::parse(row, grouped).filter(|record| {
+                Family::OpsLog.kind(record.text) == Kind::Ordinary
+                    && (grouped || !log_prefix(&record.text.trim_start().to_ascii_lowercase()))
+            });
+            (row, record)
+        })
+        .peekable();
+    let mut result = String::with_capacity(raw.len());
+    let mut offset = 0;
+    while let Some((row, first)) = rows.next() {
+        result.push_str(row);
+        offset += row.len();
+        let (Some(first), Some(&(_, Some(second)))) = (first, rows.peek()) else {
+            continue;
+        };
+        let repeat = first.text == second.text;
+        let prefix = if repeat {
+            first.text
+        } else {
+            common_prefix(first.text, second.text, grouped, profile)
+        };
+        if prefix.len() < 3 {
+            continue;
+        }
+        let start = offset;
+        let mut last = first;
+        let mut count = 0;
+        let mut span = repeat && profile == Profile::Aggressive;
+        while let Some(&(_, Some(next))) = rows.peek() {
+            if !next.text.starts_with(prefix) || repeat && next.text != prefix {
+                break;
+            }
+            span = span && last.ending == first.ending && last.consecutive(next);
+            last = next;
+            count += 1;
+            offset += last.row.len();
+            rows.next();
+        }
+        let middle = &raw[start..offset - last.row.len()];
+        let before = result.len();
+        if span && count > 2 {
+            let end_number = last.ordinal - 1;
+            let lead = &second.row[..usize::from(grouped)];
+            result.push_str(&format!(
+                "[rg {lead}{}..{end_number}{} repeat previous text, inclusive]{}",
+                second.number, second.suffix, second.ending
+            ));
+        } else if count > 1 {
+            let meaning = if repeat {
+                "= repeats previous text".to_owned()
+            } else if prefix.bytes().all(|byte| byte == b' ') {
+                format!("^ = {} spaces", prefix.len())
+            } else {
+                format!("^ expands to {prefix:?}")
+            };
+            result.push_str(&format!(
+                "[rg next {}: {meaning}]{}",
+                count - 1,
+                first.ending
+            ));
+            for line in middle.split_inclusive('\n') {
+                let record = Numbered::parse(line, grouped).unwrap();
+                let location = line.len() - record.text.len() - record.ending.len();
+                result.push_str(&line[..location]);
+                result.push(if repeat { '=' } else { '^' });
+                result.push_str(&line[location + prefix.len()..]);
+            }
+        }
+        if result.len() - before >= middle.len()
+            || result[before..].chars().count() >= middle.chars().count()
+        {
+            result.truncate(before);
+            result.push_str(middle);
+        }
+        result.push_str(last.row);
+    }
+    (result.len() < raw.len()).then_some(result)
 }
 
 fn safe_text(raw: &str) -> bool {
@@ -93,6 +458,10 @@ fn hit_path(line: &str) -> Option<&str> {
         || !path.contains(['/', '\\', '.'])
         || path.contains(['{', '}', '[', ']', '"', '\n', '\r', '\t'])
         || path.chars().all(|character| character == '.')
+        || path
+            .split(['/', '\\', '.'])
+            .next()
+            .is_some_and(|lead| lead.contains(' ') && Family::OpsTable.kind(lead) != Kind::Ordinary)
     {
         return None;
     }
@@ -178,6 +547,158 @@ mod tests {
             expanded.push_str(line);
         }
         expanded
+    }
+
+    const REFERENCES: &str = "[rg @N=body defines; @N repeats body]";
+    const COMPONENT: &str = "    render_component(资源, &configuration, state.current());  ";
+
+    #[test]
+    fn references_share_bodies_across_files_with_exact_path_and_column_spelling() {
+        let other = COMPONENT.trim_end();
+        let mut raw = String::new();
+        let mut expected = format!("{MARKER}\r\n{REFERENCES}\r\n");
+        for index in 0..16 {
+            let path = format!("src/components/handler{index}.rs");
+            let ending = match index {
+                15 => "",
+                _ if index % 2 == 0 => "\n",
+                _ => "\r\n",
+            };
+            raw.push_str(&format!(
+                "{path}:0007:09:{COMPONENT}\r\n{path}:14:{other}{ending}"
+            ));
+            if index == 0 {
+                expected.push_str(&format!(
+                    "{path}:0007:09:@1={COMPONENT}\r\n:14:@2={other}{ending}"
+                ));
+            } else {
+                expected.push_str(&format!("{path}:0007:09:@1\r\n:14:@2{ending}"));
+            }
+        }
+        let display = compact(&raw);
+        println!(
+            "reference mixed chars {} {} bytes {} {}",
+            raw.chars().count(),
+            display.chars().count(),
+            raw.len(),
+            display.len()
+        );
+        assert_eq!(display, expected);
+    }
+
+    #[test]
+    fn references_can_stand_alone_and_keep_protected_records_and_resets() {
+        let first = "src/components/first.rs";
+        let last = "src/components/last.rs";
+        let single = format!("{first}:001:02:{COMPONENT}\n{last}:2:{COMPONENT}");
+        assert_eq!(
+            compact(&single),
+            format!("{REFERENCES}\n{first}:001:02:@1={COMPONENT}\n{last}:2:@1")
+        );
+        let mut raw = String::new();
+        let mut expected = format!("{REFERENCES}\n");
+        for path in [first, last] {
+            for (index, text) in [
+                "warning: unavailable module",
+                "error: missing evidence",
+                "SKIP integration case",
+                "EXECUTED synthetic checks",
+                "command exited with code 2",
+                "HTTP/1.1 200 OK",
+                "test result: ok. 12 passed",
+                "[INFO] connection ready",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let number = index * 2 + 1;
+                let diagnostic = format!("{path}:{number}:{text}\n");
+                let location = format!("{path}:{}:001:", number + 1);
+                raw.push_str(&format!("{diagnostic}{location}{COMPONENT}\n"));
+                expected.push_str(&format!("{diagnostic}{location}@1"));
+                if path == first && index == 0 {
+                    expected.push_str(&format!("={COMPONENT}"));
+                }
+                expected.push('\n');
+            }
+        }
+        assert_eq!(compact(&raw), expected);
+    }
+
+    #[test]
+    fn references_decline_ambiguous_or_mixed_blocks_and_literal_markers() {
+        let hits = (1..=12)
+            .map(|index| format!("src/file{index}.rs:1:09:{COMPONENT}\n"))
+            .collect::<String>();
+        for boundary in [
+            "--",
+            "7:bare hit",
+            "unrelated text",
+            "rg: warning: unreadable file",
+            "src/file1.rs-8-context",
+            "src/file1.rs-8-code:41:ambiguous",
+            "src/other.rs:0:invalid",
+            "src/other.rs:1:0:invalid",
+            "src/other.rs:1:@1",
+            "src/other.rs:1:3:@2=warning: original",
+            "src/other.rs:1:3:[rg next 3: = repeats previous text]",
+            ":3:original shorthand",
+            "\x1b[31mcolored",
+            "binary\0data",
+        ] {
+            let raw = format!("{hits}{boundary}");
+            assert!(group_matches(&raw).is_none(), "{boundary:?}");
+        }
+    }
+
+    #[test]
+    fn references_pay_for_both_legends_and_compete_with_numbered_runs() {
+        let text = "x".repeat(52);
+        let short_paths = format!("a.rs:1:{text}\na.rs:2:{text}\nb.rs:3:distinct");
+        assert!(group_matches(&short_paths).is_none());
+        let unicode = "🦀".repeat(24);
+        assert!(group_matches(&format!("a.rs:1:{unicode}\nb.rs:2:{unicode}")).is_none());
+        let path = "src/components/only-run.rs";
+        let rows = (1..=100)
+            .map(|number| format!("{path}:{number}:repeated payload\n"))
+            .collect::<String>();
+        let single = compact(&rows);
+        assert!(single.contains("[rg next 97: = repeats previous text]"));
+        let tail = "src/components/second.rs:2:distinct\n";
+        assert_eq!(compact(&format!("{rows}{tail}")), format!("{single}{tail}"));
+    }
+
+    #[test]
+    fn references_must_beat_numbered_runs_in_both_bytes_and_characters() {
+        let path = "src/components/first.rs";
+        let text = "源".repeat(8);
+        let mut raw = format!("{path}:1:start\n");
+        for number in 2..=11 {
+            raw.push_str(&format!("{path}:{number}:{text}\n"));
+        }
+        raw.push_str(&format!("src/components/second.rs:4:{text}\n"));
+        let body = raw.replace(&format!("\n{path}:"), "\n:");
+        let numbered = super::factor_numbered(&body, true, super::Profile::Balanced).unwrap();
+        let references = super::references::factor(&body, "\n").unwrap();
+        assert!(references.len() < numbered.len());
+        assert_eq!(references.chars().count(), numbered.chars().count());
+        assert_eq!(compact(&raw), format!("{MARKER}\n{numbered}"));
+
+        let longer = raw.replace(&text, COMPONENT);
+        let expected = references.replace(&text, COMPONENT);
+        assert_eq!(compact(&longer), format!("{MARKER}\n{expected}"));
+    }
+
+    #[test]
+    fn references_stop_at_the_block_limit() {
+        let text = "z".repeat((MAX_INPUT_BYTES - 16) / 2);
+        let raw = format!("a.rs:1:{text}\nb.rs:2:{text}\n");
+        assert_eq!(raw.len(), MAX_INPUT_BYTES);
+        assert_eq!(
+            compact(&raw),
+            format!("{REFERENCES}\na.rs:1:@1={text}\nb.rs:2:@1\n")
+        );
+        assert!(group_matches(&format!("{raw}x")).is_none());
     }
 
     #[test]

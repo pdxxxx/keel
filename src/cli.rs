@@ -253,10 +253,35 @@ enum Output {
     #[command(about = "Read a retained plain-text transcript for this repository", after_help = COMPACT_STORAGE_HELP)]
     Show {
         id: String,
-        #[arg(long, conflicts_with = "lines", help = "Show all retained text")]
+        #[arg(long, group = "selection", help = "Show all retained text")]
         full: bool,
-        #[arg(long, value_name = "A:B", help = "Show inclusive lines, numbered from 1")]
+        #[arg(
+            long,
+            group = "selection",
+            value_name = "A:B",
+            help = "Show inclusive lines, numbered from 1"
+        )]
         lines: Option<String>,
+        #[arg(
+            long,
+            group = "selection",
+            value_name = "PATH",
+            help = "Select records for an exact repository-relative path"
+        )]
+        file: Option<String>,
+        #[arg(
+            long = "match",
+            group = "selection",
+            value_name = "LITERAL",
+            help = "Select lines containing this case-sensitive literal"
+        )]
+        literal: Option<String>,
+        #[arg(
+            long,
+            group = "selection",
+            help = "Select errors and adjacent stack frames"
+        )]
+        errors: bool,
     },
 }
 
@@ -975,8 +1000,24 @@ pub(crate) fn run() -> Result<()> {
             cli.resolved = None;
             cli.print(&entries)
         }
-        Action::Output(Output::Show { id, full, lines }) => {
-            let result = crate::compact_store::show(root, id, *full, lines.as_deref())?;
+        Action::Output(Output::Show {
+            id,
+            full,
+            lines,
+            file,
+            literal,
+            errors,
+        }) => {
+            let result = if file.is_some() || literal.is_some() || *errors {
+                crate::compact_store::OutputProject::open(root)?.select(
+                    id,
+                    file.as_deref(),
+                    literal.as_deref(),
+                    *errors,
+                )?
+            } else {
+                crate::compact_store::show(root, id, *full, lines.as_deref())?
+            };
             result.print(cli.json.then_some(selection))
         }
         Action::CompactReport { ticket } => crate::compact_store::worker(root, ticket),
