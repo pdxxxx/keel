@@ -292,7 +292,7 @@ impl Ledger {
     pub(super) fn save_output(
         &mut self,
         locked: &Option<private::Locked>,
-        output: Option<(String, private::Stage)>,
+        output: Option<(String, tempfile::SpooledTempFile)>,
     ) -> Result<()> {
         self.validate()?;
         self.limit_size();

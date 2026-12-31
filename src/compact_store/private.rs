@@ -11,7 +11,9 @@ use std::{
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, SpooledTempFile, spooled_tempfile_in};
+
+const MEMORY_BUFFER: usize = 256 * 1024;
 
 #[cfg(unix)]
 #[path = "unix.rs"]
@@ -128,7 +130,7 @@ fn temporary(parent: &Path) -> Result<NamedTempFile> {
 
 #[derive(Debug)]
 pub(super) struct Stage {
-    pub file: File,
+    pub file: SpooledTempFile,
     _directory: File,
 }
 
@@ -137,7 +139,7 @@ impl Stage {
     pub(super) fn fixture() -> Self {
         let path = std::env::temp_dir();
         Self {
-            file: tempfile::tempfile_in(&path).unwrap(),
+            file: spooled_tempfile_in(MEMORY_BUFFER, &path),
             _directory: platform::open_dir(&path).unwrap(),
         }
     }
@@ -145,7 +147,7 @@ impl Stage {
     pub(super) fn open(root: &Path) -> Result<Self> {
         let (path, guard) = directory(root, true)?.context(DENIED)?;
         Ok(Self {
-            file: tempfile::tempfile_in(&path)?,
+            file: spooled_tempfile_in(MEMORY_BUFFER, &path),
             _directory: guard,
         })
     }
@@ -175,11 +177,13 @@ impl Locked {
             return Ok(None);
         };
         ensure!(lock.metadata()?.len() == 0, DENIED);
+        // Several processes can queue behind separate durable commits. Bound
+        // the whole queue wait independently of the SQLite transaction time.
         let start = Instant::now();
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
-                Err(fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(5) => {
+                Err(fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(20) => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(_) => anyhow::bail!(DENIED),
@@ -296,9 +300,12 @@ impl Locked {
         }
     }
 
-    pub(super) fn output(&self, id: &str, length: u64) -> Result<File> {
+    pub(super) fn output(&self, id: &str, length: u64) -> Result<SpooledTempFile> {
+        let mut file = spooled_tempfile_in(MEMORY_BUFFER, self.path.parent().context(DENIED)?);
         let Some(db) = self.db.get() else {
-            return self.legacy(id, length);
+            io::copy(&mut self.legacy(id, length)?, &mut file)?;
+            file.rewind()?;
+            return Ok(file);
         };
         ensure!(length <= CACHE_BYTES, DENIED);
         let row = db.query_row(
@@ -309,7 +316,6 @@ impl Locked {
         let blob = db.blob_open("main", "outputs", "zlib", row, true)?;
         let compressed = blob.len() as u64;
         let mut decoder = ZlibDecoder::new(blob);
-        let mut file = tempfile::tempfile_in(self.path.parent().context(DENIED)?)?;
         let written = io::copy(&mut decoder.by_ref().take(length + 1), &mut file)?;
         ensure!(
             written == length && decoder.total_in() == compressed,
@@ -322,7 +328,7 @@ impl Locked {
     pub(super) fn save(
         &self,
         ledger: &mut Ledger,
-        output: Option<(String, Stage)>,
+        output: Option<(String, SpooledTempFile)>,
         retired: Vec<(String, Payload)>,
     ) -> Result<()> {
         self.persist(ledger, output, retired)
@@ -332,7 +338,7 @@ impl Locked {
     fn persist(
         &self,
         ledger: &mut Ledger,
-        output: Option<(String, Stage)>,
+        output: Option<(String, SpooledTempFile)>,
         mut retired: Vec<(String, Payload)>,
     ) -> Result<()> {
         let parent = self.path.parent().context(DENIED)?;
@@ -377,7 +383,7 @@ impl Locked {
             if let Some(payload) = &entry.payload {
                 if fresh {
                     let file = self.legacy(&entry.id, payload.bytes)?;
-                    insert(&tx, parent, &entry.id, file, payload)?;
+                    insert(&tx, &entry.id, pack(parent, file, payload)?, payload.bytes)?;
                     retired.push((entry.id.clone(), payload.clone()));
                 }
             } else {
@@ -386,23 +392,26 @@ impl Locked {
                     bytes: text.len() as u64,
                     sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
                 };
-                insert(&tx, parent, &entry.id, text.as_bytes(), &payload)?;
+                insert(
+                    &tx,
+                    &entry.id,
+                    pack(parent, text.as_bytes(), &payload)?,
+                    payload.bytes,
+                )?;
                 entry.payload = Some(payload);
             }
         }
-        if let Some((id, mut stage)) = output {
+        if let Some((id, compressed)) = output {
             let entry = ledger
                 .entries
                 .last()
                 .filter(|e| e.id == id)
                 .context(DENIED)?;
-            stage.file.rewind()?;
             insert(
                 &tx,
-                parent,
                 &id,
-                stage.file,
-                entry.payload.as_ref().context(DENIED)?,
+                compressed,
+                entry.payload.as_ref().context(DENIED)?.bytes,
             )?;
         }
         if fresh {
@@ -487,14 +496,11 @@ fn database(path: &Path) -> Result<Connection> {
 
 // Keep large captures off the heap. The original length and digest are
 // verified before publication and again before any recovery reaches stdout.
-fn insert(
-    db: &Connection,
-    parent: &Path,
-    id: &str,
-    mut source: impl Read,
-    payload: &Payload,
-) -> Result<()> {
-    let mut encoder = ZlibEncoder::new(tempfile::tempfile_in(parent)?, Compression::default());
+fn pack(parent: &Path, mut source: impl Read, payload: &Payload) -> Result<SpooledTempFile> {
+    let mut encoder = ZlibEncoder::new(
+        spooled_tempfile_in(MEMORY_BUFFER, parent),
+        Compression::default(),
+    );
     let mut hash = Sha256::new();
     let mut buffer = [0; 65536];
     let mut bytes = 0;
@@ -512,8 +518,16 @@ fn insert(
         bytes == payload.bytes && format!("{:x}", hash.finalize()) == payload.sha256,
         DENIED
     );
-    let mut file = encoder.finish()?;
-    let size = file.metadata()?.len();
+    Ok(encoder.finish()?)
+}
+
+pub(super) fn compress(mut stage: Stage, payload: &Payload) -> Result<SpooledTempFile> {
+    stage.file.rewind()?;
+    pack(&location()?, stage.file, payload)
+}
+
+fn insert(db: &Connection, id: &str, mut file: SpooledTempFile, bytes: u64) -> Result<()> {
+    let size = file.stream_position()?;
     file.rewind()?;
     db.execute(
         "INSERT INTO outputs(id,raw_bytes,zlib) VALUES (?1,?2,zeroblob(?3))",

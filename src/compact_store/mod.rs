@@ -63,20 +63,26 @@ pub(crate) fn record(
     retained: Option<Transcript>,
 ) -> Result<Option<String>> {
     let project = Project::open(root)?;
-    let (locked, mut ledger) = Ledger::open(&project.root, true)?;
-    let capture = retained.filter(|text| text.payload.bytes <= ledger.budget());
+    // Compress and resolve local settings before taking the cross-process lock.
+    let capture = retained.and_then(|text| {
+        let packed = private::compress(text.stage, &text.payload).ok()?;
+        Some((text.payload, packed))
+    });
     let id = capture.as_ref().map(|_| private::opaque_id()).transpose()?;
     let (destination, automatic) = context_client::usage::binding(&project.root);
+    let (locked, mut ledger) = Ledger::open(&project.root, true)?;
     let run = Run {
         workspace: &project.key,
         destination: destination.clone(),
         family,
         input_chars,
         output_chars,
-        transcript: id.clone().zip(capture.as_ref().map(|t| t.payload.clone())),
+        transcript: id
+            .clone()
+            .zip(capture.as_ref().map(|(payload, _)| payload.clone())),
     };
     let result = ledger.record(run, Utc::now()).and_then(|saved_id| {
-        ledger.save_output(&locked, id.zip(capture.map(|t| t.stage)))?;
+        ledger.save_output(&locked, id.zip(capture.map(|(_, packed)| packed)))?;
         Ok(saved_id)
     });
     if result.is_ok()
