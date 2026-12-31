@@ -1,5 +1,13 @@
 # 更新日志
 
+## 5.0.0 - 2026-12-31
+
+- **默认使用 `compact` 档位。** 按完整输出压缩 Git、搜索与文件列表、多语言构建、测试和静态检查、运维与 CI 日志以及大型 JSON。通用过滤器折叠重复信息，按错误特征聚类。可在 `compact.toml` 中自定义过滤器。保留 4.13 的 `safe`、`balanced`、`aggressive` 档位及其对搜索和 Git 记录的无损可逆简写，`full` 原样透传。
+- **用 `keel rewrite` 离线预览命令改写。** 统一的词法分析器识别 `ENV=VAL`、`cd dir &&`、`&&`、`;`、`||`、`2>&1` 和 PowerShell 语法。黑名单规则跳过已识别的交互式命令、机器可读输出和已包装的命令。
+- **Windows 支持 `.cmd` 和 `.bat`。** 能识别的 npm、pnpm、yarn 和 npx 启动脚本直接交给 `node`，其余批处理经 `cmd.exe /d /s /c` 执行，启用命令扩展并关闭延迟变量展开。过滤输出时用 Windows Job Object 管理子进程。
+- **用短 ID 恢复原文。** `keel output show` 接受至少 8 位小写十六进制的唯一前缀。LRU 缓存默认上限为 256 MiB，可用 `max_cache_mb` 或 `KEEL_COMPACT_MAX_CACHE_MB` 调整。仅当原文已保存且输出被截断或命令失败时，`compact` 才向标准错误打印一行恢复提示。在 `compact.toml` 中设 `footer = false` 可关闭。
+- **无需配置文件，按需启用六种宿主。** `keel compact init [--global|--local] [--host <list|all>] [--dry-run] [--status] [--uninstall] [--replace-rtk]` 默认在用户范围自动检测宿主，支持 Claude Code（默认 Bash 和 PowerShell）、Codex、Antigravity、OpenCode（同一个插件兼容 V1 和 V2）、Cursor 和 Gemini CLI。显式指定 `--replace-rtk` 才会在备份 JSON 配置后替换冲突的 RTK Hook。
+
 ## 4.12.0 - 2026-12-31
 
 - Compact 合并 `rg` 命中行和上下文行的重复路径，保留行号、列号、分隔符和每一行的完整内容。

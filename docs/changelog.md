@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.0.0 - 2026-12-31
+
+- **Compact now defaults to `compact`.** Whole-output filters summarize Git, search and file listings, multi-language builds, tests and lint, DevOps and CI output, and large JSON. A generic fallback folds noise and groups similar error signatures. Add custom filters in `compact.toml`. The 4.13 profiles `safe`, `balanced` and `aggressive` retain lossless, reversible abbreviations for search and Git records. Use `full` for passthrough.
+- **Preview shell changes offline** with `keel rewrite`. The shared lexical engine handles `ENV=VAL`, `cd dir &&`, `&&`, `;`, `||`, `2>&1` and PowerShell syntax. Blacklist rules skip recognized interactive, machine-readable and already wrapped commands.
+- **Windows** resolves recognized npm, pnpm, yarn and npx shims directly to `node`. Other `.cmd` and `.bat` launchers use `cmd.exe /d /s /c` with extensions enabled and delayed expansion off. Filtered children run in a Windows Job Object.
+- **Recover saved output** with a unique prefix of at least 8 lowercase hex characters in `keel output show`. The LRU cache defaults to 256 MiB (`max_cache_mb` or `KEEL_COMPACT_MAX_CACHE_MB`). When a transcript is saved, `compact` prints a one-line stderr hint on truncation or command failure. Set `footer = false` in `compact.toml` to hide it.
+- **Opt in without a config file** using `keel compact init [--global|--local] [--host <list|all>] [--dry-run] [--status] [--uninstall] [--replace-rtk]`. It detects hosts globally by default and supports Claude Code (Bash and PowerShell by default), Codex, Antigravity, OpenCode (one V1 + V2 plugin), Cursor and Gemini CLI. Explicit `--replace-rtk` backs up matching JSON settings before replacing competing RTK hooks.
+
 ## 4.12.0 - 2026-12-31
 
 - Compact groups repeated paths in `rg` matches and context lines. It keeps line and column numbers, separators, and the full text of each match and context line.

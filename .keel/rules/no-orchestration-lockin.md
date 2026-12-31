@@ -1,17 +1,38 @@
 ---
 id: no-orchestration-lockin
-summary: No tool orchestration or interception except opt-in fail-open shell input rewriting
+summary: Leave orchestration to hosts and limit interception to explicit fail-open Compact rewrites
 severity: invariant
 paths:
   - src/**
 ---
 
-# Zero Orchestration Lock-In
+# Zero orchestration lock-in
 
-## Why
+Hosts own sub-agent roles, worktrees, scheduling, tool execution and approvals.
+Never prescribe a topology or intercept tools generally. `keel init` and `keel update`
+must never install hooks. Only an explicit `keel hook install` may register reminders.
+Keep prompt and session reminders read-only and fail open (exit 0).
 
-Modern AI coding harnesses evolve native sub-agent, swarm, and worktree scheduling rapidly. Hard-coding sub-agent roles or intercepting vendor-specific `PreToolUse` hooks creates control-plane conflict and brittle maintenance debt. Keel stays strictly in the repository contract, memory, and deterministic verification layer.
+## Compact exception
 
-Only an explicit `keel hook install` may register a reminder. Never install hooks from `init` or `update`. Prompt or session reminders may add read-only context and must always fail open (exit 0). Never block a turn, orchestrate tool calls or prescribe a sub-agent topology.
+Require `keel compact init` or `keel hook install --host <host> --compact`.
+Reminders alone never opt in. Limit changes to shell input. Use the shared offline
+lexical engine (`keel rewrite` / `crate::compact::rewrite_command`) to insert
+`keel run --compact --` at eligible command positions. Apply blacklist exclusions
+and respect explicit host `permissions.deny`, including denials of the wrapper.
+A matching denial anywhere vetoes the whole proposal. Keep handlers read-only
+and fail open on uncertainty (JSON hooks return `{}` and exit 0). Never execute
+the proposed command in the hook.
 
-The sole exception to no interception is `keel hook install --host <supported-host> --compact`, independent of reminders. Only a shell-specific `PreToolUse` handler may propose a validated simple argv rewrite to `keel run --compact -- …`. It must be read-only, offline and fail open (exit 0, no change on uncertainty), never execute the command or intercept tools generally. Keep normal host permission checks. Only explicitly installed Codex Compact may emit the required `PreToolUse` `permissionDecision: "allow"` together with an exact allowlisted `updatedInput`. Never emit a standalone allow, answer `PermissionRequest`, change trust or alter approval policy.
+- Claude Code (Bash and PowerShell) and Codex may pair `permissionDecision: "allow"`
+  only with the exact matching `PreToolUse` rewrite in `updatedInput`.
+- Antigravity may overwrite only `run_command`'s `CommandLine`.
+- Cursor (`beforeShellExecution` or shell `preToolUse`) and Gemini CLI (`BeforeTool`)
+  may return an allow only with the corresponding rewritten shell input.
+- OpenCode uses a managed TypeScript plugin for V1 `tool.execute.before` and V2
+  `execute.before`. Call `keel rewrite --stdin` and leave authorization to the host.
+
+Never emit a standalone `allow`, answer `PermissionRequest`, change host trust or
+weaken approval policy. Only explicit `--replace-rtk` may remove competing RTK
+JSON hook entries. Verify a byte-for-byte backup before writing the replacement.
+Leave shared commands, other scopes and foreign plugins untouched.

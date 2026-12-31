@@ -4,10 +4,10 @@ Keel is a single pure-Rust executable (`keel`) serving both the CLI and the 17-t
 
 ## Design boundaries
 
-Keel assumes your coding tool (Claude Code, Codex, Antigravity, OpenCode, Cursor) already handles planning, code search, and sub-agent execution well. Keel deliberately avoids:
+Keel assumes your coding tool (Claude Code, Codex, Antigravity, OpenCode, Cursor, Gemini CLI) already handles planning, code search, and sub-agent execution well. Keel deliberately avoids:
 
 - Custom sub-agent definitions or dispatch rules.
-- Automatic hook installation and handling permission requests. [Optional reminders](./commands.md#keel-hook) are read-only and always exit 0. The only `PreToolUse` exception is a [separate opt-in shell rewrite](../compact-hooks.md) for Claude Code, Codex or Antigravity. Only Codex receives an `allow` paired with the updated input. The host checks the rewritten action.
+- Automatic hook installation and handling permission requests. [Reminders](./commands.md#keel-hook) are read-only and fail open. [Shell rewriting](../compact-hooks.md) requires a separate opt-in. Claude Code and Codex pair `allow` only with the exact `updatedInput` rewrite. Antigravity changes `CommandLine`. Cursor and Gemini CLI return changed shell input. OpenCode uses a managed V1 and V2 plugin.
 - Python or Node.js runtimes for core execution (`@pdxxxx/keel` on npm is a zero-dependency launcher that downloads and SHA-256 verifies the prebuilt Rust binary).
 - Built-in LLM API calls.
 - Requiring a task directory for small changes.

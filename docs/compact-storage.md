@@ -17,8 +17,9 @@ in the Keel process environment **before running sensitive commands**:
 Changing modes does not delete existing records or hide displayed output.
 Trusted user-configured services receive **aggregate counters by default**,
 never transcripts. Set `KEEL_COMPACT_AUTO_SYNC=off` to disable scheduling.
-Keel imposes no output size quota. Large logs can fill the disk. New files
-use ordinary OS permissions, so anyone with access to them can read them.
+The retained transcript cache defaults to **256 MiB**. Temporary captures
+can need extra disk space. Files use ordinary OS permissions, so anyone
+with access to them can read them.
 
 ## Recover an output
 
@@ -35,9 +36,26 @@ keel output show <id> --errors --json
 Use the same marked repository (or `-C` pointing into it). Keel resolves the
 real root, not a user label, Git remote or linked project. HOME, the user
 configuration directory, discovery ceilings and unmarked directories are
-not Compact workspaces. An ID is 32 lowercase hex characters, never a
-filename. A foreign, invalid, missing or expired ID cannot be recovered.
-Keel does **not** run the original command again.
+not Compact workspaces. `keel output show` accepts a full 32-character ID
+or a **unique prefix of 8 to 32 lowercase hexadecimal characters**, including
+with selectors. Only current entries in this repository count toward a match.
+If the prefix is ambiguous, copy more characters from `keel output list`.
+A foreign, invalid, evicted or expired ID cannot be recovered. Keel never
+reruns the command.
+
+In 5.0.0 the default `compact` profile can print a one-line recovery hint on
+stderr, even in captured output. It requires a **saved transcript** and
+either a truncated display or a failed child. A typical hint looks like this.
+
+```text
+[keel: 42 lines omitted | full: keel output show a1b2c3d4]
+```
+
+The suggested command opens a preview. Append `--full` for the complete
+retained text. Set `footer = false` in [compact.toml](./compact-profiles.md#configuration)
+to suppress the hint without changing storage. There is no hint without
+an ID or in global `--json` mode. The older block profiles can still print
+a full-ID hint when both output streams are terminals.
 
 `output list` shows unexpired entries for this repository only, newest
 save first. Its JSON is a bare array of `outputId`, `family`,
@@ -150,11 +168,21 @@ integrity and keeps counters, prior recoveries, destinations, revisions and
 acknowledgements. Listing, reporting and dry runs leave old files unchanged.
 Clients limited to format 4 cannot read the new index.
 
-Outputs expire after 24 hours. Expired outputs and out-of-window old
-buckets (including unsent ones) are removed lazily on recording, first
-recovery or attempted recovery of an expired owned ID. A read-only report
-or preview does not sweep files. Expiration prevents retrieval; it is not
-secure erasure. Without subsequent writes bytes can remain, and a process
+The per-user ledger limits retained transcript bytes across projects using
+least recently used (LRU) eviction. Set `max_cache_mb` in `compact.toml`
+or override it with `KEEL_COMPACT_MAX_CACHE_MB` (integer MiB, default 256).
+The limit in effect when Keel saves the ledger applies to the shared cache.
+A capture larger than the budget contributes measurements without receiving
+an ID. A zero budget can evict all retained text on a write. Use `counts`
+to prevent new transcripts while keeping existing reads available.
+
+A successful nonempty recovery refreshes recency for eviction without
+changing the capture time or adding a second recovery credit. Listing is
+still newest capture first. Outputs expire 24 hours after capture. Keel removes
+expired outputs and old buckets (including unsent ones) lazily when recording,
+saving a recovery or attempting to recover an expired owned ID. Listing and
+read-only gain reports do not sweep files. Expiration prevents retrieval
+without guaranteeing secure erasure. Without subsequent writes bytes can remain, and a process
 crash can leave staging or unindexed files. Keel never scans the directory
 deleting files that merely look like entries.
 

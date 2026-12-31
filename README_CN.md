@@ -4,7 +4,7 @@
 
 # keel
 
-**面向 Claude Code、Codex、Antigravity 与 Cursor 的按路径规则、本地会话记忆、命令输出压缩、语义代码检索与定向检查工具。**
+**面向 Claude Code、Codex、Antigravity、OpenCode、Cursor 和 Gemini CLI 的按路径规则、本地会话记忆、命令输出压缩、语义代码检索与定向检查工具。**
 
 <p>
   <a href="https://www.npmjs.com/package/@pdxxxx/keel"><img src="https://img.shields.io/npm/v/%40pdxxxx%2Fkeel?style=flat-square&color=cb3837" alt="npm version" /></a>
@@ -33,7 +33,7 @@
 - **只加载当前改动命中的规则**：单一 Markdown 越写越长，模型很容易忽略关键条目；`keel rules match --git` 按当前 git diff 只拉取改到路径对应的约束。
 - **只跑相关检查，结果一目了然**：改一行代码不用等全量测试，也不用猜 Agent 有没有漏跑；`keel verify --git` 只跑命中变更路径的检查，并给出 `executed`、`coverage` 和 `gaps`。
 - **换会话或换工具也能找回记录**：`keel mem search` 直接在本地检索 Claude Code、Codex、Antigravity、OpenCode、Gemini、`.keel/` 及自定义目录的历史会话。
-- **压缩冗长终端输出，并支持语义搜代码**：`keel run --compact`（及面向 Claude Code、Codex、Antigravity 的可选 Hook）自动压缩冗长的测试、构建、Git 和运维输出，原文存本地随时用 `keel output show` 调回；可选的 `keel code search` 支持边改代码边做语义检索。
+- **压缩日志，检索源码。** 用 `keel run --compact` 阅读摘要，用 `keel output show` 调回已保存的原文。可选的 `keel code search` 会将语义检索结果与本地改动合并。
 
 Keel 是一个单文件纯 Rust 可执行程序，把项目规则、可选任务文档和检查命令以纯文本存在 `.keel/` 下，支持跨 7 类本地数据源检索会话、压缩终端输出、通过 stdio MCP 暴露 17 个工具，并提供 Claude Desktop 一键 `.mcpb` 扩展。[可选的远程上下文](docs/remote-context.md)支持语义代码与记忆检索，命中后直接从本地文件读取源码片段。
 
@@ -101,14 +101,14 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 原来通过 npm 安装的机器（Node.js 20+）：
 
 ```sh
-npm install -g @pdxxxx/keel@latest && keel --version
+npm install -g @pdxxxx/keel@5.0.0 && keel --version
 ```
 
-确认输出匹配最新版本（当前为 `keel 4.12.0`）。升级后重启常驻 MCP，运行 `keel update --dry-run` 预览新版托管指引与技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
+确认输出为 `keel 5.0.0`，再重启常驻 MCP，运行 `keel update --dry-run` 预览新版托管指引与技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
 
 ## 命令一览
 
-全局选项有 `-C, --root <PATH>` 和 `--json`。除 `init` 外，仓库写入须有真实的 `.keel/config.yaml` 或 `.git` 标记。只有显式传入 `--global` 才会操作主目录中的宿主配置。仓库报告返回 `root` 和 `rootFallback`，列表放在 `items` 下。`hook emit` 输出宿主所需的 JSON，`run` 和 `compact` 使用原生流，`output list --json` 返回不含路径的数组。
+全局选项有 `-C, --root <PATH>` 和 `--json`。除 `init` 外，仓库写入须有真实的 `.keel/config.yaml` 或 `.git` 标记。`keel hook` 默认使用项目配置，`keel compact init` 默认使用用户配置。仓库报告返回 `root` 和 `rootFallback`，列表放在 `items` 下。`hook emit` 输出宿主所需的 JSON，`run` 和 `compact --format` 使用原生流，`output list --json` 返回不含路径的数组。
 
 | 命令 | 说明 |
 | --- | --- |
@@ -116,7 +116,8 @@ npm install -g @pdxxxx/keel@latest && keel --version
 | `keel update` | 刷新托管块和模板，可用 `--dry-run` 预览。 |
 | `keel doctor` | 检查 `.keel/config.yaml`、`AGENTS.md` 和 `CLAUDE.md` 的托管标记、仓库级 Hook 配置、`git` 及过期规则；加 `--global` 检查宿主集成，加 `--global --probe` 探测本机 MCP 工具可用性。 |
 | `keel desktop` | 检查、安装或移除锁定到指定项目的 Claude Desktop MCP 入口。Desktop Code 共享 Claude Code 的 Hook。 |
-| `keel hook` | 为 Claude、Codex、Antigravity、Gemini 和 Cursor 提供 `install`、`status`、`uninstall` 和只读的 `emit`。 |
+| `keel hook` | 管理五种宿主的提醒和六种宿主的命令改写。OpenCode 仅通过插件支持 Compact。 |
+| `keel compact init` / `keel rewrite` | [配置宿主](docs/compact-hooks.md)，或离线预览改写结果，不执行命令。 |
 | `keel run` / `compact` | [按原参数执行一次或压缩标准输入](docs/compact-engine.md)。已配置的检查项可用 [`keel verify --compact`](docs/compact-verify.md)。 |
 | `keel output` / `gain` | [列出、恢复本地输出或汇总实测字符数](docs/compact-storage.md)。可信用户配置默认开启聚合用量上报。 |
 | `keel rules` | `list`、`match [paths...] [--body] [--git \| --staged \| --base <ref>]`、`show <id>`、`add <id>`、`check [--stale \| --strict]`。 |
@@ -133,9 +134,23 @@ npm install -g @pdxxxx/keel@latest && keel --version
 
 新会话可先运行 `keel context`。检查项可配置 `env` 和 `os`；机器专属的仓库路径、并发度、记忆目录放在 `.keel/config.local.yaml`，并加入 `.gitignore`。项目记忆默认包含同一仓库的其他 Git worktree 会话，不重复读取它们的规则或任务；用 `--no-worktrees` 仅看当前检出。
 
-宿主捕获输出供人阅读时，用 `keel run --compact -- cargo test --locked`；管道或需要原始输出时，用 `keel run --full -- cargo test --locked`。用 `keel output list` 查找已保存的 ID，再用 `keel output show <id>` 读取，无需重跑。Compact 默认在本地明文保存符合条件的输出，包含其中的敏感信息。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。已注册项目默认自动向用户配置的可信服务端上报聚合计数，不上传输出原文。用 `KEEL_COMPACT_AUTO_SYNC=off` 关闭；手动执行 `keel gain --sync` 仍只同步当前项目。
+## Keel 5.0.0 的 Compact
 
-Claude Code、Codex 和 Antigravity 均可[单独开启命令改写](docs/compact-hooks.md)，默认关闭。用 `keel hook install --host codex --compact --dry-run` 预览。仅命中白名单时，Keel 才在 Codex 的 `PreToolUse` 中同时返回 `allow` 和 `updatedInput`，不处理 `PermissionRequest`。请在宿主中检查 Hook 信任状态和包装命令的权限规则，不要与 RTK 自动改写叠加。
+```sh
+keel rewrite 'cd app && npm test'
+keel run --compact -- cargo test --locked
+keel compact init --dry-run
+keel compact init --host claude,codex --status
+keel output list
+```
+
+`keel rewrite` 离线预览命令改写。`run --compact` 执行一次命令，生成便于阅读的摘要。默认的 `compact` 档位按完整输出流汇总 Git、搜索、构建、测试和 CI 日志。需要原样输出时用 `keel run --full -- cargo test --locked`。在 Windows 上，Keel 直接用 Node 运行能识别的 npm、pnpm、yarn 和 npx 启动脚本，其他 `.cmd` 和 `.bat` 文件交给 `cmd.exe`。
+
+**自动改写需单独启用。** `keel compact init` 默认在用户范围检测 Claude Code（Bash 和 PowerShell）、Codex、Antigravity、OpenCode（插件兼容 V1 和 V2）、Cursor 和 Gemini CLI。核对预览后再去掉 `--dry-run`。可用 `--host claude,codex` 指定部分宿主，或用 `--local --host codex` 仅为当前项目配置 Codex。切换前检查宿主权限和 [RTK 迁移说明](docs/compact-hooks.md#rtk-coexistence-and-rollback)。
+
+在 [`~/.config/keel/compact.toml` 或 `.keel/compact.toml`](docs/compact-profiles.md) 中设置档位和自定义过滤器。使用 `keel output show <id> --full` 读取已存原文，ID 可用至少 8 位小写十六进制的唯一前缀。若原文已保存且输出被截断或命令失败，标准错误中会提示短 ID。共享 LRU 缓存默认上限为 256 MiB。
+
+**隐私。** [符合条件的输出](docs/compact-storage.md)默认在本地明文保存，可能含有敏感信息。敏感操作前将 `KEEL_COMPACT_STORAGE` 设为 `counts` 仅计量，或设为 `off` 禁用存储。已注册的项目默认向用户配置的可信服务上报聚合计数。用 `KEEL_COMPACT_AUTO_SYNC=off` 关闭自动上报，用 `keel gain --sync` 手动同步当前项目的计数。
 
 ## 持续编辑时检索
 

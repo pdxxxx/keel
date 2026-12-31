@@ -31,7 +31,7 @@ features:
   - title: Local Cross-Tool Memory
     details: Search past sessions across Claude Code, Codex, Antigravity, OpenCode, Gemini, .keel/, and custom dirs directly from local files with no database to maintain.
   - title: Command Output Compaction
-    details: Trim verbose test, build, git, docker, and k8s logs with keel run --compact or opt-in hooks for Claude Code, Codex, and Antigravity — recover full output locally anytime with keel output show.
+    details: Summarize logs with keel run --compact. Use keel compact init to opt in for Claude Code, Codex, Antigravity, OpenCode, Cursor and Gemini CLI. Recover saved output by short ID.
   - title: Live Semantic Code Search
     details: Opt-in keel code search and keel_code_search (Lexical, Auto, and Deep modes) merge remote semantic indexing with your live local edits even while indexing is running.
 ---

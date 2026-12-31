@@ -31,7 +31,7 @@ features:
   - title: 跨工具本地会话记忆
     details: 直接读取本地日志，检索 Claude Code、Codex、Antigravity、OpenCode、Gemini、.keel/ 及自定义目录的历史记录，无需额外建库。
   - title: 命令输出压缩（Compact）
-    details: 用 keel run --compact 或可选 Hook（支持 Claude Code、Codex、Antigravity）压缩冗长的测试、构建、Git 与容器运维日志，完整输出保存在本地，随时用 keel output show 调回。
+    details: 用 keel run --compact 阅读日志摘要。keel compact init 可为 Claude Code、Codex、Antigravity、OpenCode、Cursor 和 Gemini CLI 启用自动改写。用短 ID 调回已存原文。
   - title: 边改代码边语义检索
     details: 可选启用 keel code search / keel_code_search（支持 Lexical、Auto、Deep 三档模式），即使在索引期间也能把远端语义结果与本地未提交改动合并返回。
 ---
