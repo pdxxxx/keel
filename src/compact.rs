@@ -4,11 +4,14 @@ pub(crate) mod filters;
 mod formats;
 mod operations;
 mod reducer;
+pub(crate) mod rewrite;
 mod runner;
+pub(crate) mod win_exec;
 
 pub(crate) use developer::codex_command;
 pub use formats::Family;
 pub use reducer::{Outcome, Reducer, Summary, finish};
+pub use rewrite::{RewriteOutcome, rewrite_command};
 pub use runner::{Completion, filter, run};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
