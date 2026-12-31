@@ -657,6 +657,8 @@ impl Cli {
             "planCacheHit",
             "indexingPending",
             "degradedReason",
+            "transport",
+            "recallIssues",
             "truncated",
             "warnings",
             "skippedRepos",

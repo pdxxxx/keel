@@ -1,6 +1,6 @@
 use super::{
     FileState, HttpStatus, Search, Settings, State, bounded_read, check_cancel, hash, hydrate,
-    safe_file, scan,
+    safe_file, scan, transport::Reason,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -10,12 +10,9 @@ pub(super) fn recoverable(error: &anyhow::Error) -> bool {
     if let Some(status) = error.downcast_ref::<HttpStatus>() {
         return matches!(status.status, 404 | 408 | 429 | 500..=599);
     }
-    matches!(
-        error.to_string().as_str(),
-        "Remote context unavailable (network or timeout)"
-            | "Cannot read remote context response"
-            | "Search budget exhausted"
-    )
+    error
+        .downcast_ref::<Reason>()
+        .is_some_and(|reason| !matches!(reason, Reason::ClientCancelled))
 }
 
 pub(super) struct View {

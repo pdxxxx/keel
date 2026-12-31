@@ -1,6 +1,7 @@
 mod lifecycle;
 mod live;
 pub(crate) mod settings;
+mod transport;
 pub(crate) mod usage;
 mod watch;
 pub(crate) use lifecycle::prune;
@@ -25,6 +26,7 @@ use std::{
     },
     time::{Duration, Instant, UNIX_EPOCH},
 };
+use ureq::OrAnyStatus;
 
 const MAX_FILE: u64 = 2 * 1024 * 1024;
 static SYNC_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
@@ -39,7 +41,7 @@ fn sync_lock(root: &Path) -> Arc<Mutex<()>> {
 pub(crate) fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
     ensure!(
         !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
-        "Remote context request cancelled"
+        transport::Reason::ClientCancelled
     );
     Ok(())
 }
@@ -194,7 +196,7 @@ impl<'a> Client<'a> {
         if let Some(deadline) = self.deadline {
             let left = deadline
                 .checked_duration_since(Instant::now())
-                .context("Search budget exhausted")?;
+                .ok_or(transport::Reason::DeadlineExceeded)?;
             request = request.timeout(left.min(Duration::from_millis(self.settings.timeout_ms)));
         }
         let response = if let Some(body) = body {
@@ -212,14 +214,16 @@ impl<'a> Client<'a> {
             request.call()
         };
         check_cancel(self.cancel)?;
-        let response = response.map_err(|error| match error {
-            ureq::Error::Status(status, response) => {
-                let code_search = route == "/v1/retrieve"
-                    && body.is_some_and(|payload| payload["scope"] == "code");
-                anyhow::Error::new(HttpStatus::from_response(status, response, code_search))
-            }
-            _ => anyhow::anyhow!("Remote context unavailable (network or timeout)"),
-        })?;
+        let response = response
+            .or_any_status()
+            .map_err(|_| transport::Reason::NetworkError)?;
+        self.read_response(response, false)
+    }
+
+    fn read_response(&self, response: ureq::Response, code_search: bool) -> Result<Value> {
+        if response.status() >= 400 {
+            return Err(HttpStatus::from_response(response.status(), response, code_search).into());
+        }
         ensure!(
             (200..300).contains(&response.status()),
             "Remote context rejected redirect"
@@ -232,7 +236,8 @@ impl<'a> Client<'a> {
             .into_reader()
             .take(8 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| anyhow::anyhow!("Cannot read remote context response"))?;
+            .map_err(|error| transport::Reason::response(&error))
+            .context("Cannot read remote context response")?;
         ensure!(
             bytes.len() <= 8 * 1024 * 1024,
             "Remote context response too large"
@@ -739,11 +744,10 @@ pub(crate) fn search_cancellable(
 ) -> Result<Value> {
     let (mode, budget_ms) = request.mode_and_budget()?;
     let started = Instant::now();
-    let mut client = Client::with_budget(root, cancel, budget_ms)?;
+    let client = Client::with_budget(root, cancel, budget_ms)?;
     let code = request.scope == "code";
-    if code {
-        client.deadline = Some(started + Duration::from_millis(client.settings.timeout_ms));
-    }
+    let deadline = started + Duration::from_millis(client.settings.timeout_ms);
+    let mut transport = code.then(transport::Trace::new);
     let selection = options.resolve(root)?;
     let mut targets = Vec::new();
     let mut local = BTreeMap::new();
@@ -800,27 +804,11 @@ pub(crate) fn search_cancellable(
     });
     let remote = std::thread::scope(|scope| -> Result<_> {
         let retrieve = scope.spawn(|| {
-            let result = client.request("POST", "/v1/retrieve", Some(&payload), false);
-            if code
-                && result.as_ref().is_err_and(|error| {
-                    error
-                        .downcast_ref::<HttpStatus>()
-                        .is_some_and(|status| status.invalid_snapshot)
-                })
-                && let Some(targets) = payload["targets"].as_array_mut()
-                && targets
-                    .iter()
-                    .any(|target| target["snapshotId"].is_string())
-            {
-                for target in targets {
-                    target["snapshotId"] = Value::Null;
-                }
-                let mut retry = client.request("POST", "/v1/retrieve", Some(&payload), false)?;
-                ensure!(retry.is_object(), "Invalid remote search response");
-                retry["snapshotRebased"] = json!(true);
-                return Ok(retry);
+            if let Some(trace) = &mut transport {
+                trace.retrieve(&client, &mut payload, deadline)
+            } else {
+                client.request("POST", "/v1/retrieve", Some(&payload), false)
             }
-            result
         });
         let before = Instant::now();
         let catch_up = scope.spawn(move || {
@@ -954,12 +942,16 @@ pub(crate) fn search_cancellable(
             output[field] = value.clone();
         }
     }
-    if code {
+    if let Some(trace) = transport {
         if response["mode"] == "local" || response["availability"] == "no_snapshot" {
             output["searchable"] = json!(true);
             output["availability"] = json!("partial");
         }
-        output["clientTimingsMs"] = json!({"syncMs":sync_ms,"hydrateMs":hydrate_started.elapsed().as_millis(),"totalMs":started.elapsed().as_millis()});
+        output["clientTimingsMs"] = json!({
+            "syncMs": sync_ms, "retrieveMs": trace.retrieve_ms(),
+            "hydrateMs": hydrate_started.elapsed().as_millis(), "totalMs": started.elapsed().as_millis()
+        });
+        output["transport"] = json!(trace);
         add_search_diagnostics(&mut output, &response);
     } else {
         output["degradedReason"] = response["degradedReason"].clone();
@@ -1010,6 +1002,45 @@ fn stage_outcome(entry: &Value) -> Option<Value> {
 fn add_search_diagnostics(output: &mut Value, response: &Value) {
     output["degradedReason"] = json!(diagnostic_code(&response["degradedReason"]));
     output["planCacheHit"] = json!(response["planCacheHit"] == true);
+    if let Some(entries) = response["recallIssues"].as_array() {
+        let mut issues = Vec::new();
+        for entry in entries {
+            let (Some(source), Some(reason)) = (entry["source"].as_str(), entry["reason"].as_str())
+            else {
+                continue;
+            };
+            if matches!(
+                source,
+                "baseline"
+                    | "symbol"
+                    | "semantic"
+                    | "context"
+                    | "graph"
+                    | "hydration"
+                    | "memory"
+                    | "metadata"
+                    | "expansion"
+                    | "target"
+            ) && matches!(
+                reason,
+                "database_error" | "database_timeout" | "search_timeout"
+            ) && !issues.contains(&(source, reason))
+            {
+                issues.push((source, reason));
+                if issues.len() == 30 {
+                    break;
+                }
+            }
+        }
+        if !issues.is_empty() {
+            output["recallIssues"] = Value::Array(
+                issues
+                    .into_iter()
+                    .map(|(source, reason)| json!({"source":source,"reason":reason}))
+                    .collect(),
+            );
+        }
+    }
     if let Some(stages) = response["stageOutcomes"].as_array() {
         output["stageOutcomes"] =
             Value::Array(stages.iter().take(4).filter_map(stage_outcome).collect());
@@ -1036,20 +1067,20 @@ fn fit_budget(output: &mut Value, budget: usize) -> Result<()> {
         }
         output["truncated"] = json!(true);
         let excess = length - budget;
-        if let Some(field) = ["snapshots", "jobs", "clientTimingsMs"]
-            .into_iter()
-            .find(|field| output.get(*field).is_some())
+        if let Some(field) = [
+            "snapshots",
+            "jobs",
+            "clientTimingsMs",
+            "recallIssues",
+            "transport",
+            "stageOutcomes",
+            "timingsMs",
+        ]
+        .into_iter()
+        .filter(|field| *field != "timingsMs" || output.get("planCacheHit").is_some())
+        .find(|field| output.get(*field).is_some())
         {
             output.as_object_mut().unwrap().remove(field);
-        } else if output.get("stageOutcomes").is_some()
-            && output["hits"]
-                .as_array()
-                .is_some_and(|hits| hits.len() <= 1)
-            && output["hits"][0]["text"]
-                .as_str()
-                .is_none_or(|text| text.chars().count() <= excess)
-        {
-            output.as_object_mut().unwrap().remove("stageOutcomes");
         } else if let Some(hit) = output["hits"]
             .as_array_mut()
             .and_then(|hits| hits.last_mut())
