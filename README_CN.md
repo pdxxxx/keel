@@ -52,7 +52,7 @@ npm install -g @pdxxxx/keel@latest
 cargo install --git https://github.com/pdxxxx/keel --locked
 ```
 
-[GitHub Releases](https://github.com/pdxxxx/keel/releases) 提供 Linux（`x86_64`、`aarch64`）、Intel Mac 和 Windows x64 的预编译文件。4.11.1 不提供 Apple Silicon 预编译包；请用 Cargo 从源码构建，或继续使用 `@pdxxxx/keel@4.11.0`。
+[GitHub Releases](https://github.com/pdxxxx/keel/releases) 提供 Linux（`x86_64`、`aarch64`）、macOS（Apple Silicon、Intel）和 Windows x64 的预编译文件。
 
 ### Claude Desktop
 
@@ -104,7 +104,7 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 npm install -g @pdxxxx/keel@latest && keel --version
 ```
 
-确认输出匹配最新版本（当前为 `keel 4.11.1`）。升级后重启常驻 MCP，运行 `keel update --dry-run` 预览新版托管指引与技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
+确认输出匹配最新版本（当前为 `keel 4.12.0`）。升级后重启常驻 MCP，运行 `keel update --dry-run` 预览新版托管指引与技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
 
 ## 命令一览
 

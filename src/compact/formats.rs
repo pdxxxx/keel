@@ -3,6 +3,9 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::LazyLock;
 
+mod git;
+mod rg;
+
 #[derive(Clone, Copy, Default)]
 pub(super) enum TerminalText {
     #[default]
@@ -532,97 +535,11 @@ impl Family {
         match self {
             Self::OpsTable => super::operations::table(raw),
             Self::OpsLog => super::operations::logs(raw),
-            Self::GitStatus
-                if raw.lines().any(|line| {
-                    matches!(
-                        line,
-                        "Changes to be committed:"
-                            | "Changes not staged for commit:"
-                            | "Unmerged paths:"
-                    )
-                }) =>
-            {
-                let mut result = String::new();
-                let mut tracked = false;
-                for line in raw.lines() {
-                    let mut display = line;
-                    if !line.starts_with(char::is_whitespace) && !line.is_empty() {
-                        tracked = matches!(
-                            line,
-                            "Changes to be committed:"
-                                | "Changes not staged for commit:"
-                                | "Unmerged paths:"
-                        );
-                    } else if tracked {
-                        for (label, short) in [
-                            ("modified:", "M "),
-                            ("new file:", "A "),
-                            ("deleted:", "D "),
-                            ("renamed:", "R "),
-                            ("typechange:", "T "),
-                            ("both modified:", "UU "),
-                        ] {
-                            if let Some(path) = line.trim_start().strip_prefix(label) {
-                                result.push_str(short);
-                                display = path.trim_start();
-                                break;
-                            }
-                        }
-                    }
-                    result.push_str(display);
-                    result.push('\n');
-                }
-                Some(result)
-            }
-            Self::GitDiff if raw.starts_with("diff --git ") && raw.contains("\n@@ ") => {
-                let mut body = String::new();
-                let mut hunk = false;
-                let mut omitted = 0;
-                let mut previous_context = false;
-                let mut lines = raw.lines().peekable();
-                while let Some(line) = lines.next() {
-                    if line.starts_with("diff --git ") {
-                        hunk = false;
-                    } else if line.starts_with("@@ ") {
-                        hunk = true;
-                    }
-                    let context = hunk && line.starts_with(' ');
-                    if context
-                        && previous_context
-                        && lines.peek().is_some_and(|next| next.starts_with(' '))
-                        && self.kind(line) == Kind::Ordinary
-                    {
-                        omitted += 1;
-                    } else {
-                        body.push_str(line);
-                        body.push('\n');
-                    }
-                    previous_context = context;
-                }
-                (omitted > 0).then(|| {
-                    format!("[compact diff: {omitted} context lines omitted; not a patch]\n{body}")
-                })
-            }
-            Self::GitLog if raw.starts_with("commit ") && raw.contains("\nAuthor: ") => {
-                let mut last_author = "";
-                let mut body = String::new();
-                let mut count = 0;
-                for line in raw.lines() {
-                    if line.starts_with("Author: ") && line == last_author {
-                        count += 1;
-                        continue;
-                    }
-                    if line.starts_with("Author: ") {
-                        last_author = line;
-                    }
-                    body.push_str(line);
-                    body.push('\n');
-                }
-                (count > 0).then(|| {
-                    format!("[compact log: {count} repeated author lines omitted]\n{body}")
-                })
-            }
-            Self::Rg => group_matches(raw),
+            Self::Log | Self::Developer => super::operations::log_prefixes(raw),
+            Self::GitStatus => git::status(raw),
+            Self::GitDiff => git::diff(raw, |line| self.kind(line) == Kind::Ordinary),
+            Self::GitLog => git::log(raw),
+            Self::Rg => rg::group_matches(raw),
             Self::Json => summarize_json(raw),
             _ => None,
         }
@@ -634,38 +551,6 @@ fn progress(text: &str) -> bool {
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix("%]"))
         .is_some_and(|percent| percent.trim().parse::<u8>().is_ok_and(|value| value <= 100))
-}
-
-fn group_matches(raw: &str) -> Option<String> {
-    let mut body = String::new();
-    let mut last = "";
-    let mut grouped = false;
-    for line in raw.lines() {
-        let offset = if matches!(
-            line.as_bytes(),
-            [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
-        ) {
-            2
-        } else {
-            0
-        };
-        let location = line[offset..].find(':').map(|index| index + offset);
-        let path = location.and_then(|position| {
-            let (number, _) = line[position + 1..].split_once(':')?;
-            (number.parse::<u64>().is_ok() && position > offset).then_some(&line[..position])
-        });
-        if let Some(path) = path
-            && path == last
-        {
-            grouped = true;
-            body.push_str(&line[path.len()..]);
-        } else {
-            body.push_str(line);
-        }
-        last = path.unwrap_or_default();
-        body.push('\n');
-    }
-    grouped.then(|| format!("[compact rg: :line continues the same path]\n{body}"))
 }
 
 fn summarize_json(raw: &str) -> Option<String> {

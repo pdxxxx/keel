@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.12.0 - 2026-12-31
+
+- Compact groups repeated paths in `rg` matches and context lines. It keeps line and column numbers, separators, and the full text of each match and context line.
+- Short Git status groups shared directories while keeping both status columns. Compact diffs keep changed lines and hunk headers, and diffstats can shorten padding and repeated bars.
+- Go test summaries and routine logs can share a prefix. Package names, timings, cached results, warnings, and execution markers stay visible. Native binaries and Desktop bundles are available again for Apple Silicon.
+
 ## 4.11.1 - 2026-12-30
 
 - Global guidance now points to the host's user directory instead of looking for `keel.md` in every checkout. Orca worktrees no longer need a project file to load user guidance. Project references stay relative.

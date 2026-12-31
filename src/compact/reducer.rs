@@ -227,6 +227,7 @@ impl Reducer {
             Kind::Ordinary
                 if matches!(self.family, Family::Log | Family::Developer)
                     && !text.is_empty()
+                    && Family::OpsLog.kind(&text) == Kind::Ordinary
                     && text == self.previous =>
             {
                 self.repeats += 1;
@@ -290,6 +291,7 @@ impl Reducer {
     fn render(self, limit: usize) -> String {
         let fits = !self.partial && self.chars <= limit as u64;
         let raw = self.original().unwrap_or_default();
+        let mut structured = None;
         if !self.partial && !self.invalid {
             if !self.family.human_text(raw) {
                 if fits {
@@ -297,13 +299,20 @@ impl Reducer {
                 }
             } else if let Some(display) = self.family.structured(raw) {
                 let length = display.chars().count();
-                if length < self.chars as usize && length <= limit {
-                    return display;
+                if length <= limit && shorter(&display, raw) {
+                    if matches!(self.family, Family::Log | Family::Developer)
+                        && self.routine == 0
+                        && self.repeats > 0
+                    {
+                        structured = Some(display);
+                    } else {
+                        return display;
+                    }
                 }
             }
         }
         if fits && !self.invalid && (self.routine + self.repeats == 0 || self.clipped) {
-            return raw.to_owned();
+            return structured.unwrap_or_else(|| raw.to_owned());
         }
         let original = (fits && !self.invalid).then(|| raw.to_owned());
         let mut truncated = self.clipped || self.invalid;
@@ -383,13 +392,24 @@ impl Reducer {
             output.push_str(&line.text);
             output.push('\n');
         }
+        if let Some(structured) = structured
+            && (truncated
+                || output.len() >= structured.len()
+                || output.chars().count() >= structured.chars().count())
+        {
+            return structured;
+        }
         if let Some(original) = original
-            && (truncated || output.chars().count() >= self.chars as usize)
+            && (truncated || !shorter(&output, &original))
         {
             return original;
         }
         output
     }
+}
+
+fn shorter(display: &str, raw: &str) -> bool {
+    display.len() <= raw.len() && display.chars().count() < raw.chars().count()
 }
 
 pub(super) fn prefix(text: &str, max_bytes: usize) -> &str {
@@ -467,6 +487,38 @@ pub fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn savings_require_fewer_characters_without_more_utf8_bytes() {
+        assert!(!shorter("🦀🦀", "abcdef"));
+        assert!(!shorter("abc", "abc"));
+        assert!(shorter("🦀", "abcdef"));
+        assert!(shorter("a", "文件"));
+    }
+
+    #[test]
+    fn structured_logs_do_not_replace_smaller_exact_repeat_evidence() {
+        for line in [
+            "waiting for a response\n",
+            "long-source-with-important-context | INFO waiting for a response\n",
+        ] {
+            let raw = line.repeat(200);
+            let display = Reducer::block(Family::Log, &raw);
+            assert_eq!(
+                display,
+                format!("[compact: 199 repeated lines omitted]\n{line}")
+            );
+        }
+        for diagnostic in [
+            "警告：服务异常",
+            "GET /health 503",
+            "WARN workers",
+            "SKIP check",
+        ] {
+            let raw = format!("{diagnostic}\n").repeat(20);
+            assert_eq!(Reducer::block(Family::Log, &raw), raw);
+        }
+    }
 
     #[test]
     fn recovery_has_no_display_gap_or_split_unicode_or_crlf() {

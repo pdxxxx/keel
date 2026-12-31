@@ -19,7 +19,7 @@ These are local integrations, not an internet-facing connector, model provider o
 | Platform | Filename |
 | --- | --- |
 | Windows x64 | `keel-windows-x86_64.mcpb` |
-| macOS Apple Silicon | `keel-macos-arm64.mcpb` (use 4.11.0; not published for 4.11.1) |
+| macOS Apple Silicon | `keel-macos-arm64.mcpb` |
 | macOS Intel | `keel-macos-x86_64.mcpb` |
 | Linux x64 | `keel-linux-x86_64.mcpb` |
 | Linux ARM64 | `keel-linux-aarch64.mcpb` |

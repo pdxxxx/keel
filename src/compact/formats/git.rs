@@ -1,0 +1,994 @@
+fn human(raw: &str) -> bool {
+    raw.len() <= 1_048_576
+        && !raw
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\n' | '\t'))
+}
+
+fn smaller(raw: &str, candidate: String) -> Option<String> {
+    (candidate.len() < raw.len() && candidate.chars().count() < raw.chars().count())
+        .then_some(candidate)
+}
+
+fn content(line: &str) -> &str {
+    line.strip_suffix('\n').unwrap_or(line)
+}
+
+fn tracked_header(line: &str) -> bool {
+    matches!(
+        line,
+        "Changes to be committed:" | "Changes not staged for commit:" | "Unmerged paths:"
+    )
+}
+
+fn short_path(line: &str) -> Option<&str> {
+    let line = content(line);
+    let columns = line.as_bytes().get(..3)?;
+    if columns[2] != b' '
+        || !columns[..2]
+            .iter()
+            .all(|column| b" MADTU?!m".contains(column))
+        || columns[..2] == *b"  "
+    {
+        return None;
+    }
+    let path = &line[3..];
+    (!path.is_empty() && !path.contains(['"', '\\', '\t', ':']) && !path.contains(" -> "))
+        .then_some(path)
+}
+
+fn common_directory<'text>(lines: &[&'text str]) -> Option<&'text str> {
+    let first = short_path(lines.first()?)?;
+    let second = short_path(lines.get(1)?)?;
+    let shared = first
+        .bytes()
+        .zip(second.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    first.as_bytes()[..shared]
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .map(|separator| &first[..=separator])
+}
+
+pub(super) fn status(raw: &str) -> Option<String> {
+    if !human(raw) {
+        return None;
+    }
+    if raw.lines().any(tracked_header) {
+        let mut result = String::with_capacity(raw.len());
+        let mut tracked = false;
+        for line in raw.split_inclusive('\n') {
+            let text = content(line);
+            if !text.starts_with(char::is_whitespace) && !text.is_empty() {
+                tracked = tracked_header(text);
+            }
+            let replacement = tracked
+                .then(|| {
+                    [
+                        ("modified:", "M "),
+                        ("new file:", "A "),
+                        ("deleted:", "D "),
+                        ("renamed:", "R "),
+                        ("typechange:", "T "),
+                        ("both modified:", "UU "),
+                    ]
+                    .into_iter()
+                    .find_map(|(label, short)| {
+                        text.trim_start()
+                            .strip_prefix(label)
+                            .map(|path| (short, path.trim_start()))
+                    })
+                })
+                .flatten();
+            if let Some((short, path)) = replacement {
+                result.push_str(short);
+                result.push_str(path);
+                if line.ends_with('\n') {
+                    result.push('\n');
+                }
+            } else {
+                result.push_str(line);
+            }
+        }
+        return smaller(raw, result);
+    }
+    let lines: Vec<_> = raw.split_inclusive('\n').collect();
+    let grouped = grouped_status(&lines, false);
+    let nested = grouped_status(&lines, true);
+    smaller(raw, smaller(&grouped, nested).unwrap_or(grouped))
+}
+
+fn grouped_status(lines: &[&str], prefer_deeper: bool) -> String {
+    let mut result = String::new();
+    let mut position = 0;
+    while position < lines.len() {
+        let Some(prefix) = common_directory(&lines[position..]) else {
+            result.push_str(lines[position]);
+            position += 1;
+            continue;
+        };
+        let mut end = position + 1;
+        while end < lines.len()
+            && short_path(lines[end]).is_some_and(|path| path.starts_with(prefix))
+        {
+            if prefer_deeper
+                && common_directory(&lines[end..]).is_some_and(|next| next.len() > prefix.len())
+            {
+                break;
+            }
+            end += 1;
+        }
+        let mut group = format!(
+            "[paths: prepend \"{prefix}\" to next {} suffixes]\n",
+            end - position
+        );
+        for line in &lines[position..end] {
+            group.push_str(&line[..3]);
+            group.push_str(&line[3 + prefix.len()..]);
+        }
+        let original_bytes: usize = lines[position..end].iter().map(|line| line.len()).sum();
+        let original_chars: usize = lines[position..end]
+            .iter()
+            .map(|line| line.chars().count())
+            .sum();
+        if group.len() < original_bytes && group.chars().count() < original_chars {
+            result.push_str(&group);
+        } else {
+            for line in &lines[position..end] {
+                result.push_str(line);
+            }
+        }
+        position = end;
+    }
+    result
+}
+
+fn evidence(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    !line.is_ascii()
+        || [
+            "warning",
+            "error",
+            "fail",
+            "panic",
+            "fatal",
+            "skip",
+            "executed",
+            "exit",
+            "timeout",
+            "timed out",
+            "cancel",
+            "passed",
+            "diagnostic",
+            "proof",
+        ]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+fn range_count(range: &str, sign: char) -> Option<usize> {
+    let range = range.strip_prefix(sign)?;
+    let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+    if start.is_empty()
+        || count.is_empty()
+        || !start.bytes().all(|byte| byte.is_ascii_digit())
+        || !count.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    start.parse::<usize>().ok()?;
+    count.parse().ok()
+}
+
+fn hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let (ranges, anchor) = rest.split_once(" @@")?;
+    if !anchor.is_empty() && !anchor.starts_with(' ') {
+        return None;
+    }
+    let (old, new) = ranges.split_once(' ')?;
+    Some((range_count(old, '-')?, range_count(new, '+')?))
+}
+
+fn patch(raw: &str, ordinary: impl Fn(&str) -> bool) -> Option<String> {
+    let lines: Vec<_> = raw.split_inclusive('\n').collect();
+    let mut body = String::with_capacity(raw.len());
+    let mut position = 0;
+    let mut changed = false;
+    while position < lines.len() {
+        let start = position;
+        let framing = content(lines[position]).strip_prefix("diff --git a/")?;
+        let (old_path, new_path) = framing.split_once(" b/")?;
+        if old_path != new_path || old_path.contains(['"', '\\', '\t']) {
+            return None;
+        }
+        position += 1;
+        let metadata = position;
+        while position < lines.len() && !content(lines[position]).starts_with("--- ") {
+            let line = content(lines[position]);
+            if !(line.starts_with("index ")
+                || line.starts_with("old mode ")
+                || line.starts_with("new mode "))
+            {
+                return None;
+            }
+            position += 1;
+        }
+        let old_header = content(lines.get(position)?);
+        let new_header = content(lines.get(position + 1)?);
+        if old_header.strip_prefix("--- a/") != Some(old_path)
+            || new_header.strip_prefix("+++ b/") != Some(new_path)
+        {
+            return None;
+        }
+        for line in &lines[metadata..position + 2] {
+            body.push_str(line);
+        }
+        changed |= position > start;
+        position += 2;
+        let mut hunks = 0;
+        while position < lines.len() && !content(lines[position]).starts_with("diff --git ") {
+            let (mut old_remaining, mut new_remaining) = hunk_counts(content(lines[position]))?;
+            hunks += 1;
+            body.push_str(lines[position]);
+            position += 1;
+            while old_remaining != 0 || new_remaining != 0 {
+                let line = *lines.get(position)?;
+                match line.as_bytes().first()? {
+                    b' ' => {
+                        old_remaining = old_remaining.checked_sub(1)?;
+                        new_remaining = new_remaining.checked_sub(1)?;
+                        let foldable = ordinary(content(line)) && !evidence(content(line));
+                        let mut end = position + 1;
+                        while foldable
+                            && end < lines.len()
+                            && lines[end] == line
+                            && end - position <= old_remaining.min(new_remaining)
+                        {
+                            end += 1;
+                        }
+                        let repeated = end - position;
+                        if repeated > 2 {
+                            let candidate = format!(
+                                "{line}[{} identical context lines omitted here]\n{line}",
+                                repeated - 2
+                            );
+                            if candidate.len() < line.len() * repeated
+                                && candidate.chars().count() < line.chars().count() * repeated
+                            {
+                                body.push_str(&candidate);
+                                old_remaining -= repeated - 1;
+                                new_remaining -= repeated - 1;
+                                position = end;
+                                continue;
+                            }
+                        }
+                        if repeated > 1 {
+                            for context in &lines[position..end - 1] {
+                                body.push_str(context);
+                            }
+                            old_remaining -= repeated - 1;
+                            new_remaining -= repeated - 1;
+                            position = end - 1;
+                        }
+                    }
+                    b'-' => old_remaining = old_remaining.checked_sub(1)?,
+                    b'+' => new_remaining = new_remaining.checked_sub(1)?,
+                    _ => return None,
+                }
+                body.push_str(line);
+                position += 1;
+                if lines
+                    .get(position)
+                    .is_some_and(|line| content(line) == "\\ No newline at end of file")
+                {
+                    body.push_str(lines[position]);
+                    position += 1;
+                }
+            }
+        }
+        if hunks == 0 {
+            return None;
+        }
+    }
+    changed.then_some(())?;
+    smaller(raw, format!("[compact diff: not a patch]\n{body}"))
+}
+
+fn stat_totals(summary: &str) -> Option<(usize, usize)> {
+    let mut fields = summary.strip_prefix(' ')?.split(", ");
+    let (count, label) = fields.next()?.split_once(' ')?;
+    let files = count.parse::<usize>().ok()?;
+    if !matches!((files, label), (1, "file changed") | (2.., "files changed")) {
+        return None;
+    }
+    let mut changes = 0usize;
+    let mut kinds = [
+        ["insertion(+)", "insertions(+)"],
+        ["deletion(-)", "deletions(-)"],
+    ]
+    .into_iter();
+    for field in fields {
+        let (count, label) = field.split_once(' ')?;
+        if !kinds.any(|labels| labels.contains(&label)) {
+            return None;
+        }
+        changes = changes.checked_add(count.parse().ok()?)?;
+    }
+    Some((files, changes))
+}
+
+fn stat_row(line: &str) -> Option<(&str, &str, &str)> {
+    let (path, numbers) = content(line).strip_prefix(' ')?.split_once(" | ")?;
+    if path.is_empty()
+        || path.starts_with(char::is_whitespace)
+        || path.contains(['\t', '"', '\\', ':', '|'])
+    {
+        return None;
+    }
+    let numbers = numbers.trim_start_matches(' ');
+    if let Some(binary) = numbers.strip_prefix("Bin ") {
+        let (old, new) = binary.strip_suffix(" bytes")?.split_once(" -> ")?;
+        old.parse::<usize>().ok()?;
+        new.parse::<usize>().ok()?;
+        return Some((path, numbers, ""));
+    }
+    if numbers == "0" {
+        return Some((path, numbers, ""));
+    }
+    let (total, bars) = numbers.split_once(' ')?;
+    let bars = bars.trim_start_matches(' ');
+    if total.is_empty()
+        || !total.bytes().all(|byte| byte.is_ascii_digit())
+        || bars.is_empty()
+        || !bars.bytes().all(|byte| matches!(byte, b'+' | b'-'))
+        || bars.contains("-+")
+    {
+        return None;
+    }
+    Some((path, total, bars))
+}
+
+fn counted_bars(path: &str, total: &str, bars: &str) -> String {
+    let plus = bars.bytes().take_while(|byte| *byte == b'+').count();
+    let minus = bars.len() - plus;
+    let mut result = format!(" {path} | {total} ");
+    if plus != 0 {
+        result.push_str(&format!("+*{plus}"));
+    }
+    if minus != 0 {
+        if plus != 0 {
+            result.push(' ');
+        }
+        result.push_str(&format!("-*{minus}"));
+    }
+    result.push('\n');
+    result
+}
+
+fn diffstat(raw: &str) -> Option<String> {
+    let mut lines = raw.split_inclusive('\n');
+    let summary = lines.rfind(|line| !line.starts_with("warning:"))?;
+    let (mut remaining_files, mut remaining_changes) = stat_totals(content(summary))?;
+    let mut counted = String::from("[diffstat: +*N/-*N = N bar symbols, not line counts]\n");
+    let mut unpadded = String::with_capacity(raw.len());
+    let mut offset = 0;
+    let mut width = None;
+    let mut aligned = true;
+    let mut full_width = false;
+    for line in lines {
+        offset += line.len();
+        if line.starts_with("warning:") {
+            counted.push_str(line);
+            unpadded.push_str(line);
+            continue;
+        }
+        let (path, total, bars) = stat_row(line)?;
+        remaining_files = remaining_files.checked_sub(1)?;
+        let chars = path.chars().count();
+        aligned &= *width.get_or_insert(chars) == chars;
+        full_width |= !path.ends_with(' ');
+        if bars.is_empty() {
+            counted.push_str(line);
+            unpadded.push_str(line);
+            continue;
+        }
+        remaining_changes = remaining_changes.checked_sub(total.parse().ok()?)?;
+        let row = smaller(line, counted_bars(path, total, bars));
+        counted.push_str(row.as_deref().unwrap_or(line));
+        if path.contains("=>") {
+            unpadded.push_str(line);
+        } else {
+            let name = path.trim_end_matches(' ');
+            unpadded.push_str(&format!(" {name} | {total} {bars}\n"));
+        }
+    }
+    if remaining_files != 0 || remaining_changes != 0 {
+        return None;
+    }
+    if let Some(chars) = width.filter(|_| aligned && full_width) {
+        let candidate = format!("[pad paths to {chars} chars]\n{unpadded}");
+        if let Some(result) = smaller(&counted, candidate) {
+            counted = result;
+        }
+    }
+    counted.push_str(&raw[offset..]);
+    smaller(raw, counted)
+}
+
+pub(super) fn diff(raw: &str, ordinary: impl Fn(&str) -> bool) -> Option<String> {
+    if !human(raw)
+        || raw.lines().any(|line| {
+            line.starts_with("diff --cc ")
+                || line.starts_with("diff --combined ")
+                || line.starts_with("@@@")
+                || line.starts_with("Binary files ")
+                || line == "GIT binary patch"
+        })
+    {
+        return None;
+    }
+    if raw.starts_with("diff --git ") {
+        patch(raw, ordinary)
+    } else if raw.lines().any(|line| {
+        line.starts_with("diff ")
+            || line.starts_with("@@")
+            || line.starts_with("commit ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+    }) {
+        None
+    } else {
+        diffstat(raw)
+    }
+}
+
+fn commit(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("commit ") else {
+        return false;
+    };
+    let hash = rest.split_once(' ').map_or(rest, |(hash, _)| hash);
+    matches!(hash.len(), 40 | 64) && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(super) fn log(raw: &str) -> Option<String> {
+    if !human(raw) || !raw.lines().next().is_some_and(commit) {
+        return None;
+    }
+    let mut body = String::with_capacity(raw.len());
+    let mut previous_author = None;
+    let mut current_author = None;
+    let mut in_header = false;
+    let mut omitted = 0;
+    for line in raw.split_inclusive('\n') {
+        let text = content(line);
+        if text.starts_with("commit ") {
+            if !commit(text) {
+                return None;
+            }
+            previous_author = current_author.take();
+            in_header = true;
+        } else if text.is_empty() {
+            in_header = false;
+        } else if in_header && text.starts_with("Author: ") {
+            if current_author.is_some() {
+                return None;
+            }
+            current_author = Some(text);
+            if previous_author == Some(text) {
+                omitted += 1;
+                continue;
+            }
+        }
+        body.push_str(line);
+    }
+    (omitted > 0).then_some(())?;
+    smaller(
+        raw,
+        format!(
+            "[compact log: {omitted} missing Author lines repeat the previous commit's author]\n{body}"
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{diff, log, status};
+
+    fn reduced(raw: &str, output: Option<String>) -> String {
+        let output = output.expect("expected profitable reduction");
+        assert!(output.len() < raw.len());
+        assert!(output.chars().count() < raw.chars().count());
+        output
+    }
+
+    fn short(prefix: &str, count: usize) -> String {
+        (0..count)
+            .map(|number| format!(" M {prefix}file {number}.rs\n"))
+            .collect()
+    }
+
+    fn repeated_patch(context: &str, count: usize) -> String {
+        format!(
+            "diff --git a/foo b/foo\n--- a/foo\n+++ b/foo\n@@ -1,{} +1,{} @@ fn example()\n{}-old value\n+new value\n",
+            count + 1,
+            count + 1,
+            context.repeat(count)
+        )
+    }
+
+    fn history(authors: &[&str]) -> String {
+        authors
+            .iter()
+            .enumerate()
+            .map(|(number, author)| {
+                format!(
+                    "commit {number:040x}\nAuthor: {author}\nDate:   Thursday {number}\n\n    revision {number}\n\n"
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn short_status_keeps_xy_branch_stash_and_suffixes() {
+        let prefix = "src/very long shared directory/模块/";
+        let mut raw = String::from("## main...origin/main [ahead 2, behind 3]\n");
+        let states = [" M", "M ", "MM", "UU", "AA", "DD", "??", "!!", " T", " m"];
+        for (number, state) in states.iter().enumerate() {
+            raw.push_str(&format!("{state} {prefix}file {number}.rs\n"));
+        }
+        raw.push_str("## stash 2\n");
+        let output = reduced(&raw, status(&raw));
+        assert!(output.starts_with("## main...origin/main [ahead 2, behind 3]\n"));
+        assert!(output.contains(&format!("prepend \"{prefix}\"")));
+        for (number, state) in states.iter().enumerate() {
+            assert!(output.contains(&format!("{state} file {number}.rs\n")));
+        }
+        assert!(output.ends_with("## stash 2\n"));
+    }
+
+    #[test]
+    fn status_grouping_preserves_order_and_ambiguous_records() {
+        let first = short("./relative/long shared prefix/", 8);
+        let boundary = concat!(
+            "R  old/name -> new/name\n",
+            " C copied/old -> copied/new\n",
+            "?? \"quoted/path\\tname\"\n",
+            "warning: repeated\nwarning: repeated\n"
+        );
+        let second = short("/absolute/long shared prefix/", 8);
+        let raw = format!("{first}{boundary}{second}");
+        let output = reduced(&raw, status(&raw));
+        assert!(output.contains(boundary));
+        assert!(output.find("./relative/").unwrap() < output.find(boundary).unwrap());
+        assert!(output.find(boundary).unwrap() < output.find("/absolute/").unwrap());
+    }
+
+    #[test]
+    fn status_common_directory_handles_subdirectories_and_unicode_boundaries() {
+        let raw = concat!(
+            " M long/common/directory/模块/a.rs\n",
+            "M  long/common/directory/模式/b.rs\n",
+            "?? long/common/directory/模型/c.rs\n",
+            "UU long/common/directory/模块/d.rs\n",
+            "DD long/common/directory/模式/e.rs\n",
+            "AA long/common/directory/模型/f.rs\n"
+        );
+        let output = reduced(raw, status(raw));
+        assert!(output.contains("prepend \"long/common/directory/\""));
+        assert!(output.contains(" M 模块/a.rs\nM  模式/b.rs\n"));
+    }
+
+    #[test]
+    fn status_restarts_at_a_deeper_profitable_directory() {
+        let prefix = "src/features/long nested directory/";
+        let shallow = "M  src/mod.rs\n?? src/other.rs\n";
+        let nested = short(prefix, 103);
+        let raw = format!("{shallow}{nested}");
+        let output = reduced(&raw, status(&raw));
+        assert_eq!(
+            output,
+            format!(
+                "{shallow}[paths: prepend \"{prefix}\" to next 103 suffixes]\n{}",
+                short("", 103)
+            )
+        );
+    }
+
+    #[test]
+    fn status_keeps_dots_spaces_and_final_newline_state() {
+        let raw = short("../long directory/.hidden/", 8);
+        let raw = raw.trim_end_matches('\n');
+        let output = reduced(raw, status(raw));
+        assert!(!output.ends_with('\n'));
+        assert!(output.contains("../long directory/.hidden/"));
+        assert!(output.ends_with(" M file 7.rs"));
+    }
+
+    #[test]
+    fn status_falls_back_when_header_is_not_profitable() {
+        assert!(status(" M a/one\n?? a/two\n").is_none());
+        assert!(status("?? \"long/path/a\"\n?? \"long/path/b\"\n").is_none());
+        assert!(status("R  old -> new\nR  old2 -> new2\n").is_none());
+    }
+
+    #[test]
+    fn status_preserves_existing_long_labels_and_untracked_names() {
+        let raw = format!(
+            "On branch main\nChanges not staged for commit:\n{}\nUntracked files:\n\tmodified: actual-name\n",
+            (0..30)
+                .map(|number| format!("\tmodified:   src/模块 {number}.rs\n"))
+                .collect::<String>()
+        );
+        let output = reduced(&raw, status(&raw));
+        assert!(output.contains("M src/模块 0.rs\n"));
+        assert!(output.contains("M src/模块 29.rs\n"));
+        assert!(output.ends_with("Untracked files:\n\tmodified: actual-name\n"));
+    }
+
+    #[test]
+    fn controls_machine_and_unsupported_forms_are_unchanged() {
+        for raw in [
+            " M long/path/a\0 M long/path/b\0",
+            "\u{1b}[31m M long/path/a\n",
+            " M long/path/a\r\n",
+            "{\"status\":\" M long/path/a\"}",
+        ] {
+            assert!(status(raw).is_none());
+            assert!(diff(raw, |_| true).is_none());
+            assert!(log(raw).is_none());
+        }
+    }
+
+    #[test]
+    fn patch_preserves_existing_hunk_and_change_guarantees() {
+        let raw = repeated_patch(" unchanged context\n", 40);
+        let output = reduced(&raw, diff(&raw, |_| true));
+        for needle in [
+            "not a patch",
+            "--- a/foo\n+++ b/foo",
+            "@@ -1,41 +1,41 @@ fn example()",
+            "-old value\n+new value",
+            "[38 identical context lines omitted here]",
+        ] {
+            assert!(output.contains(needle), "{needle}");
+        }
+        assert_eq!(output.matches(" unchanged context\n").count(), 2);
+    }
+
+    #[test]
+    fn patch_keeps_distinct_requested_context_and_proof() {
+        let mut raw = String::new();
+        for number in 0..4 {
+            raw.push_str(&format!(
+                "diff --git a/long/file{number} b/long/file{number}\nindex 1111111..2222222 100644\n--- a/long/file{number}\n+++ b/long/file{number}\n@@ -1,4 +1,4 @@ anchor\n first {number}\n second {number}\n third {number}\n-before\n+after\n"
+            ));
+        }
+        let output = reduced(&raw, diff(&raw, |_| true));
+        for number in 0..4 {
+            assert!(output.contains(&format!(
+                " first {number}\n second {number}\n third {number}\n"
+            )));
+        }
+        assert_eq!(output.matches("index 1111111..2222222 100644").count(), 4);
+        assert!(!output.contains("omitted"));
+    }
+
+    #[test]
+    fn patch_never_folds_diagnostics_or_rejected_ordinary_lines() {
+        for context in [
+            " warning: repeated\n",
+            " 错误: repeated\n",
+            " SKIP database checks\n",
+            " EXECUTED database checks\n",
+            " timeout command exit 1\n",
+        ] {
+            let raw = repeated_patch(context, 40);
+            let output = diff(&raw, |_| true).unwrap_or_else(|| raw.clone());
+            assert_eq!(output.matches(context).count(), 40);
+        }
+        let raw = repeated_patch(" ordinary but protected\n", 40);
+        let output = diff(&raw, |_| false).unwrap_or_else(|| raw.clone());
+        assert_eq!(output.matches(" ordinary but protected\n").count(), 40);
+    }
+
+    #[test]
+    fn patch_declines_ambiguous_binary_combined_or_truncated_input() {
+        let raw = repeated_patch(" unchanged context\n", 40);
+        for input in [
+            raw.replace("b/foo", "b/renamed"),
+            raw.replace("@@ -1,41 +1,41", "@@@ -1,41 +1,41"),
+            raw.replace("@@ -1,41 +1,41", "@@ -1,42 +1,41"),
+            raw.replace("--- a/foo", "GIT binary patch\n--- a/foo"),
+            raw.replace(
+                "--- a/foo",
+                "Binary files a/foo and b/foo differ\n--- a/foo",
+            ),
+            raw.replace("a/foo", "a/\"foo\""),
+            raw.replace("+new value\n", ""),
+            String::from("diff --cc foo\n@@@ -1,2 -1,2 +1,2 @@@\n"),
+            String::from("file:3: trailing whitespace.\n+bad   \n"),
+            String::from(" rename old => new (100%)\n"),
+        ] {
+            assert!(diff(&input, |_| true).is_none(), "{input}");
+        }
+    }
+
+    #[test]
+    fn patch_preserves_modes_hashes_and_no_newline_markers() {
+        let raw = repeated_patch(" unchanged context\n", 40)
+            .replace(
+                "--- a/foo",
+                "old mode 100644\nnew mode 100755\nindex 123456789abcdef..123456789abcdee\n--- a/foo",
+            )
+            .replace(
+                "-old value\n+new value\n",
+                "-old value\n\\ No newline at end of file\n+new value\n\\ No newline at end of file\n",
+            );
+        let output = reduced(&raw, diff(&raw, |_| true));
+        assert!(output.contains("old mode 100644\nnew mode 100755\n"));
+        assert!(output.contains("index 123456789abcdef..123456789abcdee\n"));
+        assert_eq!(output.matches("\\ No newline at end of file\n").count(), 2);
+    }
+
+    #[test]
+    fn diffstat_retains_totals_paths_and_bar_scale() {
+        let bars = format!("{}{}", "+".repeat(48), "-".repeat(12));
+        let raw = format!(
+            " src/模块 with spaces.rs    | 600 {bars}\n src/old => new.rs          | 120 {bars}\n image.bin                 | Bin 10 -> 20 bytes\n 3 files changed, 600 insertions(+), 120 deletions(-)\nwarning: repeated\nwarning: repeated\n"
+        );
+        let output = reduced(&raw, diff(&raw, |_| true));
+        assert!(output.contains("src/模块 with spaces.rs    | 600 +*48 -*12"));
+        assert!(output.contains("src/old => new.rs          | 120 +*48 -*12"));
+        assert!(output.contains("not line counts"));
+        assert!(output.contains(" image.bin                 | Bin 10 -> 20 bytes\n"));
+        assert!(output.contains(" 3 files changed, 600 insertions(+), 120 deletions(-)\n"));
+        assert!(output.ends_with("warning: repeated\nwarning: repeated\n"));
+    }
+
+    #[test]
+    fn diffstat_short_bars_keep_warnings_and_exact_path_fields() {
+        let paths = [
+            "src/engine/longest  filename/index.rs",
+            "libs/short.rs",
+            "src/component/configuration.rs",
+            "src/io/mod.rs",
+            "src/component/ui/command_stub.rs",
+            "tests/fixtures/diffstat/input.txt",
+            "tests/fixtures/diffstat/output.txt",
+        ];
+        let warning = format!("warning: synthetic message | 80 {}\n", "+".repeat(76));
+        let summary = " 7 files changed, 24 insertions(+), 12 deletions(-)\n";
+        let mut raw = warning.repeat(2);
+        let mut expected = format!("[pad paths to 37 chars]\n{raw}");
+        for (index, path) in paths.iter().enumerate() {
+            let stats = if index == 0 { "6 ++++++" } else { "5 +++--" };
+            raw.push_str(&format!(" {path:37} | {stats}\n"));
+            expected.push_str(&format!(" {path} | {stats}\n"));
+        }
+        for text in [&mut raw, &mut expected] {
+            text.push_str(summary);
+            text.push_str(warning.trim_end());
+        }
+        assert_eq!(reduced(&raw, diff(&raw, |_| true)), expected);
+    }
+
+    #[test]
+    fn diffstat_declines_ambiguous_tables_and_indented_diagnostics() {
+        let bars = "+".repeat(100);
+        let padding = " ".repeat(50);
+        let row = format!(" file.rs | 100 {bars}\n");
+        let summary = " 1 file changed, 100 insertions(+)\n";
+        for raw in [
+            format!(" warning: unexpected | 100 {bars}\n{summary}"),
+            format!(" other | text | 100 {bars}\n{summary}"),
+            format!("{row}{row}{summary}"),
+            format!("{row}{summary}{row}"),
+            format!("{row} 1 file changed, 99 insertions(+)\n"),
+            format!(" file.rs{padding} | 2 ++\n 1 file changed, 2 insertions(+)\n"),
+            format!("{row} 1 file changed in another process\n"),
+            format!("{row} 1 file changed, 100 insertions(+)\n1\t0\tfile.rs\n"),
+        ] {
+            assert!(diff(&raw, |_| true).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn diffstat_rejects_unprofitable_or_machine_like_input() {
+        for raw in [
+            " one | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+            "12\t3\tfile\n",
+            "file | 12 ++++++++++++++++++++++++++++++++++++++++\n",
+        ] {
+            assert!(diff(raw, |_| true).is_none());
+        }
+    }
+
+    #[test]
+    fn log_preserves_hashes_dates_messages_author_transitions() {
+        let first = "Mock Person <user@example.invalid>";
+        let second = "Other Person <other@example.invalid>";
+        let raw = history(&[first, first, first, second, second, first, first, first]);
+        let output = reduced(&raw, log(&raw));
+        assert_eq!(output.matches("Author: Mock Person").count(), 2);
+        assert_eq!(output.matches("Author: Other Person").count(), 1);
+        assert!(output.contains("5 missing Author lines"));
+        for number in 0..8 {
+            assert!(output.contains(&format!("commit {number:040x}\n")));
+            assert!(output.contains(&format!("Date:   Thursday {number}\n")));
+            assert!(output.contains(&format!("    revision {number}\n")));
+        }
+    }
+
+    #[test]
+    fn log_does_not_rewrite_messages_graphs_merge_or_patch_evidence() {
+        let raw = history(&["Mock Person <user@example.invalid>"; 12]).replace(
+            "    revision 5",
+            "    Author: not metadata\n    revision 5\nwarning: repeated\nwarning: repeated",
+        );
+        let output = reduced(&raw, log(&raw));
+        assert!(output.contains("    Author: not metadata\n"));
+        assert_eq!(output.matches("warning: repeated\n").count(), 2);
+        let graph = raw.replace("commit ", "* commit ");
+        assert!(log(&graph).is_none());
+        let show = format!("{raw}{}", repeated_patch(" Author: source code\n", 40));
+        let output = reduced(&show, log(&show));
+        assert!(output.ends_with(&repeated_patch(" Author: source code\n", 40)));
+        let merge = raw.replace("Author: Mock", "Merge: 1234567 7654321\nAuthor: Mock");
+        let output = reduced(&merge, log(&merge));
+        assert_eq!(output.matches("Merge: 1234567 7654321\n").count(), 12);
+    }
+
+    #[test]
+    fn log_handles_full_sha256_missing_metadata_and_small_inputs() {
+        let raw = history(&["Mock Person <user@example.invalid>"; 12]);
+        let wide = raw.replace(&"0".repeat(39), &"0".repeat(63));
+        let output = reduced(&wide, log(&wide));
+        assert!(output.contains(&format!("commit {}\n", "0".repeat(64))));
+        assert!(log("commit abcdef\nAuthor: Somebody\n").is_none());
+        assert!(log(&history(&["A", "A"])).is_none());
+        let missing = raw.replacen("Author: Mock Person <user@example.invalid>\n", "", 2);
+        let output = reduced(&missing, log(&missing));
+        assert!(output.contains("Author: Mock Person <user@example.invalid>\n"));
+    }
+
+    #[test]
+    fn grouped_status_round_trips_exact_paths_and_columns() {
+        let mut raw = String::from("## topic...origin/topic [ahead 4]\n");
+        for prefix in [
+            "src/long common directory/",
+            "../other/long directory/",
+            "/root/long absolute path/",
+            "路径/很长的相同目录/",
+        ] {
+            for number in 0..50 {
+                let columns = [" M", "M ", "??", "UU", "AA", "DD"][number % 6];
+                raw.push_str(&format!("{columns} {prefix}  file.{number} .rs \n"));
+            }
+            raw.push_str("R  old -> new\n");
+        }
+        let output = reduced(&raw, status(&raw));
+        let mut prefix = "";
+        let mut remaining = 0;
+        let mut restored = String::new();
+        for line in output.split_inclusive('\n') {
+            if let Some(header) = line.strip_prefix("[paths: prepend \"") {
+                assert_eq!(remaining, 0);
+                let (directory, rest) = header.split_once("\" to next ").unwrap();
+                prefix = directory;
+                remaining = rest
+                    .strip_suffix(" suffixes]\n")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+            } else if remaining != 0 {
+                restored.push_str(&line[..3]);
+                restored.push_str(prefix);
+                restored.push_str(&line[3..]);
+                remaining -= 1;
+            } else {
+                restored.push_str(line);
+            }
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(restored, raw);
+    }
+
+    #[test]
+    fn patch_repetition_round_trips_multiple_runs_and_hunks() {
+        let raw = format!(
+            "diff --git a/foo b/foo\n--- a/foo\n+++ b/foo\n@@ -1,31 +1,31 @@ first\n{}-old\n+new\n{}@@ -40,26 +40,26 @@ second\n{}-before\n+after\n",
+            " leading context\n".repeat(12),
+            " trailing context\n".repeat(18),
+            " next context\n".repeat(25)
+        );
+        let output = reduced(&raw, diff(&raw, |_| true));
+        let mut restored = String::from("diff --git a/foo b/foo\n");
+        let mut previous = "";
+        for line in output.split_inclusive('\n').skip(1) {
+            if let Some(count) = line
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(" identical context lines omitted here]\n"))
+            {
+                for _repetition in 0..count.parse::<usize>().unwrap() {
+                    restored.push_str(previous);
+                }
+            } else {
+                restored.push_str(line);
+                previous = line;
+            }
+        }
+        assert_eq!(restored, raw);
+    }
+
+    #[test]
+    fn patch_short_repetition_and_small_output_do_not_expand() {
+        let raw = repeated_patch(" \n", 3);
+        assert!(diff(&raw, |_| true).is_none());
+        let raw = format!(
+            "diff --git a/long/filename b/long/filename\n--- a/long/filename\n+++ b/long/filename\n@@ -1,2001 +1,2001 @@\n{}-old\n+new\n",
+            (0..500)
+                .map(|number| format!(" \n \n \n distinct {number}\n"))
+                .collect::<String>()
+        );
+        let output = reduced(&raw, diff(&raw, |_| true));
+        assert!(!output.contains("omitted"));
+        assert_eq!(output.matches(" \n").count(), 1500);
+    }
+
+    #[test]
+    fn status_never_factors_copy_rename_or_quoted_path_columns() {
+        let raw = concat!(
+            "R  very/long/common/old1 -> very/long/common/new1\n",
+            " R very/long/common/old2 -> very/long/common/new2\n",
+            "C  very/long/common/old3 -> very/long/common/new3\n",
+            " C very/long/common/old4 -> very/long/common/new4\n",
+            "?? \"very/long/common/quoted path one\"\n",
+            "?? \"very/long/common/quoted path two\"\n",
+            " M C:/very/long/common/absolute-one\n",
+            " M C:/very/long/common/absolute-two\n"
+        );
+        assert!(status(raw).is_none());
+    }
+
+    #[test]
+    fn oversized_blocks_decline_before_allocating_a_candidate() {
+        let raw = " M long/path/file\n".repeat(70_000);
+        assert!(status(&raw).is_none());
+        assert!(diff(&raw, |_| true).is_none());
+        assert!(log(&raw).is_none());
+    }
+
+    #[test]
+    fn representative_measurements() {
+        let status_raw = short("src/features/compact/shared/module/", 120);
+        let patch_raw = repeated_patch(" unchanged context with meaningful spacing\n", 40);
+        let stat_raw = format!(
+            "{} 20 files changed, 10000 insertions(+), 2000 deletions(-)\n",
+            (0..20)
+                .map(|number| format!(
+                    " path/to/file{number:02}.rs | 600 {}{}\n",
+                    "+".repeat(50),
+                    "-".repeat(10)
+                ))
+                .collect::<String>()
+        );
+        let log_raw = history(&["Mock Person <user@example.invalid>"; 25]);
+        for (name, raw, output) in [
+            ("status", &status_raw, status(&status_raw)),
+            ("patch", &patch_raw, diff(&patch_raw, |_| true)),
+            ("diffstat", &stat_raw, diff(&stat_raw, |_| true)),
+            ("log", &log_raw, log(&log_raw)),
+        ] {
+            let output = reduced(raw, output);
+            println!(
+                "{name}: bytes {} -> {}; chars {} -> {}",
+                raw.len(),
+                output.len(),
+                raw.chars().count(),
+                output.chars().count()
+            );
+        }
+    }
+}

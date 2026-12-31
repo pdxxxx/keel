@@ -679,12 +679,21 @@ pub(super) fn table(raw: &str) -> Option<String> {
 }
 
 pub(super) fn logs(raw: &str) -> Option<String> {
+    if raw.len() > super::reducer::BLOCK_BYTES {
+        return None;
+    }
+    let folded = log_runs(raw);
+    let source = folded.as_deref().unwrap_or(raw);
+    source_prefixes(source).or(folded)
+}
+
+fn log_runs(raw: &str) -> Option<String> {
     let mut rows = raw.split_inclusive('\n').peekable();
     let mut display = String::new();
     let mut folded = false;
     while let Some(first) = rows.next() {
         display.push_str(first);
-        if first.trim().is_empty() || !ordinary(Family::OpsLog, first) {
+        if first.trim().is_empty() || !first.is_ascii() || !ordinary(Family::OpsLog, first) {
             continue;
         }
         let key = message(first);
@@ -692,18 +701,21 @@ pub(super) fn logs(raw: &str) -> Option<String> {
             continue;
         }
         let mut count = 0;
+        let mut repeated_bytes = 0;
         let mut last = first;
         while let Some(row) =
             rows.next_if(|row| message(row) == key && ordinary(Family::OpsLog, row))
         {
             last = row;
             count += 1;
+            repeated_bytes += row.len();
         }
         if count > 1 {
-            display.push_str(&format!(
-                "[compact: {} repeated lines omitted]\n",
-                count - 1
-            ));
+            let marker = format!("[compact: {} repeated lines omitted]\n", count - 1);
+            if marker.len() >= repeated_bytes - last.len() {
+                return None;
+            }
+            display.push_str(&marker);
             folded = true;
         }
         if count > 0 {
@@ -711,6 +723,136 @@ pub(super) fn logs(raw: &str) -> Option<String> {
         }
     }
     folded.then_some(display)
+}
+
+fn log_prefix(line: &str) -> Option<&str> {
+    if line
+        .chars()
+        .any(|character| character.is_control() && character != '\n' && character != '\r')
+        || !ordinary(Family::OpsLog, line)
+    {
+        return None;
+    }
+    let (source, payload, prefix) = if let Some((source, payload)) = line.split_once(" | ") {
+        (source, payload, &line[..source.len() + 3])
+    } else {
+        let (source, payload) = line.split_once(": ")?;
+        let separator = source.rfind(['/', '\\'])?;
+        let rooted = source.starts_with(['/', '\\'])
+            || source.starts_with("./")
+            || source.starts_with("../")
+            || matches!(source.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+        if !rooted || source.contains("://") {
+            return None;
+        }
+        (source, payload, &line[..separator + 1])
+    };
+    if prefix.len() < 24
+        || source.is_empty()
+        || !source.chars().all(|character| {
+            character.is_alphanumeric() || matches!(character, '_' | '-' | '.' | '/' | '\\' | ':')
+        })
+    {
+        return None;
+    }
+    let payload = message(payload).1;
+    let text = ["INFO ", "DEBUG ", "TRACE ", "INFO: ", "DEBUG: ", "TRACE: "]
+        .iter()
+        .find_map(|level| payload.strip_prefix(level))?;
+    if text.trim().is_empty() || text.contains(['{', '}', '[', ']', '\t', '\r', '"']) {
+        return None;
+    }
+    Some(prefix)
+}
+
+fn go_test_package(row: &str) -> Option<&str> {
+    static PACKAGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9._~-]*(/[A-Za-z0-9_][A-Za-z0-9._~-]*)+$").unwrap()
+    });
+    static TIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+\.[0-9]{3}s$").unwrap());
+    let (status, rest) = row.split_once('\t')?;
+    let (package, outcome) = rest.split_once('\t')?;
+    let valid = match status {
+        "ok  " => outcome == "(cached)" || TIME.is_match(outcome),
+        "?   " => outcome == "[no test files]",
+        _ => false,
+    };
+    (valid && PACKAGE.is_match(package) && ordinary(Family::OpsLog, row)).then_some(package)
+}
+
+fn go_test_prefixes(raw: &str) -> Option<String> {
+    let mut rows = raw.lines();
+    let mut common = go_test_package(rows.next()?)?;
+    let mut count = 1;
+    for row in rows {
+        let package = go_test_package(row)?;
+        let shared = common
+            .bytes()
+            .zip(package.bytes())
+            .take_while(|(left, right)| left == right)
+            .count();
+        common = &common[..shared];
+        count += 1;
+    }
+    let prefix = &common[..=common.rfind('/')?];
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut display = format!("[compact go test: {count} packages, ./ = {prefix}]{newline}");
+    display.push_str(&raw.replace(&format!("\t{prefix}"), "\t./"));
+    (display.len() < raw.len() && display.chars().count() < raw.chars().count()).then_some(display)
+}
+
+pub(super) fn log_prefixes(raw: &str) -> Option<String> {
+    if raw.len() > super::reducer::BLOCK_BYTES {
+        return None;
+    }
+    go_test_prefixes(raw).or_else(|| source_prefixes(raw))
+}
+
+fn source_prefixes(raw: &str) -> Option<String> {
+    let rows = raw.split_inclusive('\n').collect::<Vec<_>>();
+    let mut protected = vec![false; rows.len()];
+    for (index, row) in rows.iter().enumerate() {
+        if !ordinary(Family::OpsLog, row) {
+            let start = index.saturating_sub(2);
+            let end = (index + 6).min(rows.len());
+            protected[start..end].fill(true);
+        }
+    }
+    let mut display = String::new();
+    let mut index = 0;
+    let mut grouped = false;
+    while index < rows.len() {
+        let prefix = (!protected[index])
+            .then(|| log_prefix(rows[index]))
+            .flatten();
+        let Some(prefix) = prefix else {
+            display.push_str(rows[index]);
+            index += 1;
+            continue;
+        };
+        let mut end = index + 1;
+        while end < rows.len() && !protected[end] && log_prefix(rows[end]) == Some(prefix) {
+            end += 1;
+        }
+        let count = end - index;
+        let marker = format!("[compact log: {count} lines; \"> \" expands to {prefix:?}]\n");
+        let saved_bytes = count * prefix.len().saturating_sub(2);
+        let saved_chars = count * prefix.chars().count().saturating_sub(2);
+        if count > 1 && marker.len() < saved_bytes && marker.chars().count() < saved_chars {
+            display.push_str(&marker);
+            for row in &rows[index..end] {
+                display.push_str("> ");
+                display.push_str(&row[prefix.len()..]);
+            }
+            grouped = true;
+        } else {
+            for row in &rows[index..end] {
+                display.push_str(row);
+            }
+        }
+        index = end;
+    }
+    grouped.then_some(display)
 }
 
 fn message(line: &str) -> (&str, &str) {
@@ -734,6 +876,159 @@ mod tests {
     use super::*;
     use crate::compact::Reducer;
     use std::ffi::OsString;
+
+    #[test]
+    fn go_test_prefixes_keep_every_package_and_outcome_in_order() {
+        let developer = Family::from_argv(&["go".into(), "test".into(), "./...".into()]);
+        assert_eq!(developer, Family::Developer);
+        let prefix = "example.invalid/team/project/internal/";
+        let rows = (0..72)
+            .map(|index| {
+                let package = format!("{prefix}feature{}/pkg{index}", index / 8);
+                match index {
+                    71 => format!("ok  \t{package}\t(cached)"),
+                    _ if index % 6 == 0 => format!("?   \t{package}\t[no test files]"),
+                    _ => format!("ok  \t{package}\t0.{index:03}s"),
+                }
+            })
+            .collect::<Vec<_>>();
+        for (newline, ending) in [("\n", "\n"), ("\r\n", "")] {
+            let raw = rows.join(newline) + ending;
+            for family in [developer, Family::Log] {
+                let display = Reducer::block(family, &raw);
+                assert!(display.len() < raw.len());
+                assert!(display.chars().count() < raw.chars().count());
+                let (marker, results) = display.split_once(newline).unwrap();
+                assert_eq!(
+                    marker,
+                    format!("[compact go test: 72 packages, ./ = {prefix}]")
+                );
+                assert_eq!(results.matches("\t./").count(), rows.len());
+                assert_eq!(results.replace("\t./", &format!("\t{prefix}")), raw);
+            }
+            assert_eq!(Reducer::block(Family::OpsLog, &raw), raw);
+        }
+    }
+
+    #[test]
+    fn go_test_prefixes_leave_diagnostics_and_ambiguous_blocks_intact() {
+        let prefix = "example.invalid/team/project/internal/feature";
+        let rows = (0..24)
+            .map(|index| format!("ok  \t{prefix}/pkg{index}\t0.007s\n"))
+            .collect::<Vec<_>>();
+        for evidence in [
+            "FAIL\texample.invalid/team/project/internal/feature/server\t0.021s",
+            "--- SKIP: TestNetwork (0.00s)",
+            "ok  \texample.invalid/team/project/parser\t0.003s\tcoverage: 86% of statements",
+            "ok  \texample.invalid/team/project/parser\t[no test files]",
+            "ok  \texample.invalid/team/project/parser\t0.007ms",
+            "ok  \texample.invalid/team/../project/parser\t0.007s",
+            "ok  \texample.invalid/team/project/timeout\t0.007s",
+            "status\tpackage\ttime",
+            r#"{"Action":"output","Output":"测试"}"#,
+        ] {
+            let raw = format!("{}{evidence}\n{}", rows[..12].concat(), rows[12..].concat());
+            for family in [Family::Developer, Family::Log] {
+                assert_eq!(Reducer::block(family, &raw), raw);
+            }
+        }
+        let machine = format!("{{\"Action\":\"start\"}}\n{}", rows.concat());
+        assert_eq!(Reducer::block(Family::Developer, &machine), machine);
+        assert_eq!(log_prefixes("ok  \ta/b\t0.123s\nok  \ta/c\t0.456s"), None);
+    }
+
+    #[test]
+    fn log_prefixes_keep_varying_values_and_source_order() {
+        for family in [Family::OpsLog, Family::Log, Family::Developer] {
+            let mut raw = String::new();
+            for source in [
+                "service-with-a-long-distinct-source-name",
+                "another-independent-long-source-name",
+            ] {
+                for second in 0..20 {
+                    raw.push_str(&format!(
+                        "{source} | 2026-12-31T09:15:{second:02}Z INFO processed item {second}\n"
+                    ));
+                }
+            }
+            let display = Reducer::block(family, &raw);
+            assert!(display.len() < raw.len());
+            assert!(display.chars().count() < raw.chars().count());
+            assert!(display.contains("20 lines"));
+            let mut offset = 0;
+            for source in [
+                "service-with-a-long-distinct-source-name",
+                "another-independent-long-source-name",
+            ] {
+                offset += display[offset..].find(source).unwrap() + source.len();
+                for second in 0..20 {
+                    let suffix =
+                        format!("2026-12-31T09:15:{second:02}Z INFO processed item {second}");
+                    offset += display[offset..].find(&suffix).unwrap() + suffix.len();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn log_directories_keep_every_filename_and_unicode_suffix() {
+        for directory in [
+            "/workspace/very-long-directory/application/",
+            "C:\\workspace\\very-long-directory\\application\\",
+        ] {
+            let raw = (0..20)
+                .map(|index| format!("{directory}worker{index}.rs: INFO processed 文件 {index}\n"))
+                .collect::<String>();
+            let display = Reducer::block(Family::Log, &raw);
+            assert!(display.len() < raw.len());
+            assert!(display.chars().count() < raw.chars().count());
+            let suffixes = display.lines().skip(1).collect::<Vec<_>>();
+            for (index, suffix) in suffixes.iter().enumerate() {
+                assert_eq!(
+                    *suffix,
+                    format!("> worker{index}.rs: INFO processed 文件 {index}")
+                );
+            }
+            assert_eq!(suffixes.len(), 20);
+        }
+    }
+
+    #[test]
+    fn log_prefixes_preserve_diagnostic_neighborhoods_and_short_inputs() {
+        let source = "long-source-with-important-context";
+        for diagnostic in [
+            "WARN repeated warning",
+            "错误：无法连接",
+            "GET /health 503",
+            "SKIP database",
+            "EXECUTED database",
+            "timeout after 10 seconds",
+            "\x1b[31mERROR\x1b[0m details",
+        ] {
+            let mut rows = (0..30)
+                .map(|index| format!("{source} | INFO processed item {index}\n"))
+                .collect::<Vec<_>>();
+            rows[10] = format!("{source} | {diagnostic}\n");
+            let raw = rows.concat();
+            let display = Reducer::block(Family::Log, &raw);
+            assert!(display.len() < raw.len());
+            for row in &rows[8..16] {
+                assert!(display.contains(row), "{diagnostic}: {row}");
+            }
+        }
+        for raw in [
+            "a | INFO one\nb | INFO two\n",
+            "long-source-with-important-context | INFO one\n",
+            "long-source-with-important-context | INFO {\"value\":1}\n",
+            "long-source-with-important-context | INFO {\"value\":2}\n",
+        ] {
+            assert_eq!(Reducer::block(Family::Log, raw), raw);
+        }
+        let repeated = "long-source-with-important-context | INFO value\x1b[2K\n".repeat(20);
+        assert_eq!(Reducer::block(Family::Log, &repeated), repeated);
+        let diagnostic = "long-source-with-important-context | avertissement détecté\n".repeat(20);
+        assert_eq!(Reducer::block(Family::OpsLog, &diagnostic), diagnostic);
+    }
 
     #[test]
     fn tables_keep_fields_quoted_spaces_and_ambiguous_gaps() {
