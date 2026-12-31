@@ -1,9 +1,8 @@
 use super::{
-    Credit, Project, Storage, UNAVAILABLE,
+    Credit, Project, UNAVAILABLE,
     ledger::{Entry, Payload},
-    private::{self, Locked, Stage},
+    private::{Locked, Stage},
     select::{self, Filter},
-    storage,
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -44,7 +43,7 @@ impl Stream {
     }
 
     pub(crate) fn new(root: Option<&Path>) -> Self {
-        let Some(path) = root.filter(|_| storage() == Storage::Output) else {
+        let Some(path) = root else {
             return Self::default();
         };
         let root = Project::open(path).ok().map(|project| project.root);
@@ -66,6 +65,10 @@ impl Stream {
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.bytes + bytes.len() as u64 <= super::ledger::CACHE_BYTES,
+            UNAVAILABLE
+        );
         if self.stage.is_none() {
             self.stage = Some(Stage::open(self.root.as_deref().context(UNAVAILABLE)?)?);
         }
@@ -116,22 +119,12 @@ impl Stream {
 
 #[derive(Debug)]
 pub(crate) struct Transcript {
-    stage: Stage,
-    payload: Payload,
+    pub(super) stage: Stage,
+    pub(super) payload: Payload,
 }
 
+#[cfg(test)]
 impl Transcript {
-    pub(super) fn fits_budget(&self, budget: u64) -> bool {
-        self.payload.bytes <= budget
-    }
-
-    pub(super) fn publish(self, store: &Locked) -> Result<(String, Payload)> {
-        let id = private::opaque_id()?;
-        store.publish(&id, self.stage, self.payload.bytes)?;
-        Ok((id, self.payload))
-    }
-
-    #[cfg(test)]
     pub(crate) fn text(mut self) -> String {
         self.stage.file.rewind().unwrap();
         let mut text = String::new();
@@ -282,7 +275,7 @@ impl Recovery {
         let result = self.write_to(json, &mut output, notices);
         drop(output.into_parts());
         if result? && let Some(credit) = credit {
-            credit.commit(true).map_err(|_| {
+            credit.commit().map_err(|_| {
                 anyhow::anyhow!("Output delivered, but recovery accounting could not be confirmed")
             })?;
         }
@@ -303,39 +296,6 @@ impl Recovery {
             ensure!(source.limit() == 0, UNAVAILABLE);
         }
         Ok(delivered)
-    }
-
-    pub(crate) fn bounded(mut self, budget: usize) -> Result<(serde_json::Value, Option<Credit>)> {
-        let mut text = String::new();
-        let mut remaining = budget;
-        let mut clipped = self.preview || self.clipped;
-        let delivered = self.visit(|part| {
-            for character in part.chars() {
-                let cost = match character {
-                    '\n' | '\r' | '\t' | '"' | '\\' => 2,
-                    _ => 1,
-                };
-                if cost > remaining {
-                    remaining = 0;
-                    clipped = true;
-                    if text.ends_with('\r') {
-                        text.pop();
-                    }
-                    break;
-                }
-                text.push(character);
-                remaining -= cost;
-            }
-            Ok(())
-        })?;
-        let result = serde_json::json!({
-            "text": text, "partial": self.partial, "redacted": self.redacted,
-            "preview": self.preview, "clipped": clipped
-        });
-        Ok((
-            result,
-            self.credit.filter(|_| delivered && !text.is_empty()),
-        ))
     }
 
     fn write_to(

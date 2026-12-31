@@ -2194,7 +2194,7 @@ fn global_guidance_is_explicit_per_host_and_respects_magpie() {
         assert!(
             fs::read_to_string(&guide)
                 .unwrap()
-                .contains("KEEL_COMPACT_STORAGE")
+                .contains("compressed SQLite")
         );
         assert_eq!(run(host, false)["updated"], json!([]));
         let managed = "<!-- magpie:begin -->\nshared\n<!-- magpie:end -->\nPersonal";

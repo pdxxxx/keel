@@ -1,6 +1,6 @@
 # Optional shell compaction
 
-In Keel 5.0.0, `keel compact init` installs shell rewriting for six hosts without a configuration file. Start with a preview. The host must be able to find a trusted `keel` on its `PATH`. Neither `keel init` nor `keel update` installs hooks. Prompt and session reminders are independent.
+In Keel 5.1.0, `keel compact init` installs shell rewriting for six hosts without a configuration file. Start with a preview. The host must be able to find a trusted `keel` on its `PATH`. Neither `keel init` nor `keel update` installs hooks. Prompt and session reminders are independent.
 
 ## Preview and manage
 
@@ -92,9 +92,11 @@ $env:CI=1; Set-Location app; keel run --compact -- npm test
 
 The lexical engine inserts `keel run --compact --` before eligible programs. It preserves spelling, quoting, assignments, directory changes, `&&`, `;`, `||` and `2>&1`. PowerShell environment assignments and recognized cmdlets stay in the shell. This is a blacklist, so even unfamiliar executables can be wrapped.
 
+Keel leaves a command containing a recognized PowerShell hashtable or script block to the shell, including calculated properties in `Select-Object`. On Windows, bare `cat`, `ls` and `dir` also stay in the shell so PowerShell can resolve its aliases. An explicit executable name such as `ls.exe` or an executable path remains eligible for rewriting.
+
 - **Passthrough** skips recognized interactive programs, watch or follow modes, existing `keel` and `rtk` wrappers, machine flags such as `--json` and `--porcelain`, output redirected to files, pipeline producers and common pipeline consumers. Other segments can still change. Unsupported syntax can suppress the entire rewrite. Use `--full` for exact data.
 - **Denied** suppresses the whole proposal for recognized destructive forms such as `git reset --hard` or a matching host deny rule, including a deny on the wrapper. Neither outcome blocks the original host request. Plain CLI output is empty for both. Global `--json` distinguishes `rewritten`, `passthrough` and `denied`.
-- **Host policy** stays with the host. JSON adapters pass applicable explicit `permissions.deny` patterns into the engine. The standalone CLI and the OpenCode plugin receive no host deny list. Their output cannot establish permission. Add program names to `passthrough_commands` in [compact.toml](./compact-profiles.md) to exclude them from rewriting.
+- **Host policy** stays with the host. JSON adapters pass applicable explicit `permissions.deny` patterns into the engine. The standalone CLI and the OpenCode plugin receive no host deny list. Their output cannot establish permission.
 
 ### Host responses
 
@@ -110,6 +112,6 @@ The five JSON registrations call `keel hook emit --host <host> --compact`. The r
 
 ## Operations and CI
 
-Try finite human-readable queries such as `docker compose ps`, `kubectl get pods -A`, `helm list -A`, `journalctl -u api -n 50 --no-pager` and `gh run list --limit 10`. The [runner](./compact-engine.md) classifies output independently of shell rewriting. Recognized operations tables and logs bypass filtering when both output streams are terminals. In capture mode they default to counts only, with no recovery ID unless `KEEL_COMPACT_STORAGE=full`.
+Try finite human-readable queries such as `docker compose ps`, `kubectl get pods -A`, `helm list -A`, `journalctl -u api -n 50 --no-pager` and `gh run list --limit 10`. The [runner](./compact-engine.md) classifies output independently of shell rewriting. Recognized operations tables and logs bypass filtering when both output streams are terminals. In capture mode they record counts only.
 
-A command outside that classification can still take the generic path and save **plain text**. Set `KEEL_COMPACT_STORAGE=counts` or `off` before sensitive work. The hook stays offline. After execution, the runner can [report aggregate counts](./compact-storage.md#automatic-and-manual-sync) to trusted configured services.
+Other commands can use the generic filter and save compressed originals. The hook stays offline. After execution, the runner can [report aggregate counts](./compact-storage.md#automatic-and-manual-sync) to trusted services.

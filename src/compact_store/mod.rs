@@ -19,28 +19,13 @@ pub(crate) use ledger::Snapshot;
 use ledger::{Ledger, Run};
 use serde::Serialize;
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 pub(crate) use transcript::{Recovery, Stream, Transcript, chunks};
 
 const UNAVAILABLE: &str = "Compact output unavailable or expired for this repository";
 const ROOT: &str = "Compact requires a real, marked repository outside HOME";
-
-#[derive(PartialEq)]
-enum Storage {
-    Disabled,
-    Counts,
-    Output,
-}
-
-fn storage() -> Storage {
-    match env::var("KEEL_COMPACT_STORAGE").as_deref() {
-        Err(env::VarError::NotPresent) | Ok("full") => Storage::Output,
-        Ok("counts") => Storage::Counts,
-        _ => Storage::Disabled,
-    }
-}
 
 pub(crate) fn automatic_reporting(root: &Path) -> bool {
     Project::open(root).is_ok() && context_client::usage::automatic(root).is_some()
@@ -53,10 +38,6 @@ struct Project {
 
 impl Project {
     fn open(root: &Path) -> Result<Self> {
-        ensure!(
-            storage() != Storage::Disabled,
-            "Compact storage disabled by KEEL_COMPACT_STORAGE"
-        );
         ensure!(root.is_absolute(), ROOT);
         let (root, key) = context_client::workspace(root).map_err(|_| anyhow::anyhow!(ROOT))?;
         ensure!(root.is_dir() && root.to_str().is_some(), ROOT);
@@ -81,17 +62,10 @@ pub(crate) fn record(
     output_chars: u64,
     retained: Option<Transcript>,
 ) -> Result<Option<String>> {
-    let mode = storage();
-    if mode == Storage::Disabled {
-        return Ok(None);
-    }
     let project = Project::open(root)?;
     let (locked, mut ledger) = Ledger::open(&project.root, true)?;
-    // Discard oversized stages before fsync and publication. The aggregate
-    // run is still recorded, without evicting other recoverable captures.
-    let payload = retained
-        .filter(|text| mode == Storage::Output && text.fits_budget(ledger.budget()))
-        .and_then(|text| text.publish(locked.as_ref()?).ok());
+    let capture = retained.filter(|text| text.payload.bytes <= ledger.budget());
+    let id = capture.as_ref().map(|_| private::opaque_id()).transpose()?;
     let (destination, automatic) = context_client::usage::binding(&project.root);
     let run = Run {
         workspace: &project.key,
@@ -99,11 +73,11 @@ pub(crate) fn record(
         family,
         input_chars,
         output_chars,
-        transcript: payload.clone(),
+        transcript: id.clone().zip(capture.as_ref().map(|t| t.payload.clone())),
     };
-    let result = ledger.record(run, Utc::now()).and_then(|id| {
-        ledger.save(&locked)?;
-        Ok(id)
+    let result = ledger.record(run, Utc::now()).and_then(|saved_id| {
+        ledger.save_output(&locked, id.zip(capture.map(|t| t.stage)))?;
+        Ok(saved_id)
     });
     if result.is_ok()
         && automatic
@@ -112,12 +86,6 @@ pub(crate) fn record(
         let ticket = auto::reserve(store, &scope);
         drop(locked);
         auto::launch(&project, ticket);
-    } else if result.is_err()
-        && let (Some(store), Some((id, payload))) = (locked, payload)
-        && let Ok(current) = store.read()
-        && !current.is_some_and(|bytes| bytes.windows(id.len()).any(|part| part == id.as_bytes()))
-    {
-        let _ = store.discard(&id, &payload);
     }
     result
 }
@@ -133,10 +101,7 @@ pub(crate) struct OutputInfo {
 }
 
 pub(crate) fn list(root: &Path) -> Result<Vec<OutputInfo>> {
-    list_project(Project::open(root)?, usize::MAX)
-}
-
-fn list_project(project: Project, limit: usize) -> Result<Vec<OutputInfo>> {
+    let project = Project::open(root)?;
     let (locked, mut ledger) = Ledger::open(&project.root, false)?;
     let now = Utc::now();
     // Recovery changes eviction order, but listings still show newest captures first.
@@ -147,19 +112,18 @@ fn list_project(project: Project, limit: usize) -> Result<Vec<OutputInfo>> {
         .filter(|bucket| bucket.snapshot.workspace_key == project.key)
         .map(|bucket| &bucket.snapshot.source_id)
         .collect();
+    ledger
+        .entries
+        .retain(|entry| entry.current(now) && sources.contains(&entry.source_id));
+    if let Some(store) = locked {
+        store
+            .filter_missing(&mut ledger)
+            .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
+    }
     Ok(ledger
         .entries
         .into_iter()
         .rev()
-        .filter(|entry| entry.current(now) && sources.contains(&entry.source_id))
-        .filter(|entry| {
-            entry.payload.as_ref().is_none_or(|payload| {
-                locked
-                    .as_ref()
-                    .is_some_and(|store| store.output(&entry.id, payload.bytes).is_ok())
-            })
-        })
-        .take(limit)
         .map(|entry| OutputInfo {
             output_id: entry.id,
             family: entry.family,
@@ -233,22 +197,9 @@ pub(crate) struct OutputProject(Project);
 
 impl OutputProject {
     pub(crate) fn open(root: &Path) -> Result<Self> {
-        ensure!(storage() == Storage::Output, UNAVAILABLE);
         let project = Project::open(root)?;
         ensure!(project.root == root, UNAVAILABLE);
         Ok(Self(project))
-    }
-
-    pub(crate) fn available(&self) -> bool {
-        private::Locked::open(&self.0.root, false).is_ok()
-    }
-
-    pub(crate) fn list(self, limit: usize) -> Result<Vec<OutputInfo>> {
-        list_project(self.0, limit)
-    }
-
-    pub(crate) fn show(self, id: &str, lines: Option<&str>) -> Result<Recovery> {
-        recover(self.0, id, false, lines)
     }
 
     pub(crate) fn select(
@@ -271,7 +222,7 @@ pub(crate) struct Credit {
 }
 
 impl Credit {
-    pub(crate) fn commit(self, schedule: bool) -> Result<()> {
+    fn commit(self) -> Result<()> {
         let project = Project::open(&self.project.root)?;
         ensure!(
             project.root == self.project.root && project.key == self.project.key,
@@ -297,10 +248,13 @@ impl Credit {
             return Ok(());
         }
         if let Some(payload) = &entry.payload {
-            locked
-                .as_ref()
-                .context(UNAVAILABLE)?
-                .output(&entry.id, payload.bytes)?;
+            ensure!(
+                locked
+                    .as_ref()
+                    .context(UNAVAILABLE)?
+                    .contains(&entry.id, payload.bytes),
+                UNAVAILABLE
+            );
         }
         let first = !entry.recovered;
         if first {
@@ -312,7 +266,6 @@ impl Credit {
         current.entries[index..].rotate_left(1);
         current.save_recovery(locked, now)?;
         if first
-            && schedule
             && let Some(scope) = destination
             && context_client::usage::automatic(&project.root).as_ref() == Some(&scope)
             && let Ok(Some(store)) = private::Locked::open(&project.root, false)

@@ -4,10 +4,7 @@ pub(crate) mod init;
 pub(super) mod opencode;
 
 use super::{Host, Mode, Registration, Target, strict};
-use crate::{
-    compact::{RewriteOutcome, config::CompactConfig},
-    paths,
-};
+use crate::{compact::RewriteOutcome, paths};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -71,7 +68,6 @@ struct Conflicts {
     disabled: bool,
     compact_scope: Option<&'static str>,
     deny: Vec<String>,
-    extra_passthrough: Vec<String>,
 }
 
 pub(super) fn user_file(host: Host, home: &Path) -> Result<(PathBuf, &'static str)> {
@@ -344,11 +340,7 @@ fn rewrite_shell_command(
 }
 
 fn rewritten(command: &str, conflicts: &Conflicts, tool: &str) -> Option<String> {
-    match rewrite_shell_command(
-        command,
-        &conflicts.patterns(tool),
-        &conflicts.extra_passthrough,
-    ) {
+    match rewrite_shell_command(command, &conflicts.patterns(tool), &[]) {
         RewriteOutcome::Rewritten(command) => Some(command),
         RewriteOutcome::Denied | RewriteOutcome::Passthrough => None,
     }
@@ -439,9 +431,7 @@ fn proposal(host: Host) -> Option<Vec<u8>> {
     } else {
         &root.path
     };
-    let mut settings = conflicts(host, settings_root, None).ok()?;
-    settings.extra_passthrough =
-        CompactConfig::load((!root.fallback).then_some(settings_root)).passthrough_commands;
+    let settings = conflicts(host, settings_root, None).ok()?;
     if matches!(host, Host::Codex | Host::Antigravity)
         && (settings.compact_scope.is_none()
             || (root.fallback && settings.compact_scope == Some("project")))

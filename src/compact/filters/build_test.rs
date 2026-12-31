@@ -1,10 +1,13 @@
-use super::{CompactConfig, Output, is_proof_or_critical, proof};
+use super::{CompactConfig, Family, Output, is_proof_or_critical, proof};
 use regex::Regex;
 use std::sync::LazyLock;
 
 fn passed(line: &str) -> bool {
     static PASS: LazyLock<regex::RegexSet> = LazyLock::new(|| {
         regex::RegexSet::new([
+            r"^Test Case '.+' passed \([0-9.]+ seconds\)\.?$",
+            r"^.+ \.{3} ok \([0-9.]+(?:ms|s)\)$",
+            r"^\.+ +[0-9]+ / [0-9]+ \( *[0-9]+%\)$",
             r"^test .+ \.\.\. ok$",
             r"^test.+ \(.+\) \.\.\. ok$",
             r"^(?:ok [0-9]+ - |\(pass\) |PASS[ \t]+|Passed |[✓✔√·] |--- PASS: )",
@@ -42,6 +45,8 @@ fn routine(line: &str) -> bool {
             r"^> Task :.+ (?:UP-TO-DATE|FROM-CACHE|NO-SOURCE)$",
             r"^\[ *(?:[0-9]+%|[0-9]+/[0-9]+)\] (?:Building|Linking|Built) ",
             r"^\[INFO\] (?:Downloading|Downloaded|Compiling|Running|---) ",
+            r"^\[info\] (?:compiling |done compiling|loading project |loading settings |set current project )",
+            r"^\[[0-9]+/[0-9]+\] (?:Compiling |Linking |Emitting module |Write sources)",
             r"^Determining projects to restore|^Restored ",
             r"^(?:gcc|g\+\+|cc|clang\+\+) .+ -c ",
             r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] ",
@@ -65,7 +70,20 @@ fn rust_span(line: &str) -> bool {
             .is_some_and(|(n, _)| n.trim().parse::<usize>().is_ok())
 }
 
-pub(super) fn build(text: &str, code: Option<i32>, c: &CompactConfig) -> Output {
+// Only match the two standard omission footers. A nested command failure or
+// a diagnostic mentioning a recovery command must remain visible.
+fn recovery_notice(line: &str) -> bool {
+    static NOTICE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^\[keel: (?:[1-9][0-9]* lines omitted|output truncated)",
+            r" \| full: keel output show [0-9a-f]{8}\]$",
+        ))
+        .unwrap()
+    });
+    line.starts_with("[keel: ") && NOTICE.is_match(line)
+}
+
+pub(super) fn build(family: Family, text: &str, code: Option<i32>, c: &CompactConfig) -> Output {
     static INSTALL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"^(?:added |installed |Installed )?([0-9]+) packages?(?:, and audited [0-9]+ packages?)? in ([0-9.]+[a-z]+)"
@@ -75,11 +93,15 @@ pub(super) fn build(text: &str, code: Option<i32>, c: &CompactConfig) -> Output 
     let mut frames = 0;
     let mut pass_rows = 0;
     let mut finished = None;
+    let cargo_success = family == Family::CargoTest && code == Some(0);
+    let mut nested_notices = Vec::new();
     let mut rows = text.lines().peekable();
     let mut summaries = Vec::new();
     while let Some(row) = rows.next() {
         let line = row.trim();
-        if proof(line) {
+        if cargo_success && recovery_notice(line) {
+            nested_notices.push(row);
+        } else if proof(line) {
             out.push(row);
         } else if line.starts_with("# Subtest: ")
             && rows
@@ -119,6 +141,15 @@ pub(super) fn build(text: &str, code: Option<i32>, c: &CompactConfig) -> Output 
             frames = 0;
         } else if line.starts_with("For more information about this error, try rustc --explain") {
             out.omitted += 1;
+        } else if family == Family::CargoTest
+            && line.starts_with("test ")
+            && line.ends_with(" ... ok")
+            && !line[5..]
+                .trim_end_matches(" ... ok")
+                .contains(char::is_whitespace)
+        {
+            pass_rows += 1;
+            out.omitted += 1;
         } else if is_proof_or_critical(line) {
             out.push(row);
             frames = 0;
@@ -149,7 +180,10 @@ pub(super) fn build(text: &str, code: Option<i32>, c: &CompactConfig) -> Output 
                     out.omitted += 1;
                 }
             }
-        } else if line.is_empty() || routine(line) {
+        } else if line.is_empty()
+            || routine(line)
+            || cargo_success && line.starts_with(r"Running tests\")
+        {
             if line.starts_with("Finished ") {
                 finished = Some(line);
             }
@@ -168,8 +202,22 @@ pub(super) fn build(text: &str, code: Option<i32>, c: &CompactConfig) -> Output 
             }
         }
     }
+    if let [notice] = nested_notices.as_slice() {
+        out.push(*notice);
+    } else if !nested_notices.is_empty() {
+        let truncated = nested_notices
+            .iter()
+            .filter(|row| row.contains("output truncated"))
+            .count();
+        let mut message = format!("Nested Keel outputs: {}", nested_notices.len());
+        if truncated > 0 {
+            message.push_str(&format!(" ({truncated} truncated)"));
+        }
+        out.omitted += nested_notices.len();
+        out.push(message);
+    }
     if !summaries.is_empty() {
-        summarize(&mut out, &summaries);
+        summarize(&mut out, &summaries, cargo_success);
     } else if code == Some(0) && out.lines.is_empty() {
         if pass_rows > 0 {
             // A row may describe an entire suite or a dot progress bar.
@@ -181,18 +229,25 @@ pub(super) fn build(text: &str, code: Option<i32>, c: &CompactConfig) -> Output 
             out.push("ok");
         }
     }
+    if family == Family::CargoTest
+        && out.lines.is_empty()
+        && code.is_some_and(|v| v != 0)
+        && out.omitted > 1
+    {
+        out.push(format!("[{} routine lines omitted]", out.omitted));
+    }
     out.cluster();
     out
 }
 
-fn summarize(out: &mut Output, summaries: &[&str]) {
+fn summarize(out: &mut Output, summaries: &[&str], cargo_success: bool) {
     static TOTALS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
         r"^test result: ok\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored; ([0-9]+) measured; ",
         r"([0-9]+) filtered out(?:; finished in ([0-9.]+)s)?$"
     )).unwrap()
     });
-    if summaries.len() > 2 {
+    if summaries.len() > 2 || cargo_success {
         let mut counts = [0u64; 5];
         let mut elapsed = 0f64;
         let totals = summaries.iter().try_for_each(|line| {
@@ -207,7 +262,13 @@ fn summarize(out: &mut Output, summaries: &[&str]) {
         });
         if totals.is_some() && counts[1] == 0 {
             let [passed, failed, ignored, measured, filtered] = counts;
-            out.push(format!("test result: ok. {passed} passed; {failed} failed; {ignored} ignored; {measured} measured; {filtered} filtered out ({elapsed:.2}s, {} suites)",summaries.len()));
+            let suites = summaries.len();
+            if cargo_success && measured == 0 && filtered == 0 && ignored == 0 {
+                let unit = if suites == 1 { "suite" } else { "suites" };
+                out.push(format!("{passed} passed ({suites} {unit}, {elapsed:.2}s)"));
+            } else {
+                out.push(format!("test result: ok. {passed} passed; {failed} failed; {ignored} ignored; {measured} measured; {filtered} filtered out ({elapsed:.2}s, {suites} suites)"));
+            }
             out.omitted += summaries.len() - 1;
             return;
         }
@@ -297,7 +358,7 @@ mod tests {
             0,
             85,
             &[
-                total,
+                "320 passed (1 suite, 0.42s)",
                 "EXECUTED PostgreSQL fixture",
                 "SKIP external service unavailable",
             ],
@@ -320,8 +381,48 @@ mod tests {
             &multi,
             0,
             80,
-            &["7680 passed", "0 ignored", "24 suites"],
+            &["7680 passed", "24 suites"],
         );
+    }
+
+    #[test]
+    fn cargo_folds_only_recognized_notices_on_success_and_keeps_nonzero_counts() {
+        let omitted = "[keel: 4 lines omitted | full: keel output show abcdef01]";
+        let clipped = "[keel: output truncated | full: keel output show 01234567]";
+        let failed = "[keel: command failed | full: keel output show 98765432]";
+        let evidence = "EXECUTED migration\nSKIP replica\nwarning: output truncated by server";
+        let summary = "test result: ok. 2 passed; 0 failed; 1 ignored; 3 measured; 4 filtered out; finished in 0.50s";
+        let progress = r"Running tests\case.rs (target\debug\deps\case-123.exe)";
+        let raw = format!(
+            "{progress}\n{omitted}\n{clipped}\n{failed}\n{evidence}\n{summary}\n{summary}\n"
+        );
+        let success = fixture(
+            Family::CargoTest,
+            "cargo test",
+            &raw,
+            0,
+            20,
+            &[
+                "Nested Keel outputs: 2 (1 truncated)",
+                "4 passed; 0 failed; 2 ignored; 6 measured; 8 filtered out (1.00s, 2 suites)",
+                failed,
+                evidence,
+            ],
+        );
+        assert!(!success.contains(omitted) && !success.contains(clipped));
+        assert!(!success.contains(progress));
+        for (family, command, status) in [
+            (Family::CargoTest, "cargo test", Some(101)),
+            (Family::CargoTest, "cargo test", None),
+            (Family::CargoBuild, "cargo build", Some(0)),
+        ] {
+            let display =
+                super::super::compress(family, Some(command), &raw, status, &Default::default())
+                    .display;
+            assert!(display.contains(omitted) && display.contains(clipped));
+            assert!(display.contains(failed) && display.contains(evidence));
+            assert!(display.contains(progress));
+        }
     }
 
     #[test]
@@ -495,6 +596,16 @@ mod tests {
             ),
             ("bun test", "(pass) renders the form [13ms]"),
             ("jest", "PASS src/feature.spec.js"),
+            (
+                "swift test",
+                "Test Case 'AppTests.testRoundTrip' passed (0.123 seconds).",
+            ),
+            ("deno test", "round trip ... ok (4ms)"),
+            ("phpunit", "............................  100 / 100 (100%)"),
+            (
+                "sbt test",
+                "[info] compiling 100 Scala sources to target/classes ...",
+            ),
             ("cargo nextest run", "PASS [   0.015s] app::tests parse_ok"),
             ("node --test", "ok 12 - index finds keys"),
         ] {

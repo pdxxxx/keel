@@ -1,9 +1,13 @@
+use super::ledger::{CACHE_BYTES, Ledger, Payload};
 use crate::paths;
 use anyhow::{Context, Result, ensure};
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use rusqlite::{Connection, OpenFlags, params};
 use sha2::{Digest, Sha256};
+use std::cell::OnceCell;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek},
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -124,7 +128,7 @@ fn temporary(parent: &Path) -> Result<NamedTempFile> {
 
 #[derive(Debug)]
 pub(super) struct Stage {
-    pub file: NamedTempFile,
+    pub file: File,
     _directory: File,
 }
 
@@ -133,7 +137,7 @@ impl Stage {
     pub(super) fn fixture() -> Self {
         let path = std::env::temp_dir();
         Self {
-            file: temporary(&path).unwrap(),
+            file: tempfile::tempfile_in(&path).unwrap(),
             _directory: platform::open_dir(&path).unwrap(),
         }
     }
@@ -141,13 +145,14 @@ impl Stage {
     pub(super) fn open(root: &Path) -> Result<Self> {
         let (path, guard) = directory(root, true)?.context(DENIED)?;
         Ok(Self {
-            file: temporary(&path)?,
+            file: tempfile::tempfile_in(&path)?,
             _directory: guard,
         })
     }
 }
 
 pub(super) struct Locked {
+    db: OnceCell<Connection>,
     path: PathBuf,
     _directory: File,
     _lock: File,
@@ -181,6 +186,7 @@ impl Locked {
             }
         }
         Ok(Some(Self {
+            db: OnceCell::new(),
             path,
             _directory: guard,
             _lock: lock,
@@ -205,6 +211,20 @@ impl Locked {
         let Some(mut file) = checked_file(&self.path, false, false)? else {
             return Ok(None);
         };
+        let mut header = [0; 16];
+        if file.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0" {
+            let db = database(&self.path)?;
+            ensure!(
+                db.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?
+                    == APP_ID,
+                DENIED
+            );
+            let bytes =
+                db.query_row("SELECT snapshot FROM state WHERE id = 1", [], |r| r.get(0))?;
+            self.db.set(db).map_err(|_| anyhow::anyhow!(DENIED))?;
+            return Ok(Some(bytes));
+        }
+        file.rewind()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok(Some(bytes))
@@ -219,25 +239,14 @@ impl Locked {
         Ok(parent.join(format!("output-{id}.txt")))
     }
 
-    pub(super) fn publish(&self, id: &str, stage: Stage, length: u64) -> Result<()> {
-        let path = self.output_path(id)?;
-        ensure!(stage.file.path().parent() == path.parent(), DENIED);
-        ensure!(inspect(stage.file.path(), false)?, DENIED);
-        platform::verify(stage.file.as_file(), false)?;
-        ensure!(stage.file.as_file().metadata()?.len() == length, DENIED);
-        stage.file.as_file().sync_all()?;
-        stage.file.persist_noclobber(&path)?;
-        Ok(())
-    }
-
-    pub(super) fn output(&self, id: &str, length: u64) -> Result<File> {
+    fn legacy(&self, id: &str, length: u64) -> Result<File> {
         let file = checked_file(&self.output_path(id)?, false, false)?.context(DENIED)?;
         ensure!(file.metadata()?.len() == length, DENIED);
         Ok(file)
     }
 
-    pub(super) fn discard(&self, id: &str, payload: &super::ledger::Payload) -> Result<()> {
-        let mut file = self.output(id, payload.bytes)?;
+    fn discard(&self, id: &str, payload: &super::ledger::Payload) -> Result<()> {
+        let mut file = self.legacy(id, payload.bytes)?;
         let mut hash = Sha256::new();
         io::copy(&mut file, &mut hash)?;
         ensure!(format!("{:x}", hash.finalize()) == payload.sha256, DENIED);
@@ -247,35 +256,271 @@ impl Locked {
         Ok(())
     }
 
-    pub(super) fn cleanup_after_unlock(self, retired: Vec<(String, super::ledger::Payload)>) {
-        if !retired.is_empty() && self._lock.unlock().is_ok() {
-            for (id, payload) in retired {
-                let _ = self.discard(&id, &payload);
-            }
+    // Listing needs only the index. Check every retained ID with one query
+    // and never read a compressed body until the user requests recovery.
+    pub(super) fn filter_missing(&self, ledger: &mut Ledger) -> Result<()> {
+        if let Some(db) = self.db.get() {
+            let mut query = db.prepare("SELECT id, raw_bytes FROM outputs")?;
+            let sizes = query
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+            ledger.entries.retain(|entry| {
+                entry
+                    .payload
+                    .as_ref()
+                    .is_some_and(|p| sizes.get(&entry.id).copied() == Some(p.bytes as i64))
+            });
+        } else {
+            ledger.entries.retain(|entry| {
+                entry
+                    .payload
+                    .as_ref()
+                    .is_none_or(|p| self.legacy(&entry.id, p.bytes).is_ok())
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn contains(&self, id: &str, length: u64) -> bool {
+        match self.db.get() {
+            Some(db) => db
+                .query_row(
+                    "SELECT 1 FROM outputs WHERE id = ?1 AND raw_bytes = ?2",
+                    params![id, length as i64],
+                    |_| Ok(()),
+                )
+                .is_ok(),
+            None => self.legacy(id, length).is_ok(),
         }
     }
 
-    pub(super) fn save(&self, bytes: &[u8]) -> Result<()> {
-        self.replace(bytes).map_err(|_| anyhow::anyhow!(DENIED))
+    pub(super) fn output(&self, id: &str, length: u64) -> Result<File> {
+        let Some(db) = self.db.get() else {
+            return self.legacy(id, length);
+        };
+        ensure!(length <= CACHE_BYTES, DENIED);
+        let row = db.query_row(
+            "SELECT rowid FROM outputs WHERE id = ?1 AND raw_bytes = ?2",
+            params![id, length as i64],
+            |r| r.get(0),
+        )?;
+        let blob = db.blob_open("main", "outputs", "zlib", row, true)?;
+        let compressed = blob.len() as u64;
+        let mut decoder = ZlibDecoder::new(blob);
+        let mut file = tempfile::tempfile_in(self.path.parent().context(DENIED)?)?;
+        let written = io::copy(&mut decoder.by_ref().take(length + 1), &mut file)?;
+        ensure!(
+            written == length && decoder.total_in() == compressed,
+            DENIED
+        );
+        file.rewind()?;
+        Ok(file)
     }
 
-    fn replace(&self, bytes: &[u8]) -> Result<()> {
+    pub(super) fn save(
+        &self,
+        ledger: &mut Ledger,
+        output: Option<(String, Stage)>,
+        retired: Vec<(String, Payload)>,
+    ) -> Result<()> {
+        self.persist(ledger, output, retired)
+            .map_err(|_| anyhow::anyhow!(DENIED))
+    }
+
+    fn persist(
+        &self,
+        ledger: &mut Ledger,
+        output: Option<(String, Stage)>,
+        mut retired: Vec<(String, Payload)>,
+    ) -> Result<()> {
         let parent = self.path.parent().context(DENIED)?;
         crate::context_client::settings::no_links(parent)?;
         ensure!(paths::canonicalize(parent)? == parent, DENIED);
         platform::verify(&self._directory, true)?;
         let replace = checked_file(&self.path, false, false)?.is_some();
-        let mut temp = temporary(parent)?;
-        temp.write_all(bytes)?;
-        temp.as_file().sync_all()?;
-        platform::verify(temp.as_file(), false)?;
-        if replace {
-            temp.persist(&self.path)?;
+        // Build the first database next to the validated legacy index. The
+        // atomic replacement is the only point at which old clients lose access.
+        let fresh = self.db.get().is_none();
+        let temp = if fresh {
+            Some(temporary(parent)?)
         } else {
-            temp.persist_noclobber(&self.path)?;
+            None
+        };
+        let new_db = temp
+            .as_ref()
+            .map(|file| database(file.path()))
+            .transpose()?;
+        let db = if let Some(new_db) = &new_db {
+            new_db.execute_batch("PRAGMA auto_vacuum=FULL;
+                CREATE TABLE state(id INTEGER PRIMARY KEY CHECK (id=1), snapshot BLOB NOT NULL);
+                CREATE TABLE outputs(id TEXT UNIQUE NOT NULL, raw_bytes INTEGER NOT NULL, zlib BLOB NOT NULL);
+                CREATE TABLE legacy_cleanup(id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL);")?;
+            new_db.pragma_update(None, "application_id", APP_ID)?;
+            new_db
+        } else {
+            ensure!(replace, DENIED);
+            self.db.get().context(DENIED)?
+        };
+        let tx = db.unchecked_transaction()?;
+        if !fresh {
+            let mut remove = tx.prepare("DELETE FROM outputs WHERE id=?1")?;
+            for (id, _) in &retired {
+                remove.execute([id])?;
+            }
         }
-        #[cfg(unix)]
-        self._directory.sync_all()?;
+        for entry in &mut ledger.entries {
+            if output.as_ref().is_some_and(|(id, _)| id == &entry.id) {
+                continue;
+            }
+            if let Some(payload) = &entry.payload {
+                if fresh {
+                    let file = self.legacy(&entry.id, payload.bytes)?;
+                    insert(&tx, parent, &entry.id, file, payload)?;
+                    retired.push((entry.id.clone(), payload.clone()));
+                }
+            } else {
+                let text = std::mem::take(&mut entry.text);
+                let payload = Payload {
+                    bytes: text.len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+                };
+                insert(&tx, parent, &entry.id, text.as_bytes(), &payload)?;
+                entry.payload = Some(payload);
+            }
+        }
+        if let Some((id, mut stage)) = output {
+            let entry = ledger
+                .entries
+                .last()
+                .filter(|e| e.id == id)
+                .context(DENIED)?;
+            stage.file.rewind()?;
+            insert(
+                &tx,
+                parent,
+                &id,
+                stage.file,
+                entry.payload.as_ref().context(DENIED)?,
+            )?;
+        }
+        if fresh {
+            for (id, payload) in retired {
+                tx.execute(
+                    "INSERT INTO legacy_cleanup VALUES (?1,?2,?3)",
+                    params![id, i64::try_from(payload.bytes)?, payload.sha256],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO state VALUES (1,?1)",
+            [ledger.encode()?],
+        )?;
+        tx.commit()?;
+        if let Some(temp) = temp {
+            // Close the database before replacing the file on Windows.
+            drop(new_db);
+            temp.as_file().sync_all()?;
+            if replace {
+                temp.persist(&self.path)?;
+            } else {
+                temp.persist_noclobber(&self.path)?;
+            }
+            #[cfg(unix)]
+            self._directory.sync_all()?;
+            self.db
+                .set(database(&self.path)?)
+                .map_err(|_| anyhow::anyhow!(DENIED))?;
+        }
+        // A crash or transient sharing error leaves a retryable, hash-bound
+        // manifest. Never glob the cache directory for files to remove.
+        let _ = self.cleanup_legacy();
         Ok(())
     }
+
+    fn cleanup_legacy(&self) -> Result<()> {
+        let db = self.db.get().context(DENIED)?;
+        let mut query = db.prepare("SELECT id,bytes,sha256 FROM legacy_cleanup")?;
+        let pending = query
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Payload {
+                        bytes: r.get::<_, i64>(1)? as u64,
+                        sha256: r.get(2)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let tx = db.unchecked_transaction()?;
+        for (id, payload) in pending {
+            if !inspect(&self.output_path(&id)?, false)? || self.discard(&id, &payload).is_ok() {
+                tx.execute("DELETE FROM legacy_cleanup WHERE id=?1", [id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+const APP_ID: i64 = 0x4b45454c;
+
+fn database(path: &Path) -> Result<Connection> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        checked_file(Path::new(&sidecar), false, false)?;
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
+    )?;
+    Ok(db)
+}
+
+// Keep large captures off the heap. The original length and digest are
+// verified before publication and again before any recovery reaches stdout.
+fn insert(
+    db: &Connection,
+    parent: &Path,
+    id: &str,
+    mut source: impl Read,
+    payload: &Payload,
+) -> Result<()> {
+    let mut encoder = ZlibEncoder::new(tempfile::tempfile_in(parent)?, Compression::default());
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    let mut bytes = 0;
+    loop {
+        let n = source.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        bytes += n as u64;
+        ensure!(bytes <= payload.bytes && bytes <= CACHE_BYTES, DENIED);
+        hash.update(&buffer[..n]);
+        std::io::Write::write_all(&mut encoder, &buffer[..n])?;
+    }
+    ensure!(
+        bytes == payload.bytes && format!("{:x}", hash.finalize()) == payload.sha256,
+        DENIED
+    );
+    let mut file = encoder.finish()?;
+    let size = file.metadata()?.len();
+    file.rewind()?;
+    db.execute(
+        "INSERT INTO outputs(id,raw_bytes,zlib) VALUES (?1,?2,zeroblob(?3))",
+        params![id, bytes as i64, size as i64],
+    )?;
+    let mut blob = db.blob_open("main", "outputs", "zlib", db.last_insert_rowid(), false)?;
+    ensure!(io::copy(&mut file, &mut blob)? == size, DENIED);
+    blob.close()?;
+    Ok(())
 }

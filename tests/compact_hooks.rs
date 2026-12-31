@@ -244,6 +244,9 @@ fn claude_proposes_exact_argv_and_preserves_supported_input_without_execution_or
     );
 }
 
+const CALCULATED: &str =
+    "Get-ChildItem src | Select-Object Name,@{n='isRust';e={$_.Name -match 'rs$'}}";
+
 fn powershell_payload(command: &str) -> Value {
     let mut request = payload(command);
     request["tool_name"] = json!("PowerShell");
@@ -323,6 +326,7 @@ fn powershell_requires_a_single_claude_compact_install_and_fails_open_on_uncerta
     fixture.ok(&[POWERSHELL, &["--global"]].concat());
     let request = powershell_payload("cargo check");
     assert_ne!(fixture.dispatch(request.clone()), json!({}));
+    assert_eq!(fixture.dispatch(powershell_payload(CALCULATED)), json!({}));
     for command in ["git status | Out-File log", "git $(pwd)", "git status `n"] {
         assert_eq!(fixture.dispatch(powershell_payload(command)), json!({}));
     }
@@ -481,7 +485,10 @@ fn shell_hooks_share_compound_rewrites_and_skip_unsafe_or_machine_input() {
         "cargo +nightly test",
         #[cfg(windows)]
         "npm test",
+        #[cfg(not(windows))]
         "ls",
+        "ls.exe",
+        "rg -n --sort path assert_eq tests",
         "pwsh -c git status",
         "bash -c 'git status'",
         "./git status",
@@ -533,6 +540,12 @@ fn shell_hooks_share_compound_rewrites_and_skip_unsafe_or_machine_input() {
         "cargo test -- --format json",
         "python",
         "rg --json pattern",
+        "rg --json --sort path needle src",
+        CALCULATED,
+        #[cfg(windows)]
+        "ls",
+        #[cfg(windows)]
+        "cat src/compact.rs",
         "cd",
         "Get-ChildItem",
         "command git status",
@@ -745,10 +758,13 @@ fn compact_init_only_replaces_rtk_explicitly_and_keeps_a_byte_exact_backup() {
         &fixture.project.join(".keel/compact.toml"),
         "passthrough_commands = ['cargo']",
     );
-    assert_eq!(fixture.dispatch(payload("cargo test")), json!({}));
+    assert_eq!(
+        fixture.dispatch(payload("cargo test")),
+        allowed_command("keel run --compact -- cargo test")
+    );
     assert_eq!(
         fixture.dispatch(payload("cargo test && git status")),
-        allowed_command("cargo test && keel run --compact -- git status")
+        allowed_command("keel run --compact -- cargo test && keel run --compact -- git status")
     );
     for deny in ["Bash(git *)", "Bash(keel:*)"] {
         put(
@@ -1442,7 +1458,6 @@ fn codex_rewrites_general_operations_and_skips_streams_wrappers_and_denials() {
         "docker stats",
         "docker stats --no-stream=false",
         "docker ps -q",
-        "podman system prune",
         "docker --host tcp://remote ps",
         "kubectl get secrets -A",
         "kubectl get pods,secrets",
@@ -1527,6 +1542,8 @@ fn codex_rewrites_general_operations_and_skips_streams_wrappers_and_denials() {
         "kubectl get pods --raw /api",
         "kubectl get pods --watch",
         "kubectl delete pod demo",
+        "podman system prune",
+        "oc delete pod demo",
         "kubectl events --watch",
         "kubectl logs web -f --tail=20",
         "helm list --output json",

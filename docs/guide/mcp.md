@@ -16,7 +16,7 @@ Discovery recognizes `.keel/config.yaml` or `.git`, stops at HOME, filesystem ro
 
 Use `plan: true` on `keel_verify` for a preview or `record: true` with `task` to save the result of a real run. Reads and pings can finish during verification; mutations and further verifications queue. Match replies by JSON-RPC ID. Supply `gates`, `paths` and `repos` as arrays of nonblank strings; bad inputs are errors rather than broader selections.
 
-Set [`outputMode`](../compact-verify.md) to `compact`, `full` or `failures-only` for measured gates. Omit it for the default tail without Compact recording. All three explicit modes can store original output locally as plain text, including secrets. Set `KEEL_COMPACT_STORAGE=counts` or `off` in the MCP server environment before sensitive work. Only saved output has an `outputId`; read it with `keel output show <id>` in that gate's repository. MCP runs configured gates only, not arbitrary commands.
+The [`outputMode`](../compact-verify.md) argument controls verification reports. A saved gate returns an `outputId`. Recover it with the CLI in that repository using `keel output show <id> --full`.
 
 The tool's JSON text payload retains `root` and `rootFallback`; former arrays are in `items`. The outer MCP tool result exposes those fields only inside its standard `_meta` object (for example, `"_meta": {"root": "/path/to/project", "rootFallback": false}`). If root resolution fails, the tool error returns `"_meta": {"root": null}`. Cancel verification with `notifications/cancelled`; only the gate process trees started for that verification are stopped.
 

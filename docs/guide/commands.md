@@ -61,9 +61,9 @@ keel output show <id> --lines 1:20
 keel gain --project --daily --json
 ```
 
-[`run`](../compact-engine.md) runs once in the current directory and inherits redirected streams by default. Use `--compact` for captured human-readable text and `--full` for pipelines. Windows supports `.cmd` and `.bat`. `compact --format` reads stdin. `keel rewrite` previews a change offline. The default 5.0.0 profile is `compact`, configurable in [`compact.toml`](../compact-profiles.md). `output list` returns retained metadata as a path-free JSON array with `--json`, newest first. `output show <id> --full` reads the saved transcript using a unique prefix of at least 8 lowercase hex characters.
+[`run`](../compact-engine.md) runs once in the current directory and inherits redirected streams by default. Use `--compact` for captured human-readable text and `--full` for pipelines. Windows supports `.cmd` and `.bat`. `compact --format` reads stdin. `keel rewrite` previews a change offline. Compact selects built-in filters automatically. `output list` returns retained metadata as a path-free JSON array with `--json`, newest first. `output show <id> --full` reads the saved transcript using a unique prefix of at least 8 lowercase hex characters.
 
-The [local cache](../compact-storage.md) saves complete eligible output as plain text by default, including secrets. Files use ordinary OS permissions. The LRU transcript budget defaults to 256 MiB. Set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` to disable storage before sensitive work. For a trusted user-configured endpoint, registered projects automatically report aggregate counts (not transcripts) in the background. Disable it with `KEEL_COMPACT_AUTO_SYNC=off`. Use `keel gain --sync` for an immediate single-project upload, or add `--dry-run` to preview without sending.
+The [local SQLite cache](../compact-storage.md) stores eligible output in compressed form. It may contain sensitive data. Cleanup limits retention to 24 hours, 1,024 entries and 256 MiB of original data. Use `keel gain --sync` to send aggregate counters or add `--dry-run` to preview.
 
 ## Claude Desktop
 
@@ -92,7 +92,7 @@ For [shell rewriting](../compact-hooks.md), `keel compact init` detects user ins
 
 Alternatively, preview project settings with `keel hook install --host codex --compact --dry-run`. Omit `--dry-run` to install. `keel hook` defaults to project settings and accepts `--global` for user settings. OpenCode uses a plugin for Compact only. Claude Code and Codex pair `PreToolUse` `allow` with an exact `updatedInput` rewrite only. Keel never answers `PermissionRequest`. Review host permissions.
 
-A blacklist skips recognized interactive, streaming and machine-output forms. The runner separately classifies [operations and CI](../compact-hooks.md#operations-and-ci) queries such as `docker compose ps`, `kubectl get pods -A` and `gh run list --limit 10`. Recognized operations tables and logs default to counts only. Other commands can take the generic path and save plaintext.
+A blacklist skips recognized interactive, streaming and machine-output forms. The runner separately classifies [operations and CI](../compact-hooks.md#operations-and-ci) queries such as `docker compose ps`, `kubectl get pods -A` and `gh run list --limit 10`. Recognized operations tables and logs default to counts only. Other commands can take the generic path and save compressed originals.
 
 The commands below manage reminders. `init` and `update` leave host settings alone. Preview a reminder with `keel hook install --target codex --dry-run --json`. Remove `--dry-run` to register it. The host needs `keel` on its PATH.
 

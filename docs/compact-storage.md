@@ -1,25 +1,6 @@
 # Compact output and local gain
 
-**Compact saves eligible output locally as plain text by default.** A command
-that prints a password, token or private data can put it in the cache.
-Keel does not detect or hide secrets in this text. Choose the storage mode
-in the Keel process environment **before running sensitive commands**:
-
-| `KEEL_COMPACT_STORAGE` | Behavior |
-| --- | --- |
-| Unset | Measure eligible output. Save complete plain-text transcripts except for recognized operations and inventory views. |
-| `full` | Save complete eligible transcripts, including operations and inventory views, in plain text. |
-| `counts` | Keep measurements. Existing CLI list, preview, `--lines` and `--full` remain available. |
-| `off` or an unknown value | Disable recording, reading and uploading. |
-
-[Operations and CI](./compact-hooks.md#operations-and-ci) views use the `log` measurement bucket. For matched commands, the default counts-only rule applies to both native streams and to recognized verification gates. This is a command classification, not secret detection. Piping text into `keel compact --format log` does not identify its original command and follows the normal text storage policy.
-
-Changing modes does not delete existing records or hide displayed output.
-Trusted user-configured services receive **aggregate counters by default**,
-never transcripts. Set `KEEL_COMPACT_AUTO_SYNC=off` to disable scheduling.
-The retained transcript cache defaults to **256 MiB**. Temporary captures
-can need extra disk space. Files use ordinary OS permissions, so anyone
-with access to them can read them.
+Compact saves eligible originals in a local compressed SQLite database. Output can include sensitive data. Use `keel run --full -- …` for uncaptured commands. Recognized [operations and CI](./compact-hooks.md#operations-and-ci) tables and logs record only counts. The runner reports aggregate counters to trusted services. Recover originals through the CLI in their own repository.
 
 ## Recover an output
 
@@ -43,7 +24,7 @@ If the prefix is ambiguous, copy more characters from `keel output list`.
 A foreign, invalid, evicted or expired ID cannot be recovered. Keel never
 reruns the command.
 
-In 5.0.0 the default `compact` profile can print a one-line recovery hint on
+Compact can print a one-line recovery hint on
 stderr, even in captured output. It requires a **saved transcript** and
 either a truncated display or a failed child. A typical hint looks like this.
 
@@ -52,10 +33,7 @@ either a truncated display or a failed child. A typical hint looks like this.
 ```
 
 The suggested command opens a preview. Append `--full` for the complete
-retained text. Set `footer = false` in [compact.toml](./compact-profiles.md#configuration)
-to suppress the hint without changing storage. There is no hint without
-an ID or in global `--json` mode. The older block profiles can still print
-a full-ID hint when both output streams are terminals.
+retained text. Global `--json` omits the hint.
 
 `output list` shows unexpired entries for this repository only, newest
 save first. Its JSON is a bare array of `outputId`, `family`,
@@ -99,9 +77,6 @@ stdout or an empty JSON `text` string. It earns zero recovery credit.
   File and diagnostic recognition examines the first 16 KiB of a line.
   A match returns the entire line. Literal matching scans all bytes.
 
-See [local MCP output recovery](./compact-output-mcp.md) for the separate
-process opt-in and response limits.
-
 ## Local measurements
 
 ```sh
@@ -122,7 +97,7 @@ negative. This is not a tokenizer, cost or billable usage. Search savings
 are unavailable. Recovery rate is distinct recovered records divided by
 runs (null with no runs). The first successful `output show` for an ID
 with nonempty text counts once in the original run's UTC bucket across
-previews, ranges, selectors, full reads and opted-in MCP reads. Keel waits for the requested output to finish
+previews, ranges, selectors and full reads. Keel waits for the requested output to finish
 writing and flushing. Opening an ID, an in-flight read, a failed write or
 a broken pipe does not count, even if the shell treats a broken pipe as
 success. Repeat and concurrent successful reads do not add more credit.
@@ -131,7 +106,7 @@ If saving the count fails **after** delivery, Keel reports that separately
 on stderr and does not print the output again. You can read the same ID
 again without rerunning the command or double-counting. Existing recovery
 counts are not recalculated. A new CLI credit can schedule the revised
-counters. MCP output reads update local counters only.
+counters.
 
 ## What is stored
 
@@ -150,31 +125,11 @@ normal file and directory creation respects the process umask. Compact
 does not set a custom ACL, require a particular owner or permission mode,
 or change permissions on existing files. Storage is not encrypted.
 
-One per-user file lock serializes threads and processes with a five-second
-wait bound. The versioned ledger is checksummed for corruption detection,
-not authenticated against a malicious local writer. New transcripts are
-separate files, not embedded in the ledger. Keel streams into temporary
-files, publishes the synced output without overwriting another file, then
-atomically replaces the index. It verifies length and checksum before
-showing text. A failed or unsafe read does not reset the ledger. If a
-save fails there may be no ID; the original command is never retried.
+One per-user lock serializes writers. The `ledger` file is a SQLite database with a checksummed metadata snapshot and zlib-compressed output rows. Each write commits the new snapshot, captured bytes and any evictions together. Keel checks the original length and SHA-256 digest before displaying text.
 
-The directory name stays `keel-compact-v1`. On a successful write the
-ledger uses format 5. Version 4 IDs keep their original text and flags until
-expiry. Keel cannot restore missing parts of an older capture. `redacted`
-is historical metadata only; new records always report `false`. Version
-1–3 IDs retired by version 4 remain unavailable. Keel checks older ledgers'
-integrity and keeps counters, prior recoveries, destinations, revisions and
-acknowledgements. Listing, reporting and dry runs leave old files unchanged.
-Clients limited to format 4 cannot read the new index.
+The first successful write migrates older data via an atomic file replacement. Version 4 inline entries and version 5 transcript files retain their IDs, flags and recovery counts. Keel checks the digest before removing each migrated file and retries interrupted cleanup on later writes. Older clients cannot read the SQLite cache. Upgrade persistent clients together.
 
-The per-user ledger limits retained transcript bytes across projects using
-least recently used (LRU) eviction. Set `max_cache_mb` in `compact.toml`
-or override it with `KEEL_COMPACT_MAX_CACHE_MB` (integer MiB, default 256).
-The limit in effect when Keel saves the ledger applies to the shared cache.
-A capture larger than the budget contributes measurements without receiving
-an ID. A zero budget can evict all retained text on a write. Use `counts`
-to prevent new transcripts while keeping existing reads available.
+The shared cache evicts least recently used entries beyond 1,024 captures or 256 MiB of original text. SQLite reclaims free pages on commit. Captures over the budget contribute only measurements.
 
 A successful nonempty recovery refreshes recency for eviction without
 changing the capture time or adding a second recovery credit. Listing is
@@ -224,12 +179,7 @@ Eligible pending data includes earlier releases' counters within 90 UTC days.
 To disable automatic reporting across clients, set `compactAutoSync: false`
 under `context` in your [user configuration](./remote-context.md#configuration).
 A repository's `.keel/config.local.yaml` can disable it but cannot override
-the user opt-out. `KEEL_COMPACT_AUTO_SYNC=off` disables scheduling in processes
-that inherit it, not in other running clients. Unset, `1`, `on` or `true`
-respect the configured default; other values disable scheduling. Disabling
-automatic reporting does not erase pending counts. They can be sent manually
-or once automatic reporting is enabled. Use `KEEL_COMPACT_STORAGE=off` to
-avoid recording in the first place.
+the user opt-out. Previously queued counters remain available for manual synchronization.
 
 `keel gain --json` shows the local `autoSyncEnabled` setting, not proof
 of remote registration or delivery. `keel gain --sync` sends immediately,

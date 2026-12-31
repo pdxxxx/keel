@@ -1,6 +1,6 @@
 [package]
 name = "keel"
-version = "5.0.0"
+version = "5.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Repository rules, task contracts, local session memory, and deterministic verification over CLI and MCP"
@@ -21,6 +21,7 @@ clap = { version = "4", features = ["derive"] }
 command-group = "5.0.1"
 percent-encoding = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
+rusqlite = { version = "0.39", features = ["bundled", "blob"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"

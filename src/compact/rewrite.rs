@@ -124,6 +124,16 @@ fn lex(command: &str) -> Script {
             word.get_or_insert_with(start).text.push(ch);
             continue;
         }
+        // Semicolons in PowerShell hashtables and script blocks need a parser
+        // that understands their scope. Keep scanning for denials only.
+        if ch == '{'
+            && word.as_ref().is_none_or(|w| {
+                matches!(w.text.as_str(), "@" | "%" | "?")
+                    || w.text.trim_end_matches('@').ends_with(['=', ',', ':', ']'])
+            })
+        {
+            script.unsupported = true;
+        }
         match ch {
             '#' if word.is_none() => while chars.next_if(|&(_, c)| c != '\n').is_some() {},
             '<' | '>' => {
@@ -339,8 +349,8 @@ fn destructive(name: &str, args: &[&str]) -> bool {
                 _ => false,
             }
         }
-        "kubectl" => has("delete"),
-        "docker" => flags.windows(2).any(|pair| pair == ["system", "prune"]),
+        "kubectl" | "oc" => has("delete"),
+        "docker" | "podman" => flags.windows(2).any(|pair| pair == ["system", "prune"]),
         "terraform" => has("destroy") || has("apply"),
         "drop" => args
             .first()
@@ -368,7 +378,7 @@ pub(super) fn machine_output(args: &[&str]) -> bool {
             .map_or((*arg, args.get(i + 1).copied()), |(k, v)| (k, Some(v)));
         match key {
             "--json" | "--porcelain" | "--machine" | "--raw" | "-z" | "-0" | "--null"
-            | "--null-data" => true,
+            | "--null-data" | "--print0" => true,
             "--format" | "-o" | "--output" | "--output-format" | "--message-format"
             | "--test-reporter" => value.is_some_and(|v| {
                 matches!(v, "json" | "yaml" | "jsonl" | "ndjson") || v.starts_with("json-")
@@ -380,7 +390,10 @@ pub(super) fn machine_output(args: &[&str]) -> bool {
 
 fn streaming(name: &str, args: &[&str]) -> bool {
     let follow = matches!(name, "tail" | "journalctl")
-        || matches!(name, "docker" | "kubectl") && args.contains(&"logs");
+        || matches!(
+            name,
+            "docker" | "kubectl" | "oc" | "podman" | "docker-compose"
+        ) && args.contains(&"logs");
     let watch = matches!(name, "vitest" | "jest" | "tsc" | "nodemon");
     args.iter().any(|arg| {
         if matches!(*arg, "--watch=false" | "--follow=false") {
@@ -435,7 +448,12 @@ fn interactive(name: &str, args: &[&str]) -> bool {
     }
 }
 
-fn shell_only(name: &str) -> bool {
+fn shell_only(name: &str, program: &str) -> bool {
+    // PowerShell resolves these aliases before PATH. An explicit path or
+    // executable suffix still selects the external program.
+    if cfg!(windows) && matches!(name, "cat" | "ls" | "dir") && program.eq_ignore_ascii_case(name) {
+        return true;
+    }
     matches!(
         name,
         "" | "keel"
@@ -662,7 +680,7 @@ fn inspect(command: &str, rules: &[Rule<'_>], extra: &[String], depth: u8) -> Re
             || segment.redirect.is_some()
             || segment.producer
             || segment.piped && data_consumer(&name)
-            || shell_only(&name)
+            || shell_only(&name, &program.text)
             || interactive(&name, args)
             || streaming(&name, args)
             || machine_output(args)
@@ -804,6 +822,37 @@ mod tests {
             "cls",
         ] {
             check(&format!("{cmd} x"), Passthrough);
+        }
+    }
+
+    #[test]
+    fn powershell_blocks_are_not_command_lists() {
+        for command in [
+            "Get-ChildItem src | Select-Object Name,@{n='isRust';e={$_.Name -match 'rs$'}}",
+            "$table = @{name='test'; count = 123}; git status",
+            "$table = [ordered]@{name='test'; count = 123}; git status",
+            "Get-ChildItem | ForEach-Object { $_.Name; git status }",
+            "Get-ChildItem | %{$_.Name; git status}",
+        ] {
+            check(command, Passthrough);
+            check(&format!("{command}; git reset --hard"), Denied);
+        }
+        for command in ["rg '@{a;b}' src", "git show stash@{0}"] {
+            check(command, Rewritten(format!("{WRAPPER}{command}")));
+        }
+    }
+
+    #[test]
+    fn windows_aliases_stay_in_the_shell_but_explicit_executables_can_run() {
+        for command in ["ls src", "CAT src/compact.rs", "Dir ."] {
+            if cfg!(windows) {
+                check(command, Passthrough);
+            } else {
+                check(command, Rewritten(format!("{WRAPPER}{command}")));
+            }
+        }
+        for command in ["ls.exe -l", "./cat src/compact.rs", r"C:\bin\cat.exe file"] {
+            check(command, Rewritten(format!("{WRAPPER}{command}")));
         }
     }
 
@@ -965,6 +1014,8 @@ mod tests {
         for input in [
             "tail -f x",
             "docker logs -f web",
+            "podman logs -f web",
+            "oc logs -f web",
             "kubectl logs -f pod",
             "journalctl -f",
             "vitest -w",
@@ -1010,6 +1061,7 @@ mod tests {
             "make -f Makefile",
             "vite build",
             "npm run build",
+            #[cfg(not(windows))]
             "ls -l",
             "unknown-cli --flag",
         ] {

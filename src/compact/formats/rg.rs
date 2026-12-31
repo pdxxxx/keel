@@ -10,7 +10,7 @@ const MARKER: &str = "[rg :N: -N- = same path]";
 
 #[cfg(test)]
 pub(super) fn group_matches(raw: &str) -> Option<String> {
-    group_with_profile(raw, Profile::current())
+    group_with_profile(raw, Profile::Balanced)
 }
 
 pub(super) fn group_with_profile(raw: &str, profile: Profile) -> Option<String> {
@@ -122,7 +122,7 @@ fn shorter(candidate: &str, current: &str) -> bool {
     candidate.len() < current.len() && candidate.chars().count() < current.chars().count()
 }
 
-fn can_share_path(text: &str) -> bool {
+pub(in crate::compact) fn can_share_path(text: &str) -> bool {
     let line = text.trim().to_ascii_lowercase();
     if log_prefix(&line) {
         return false;

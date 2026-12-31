@@ -1,6 +1,6 @@
 use crate::{
     ablate,
-    compact::{self, RewriteOutcome, config::CompactConfig},
+    compact::{self, RewriteOutcome},
     config::Jobs,
     context, context_client, doctor, git, hook, init, linked, mcp, mem, migrate, paths, rules,
     snapshot::{self, Operation},
@@ -11,16 +11,13 @@ use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
 use std::{
     env,
-    io::{self, BufReader, BufWriter, IsTerminal, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::PathBuf,
 };
 
-const COMPACT_STORAGE_HELP: &str = "Compact saves complete eligible output locally as plain text by default, including secrets. \
-Recognized operations tables and service logs keep counts only unless KEEL_COMPACT_STORAGE=full. \
-Files use ordinary OS permissions. Large logs can fill the disk. \
-Set KEEL_COMPACT_STORAGE=counts to record only measurements or KEEL_COMPACT_STORAGE=off to disable storage. \
-Trusted user-configured servers automatically receive aggregate counters, never transcripts. \
-Set KEEL_COMPACT_AUTO_SYNC=off to disable background reporting. Use `keel gain --sync` for manual sync.";
+const COMPACT_STORAGE_HELP: &str = "Compact stores eligible output in a local compressed SQLite cache for up to 24 hours. \
+Originals may include sensitive data. Use keel run --full -- <command> for uncaptured execution. \
+Recognized service logs and operations tables keep counts only. Trusted services receive aggregate counters.";
 
 #[derive(Parser)]
 #[command(
@@ -215,7 +212,7 @@ enum Action {
     Code(Code),
     #[command(subcommand, about = "Synchronize opt-in remote context")]
     Index(Index),
-    #[command(subcommand, about = "Recover local plain-text Compact output without rerunning", after_help = COMPACT_STORAGE_HELP)]
+    #[command(subcommand, about = "Recover local Compact output without rerunning", after_help = COMPACT_STORAGE_HELP)]
     Output(Output),
     #[command(hide = true, name = "__compact-report")]
     CompactReport { ticket: String },
@@ -269,7 +266,7 @@ struct LinkedArgs {
 enum Output {
     #[command(about = "List retained IDs for this repository, newest first, without reading output")]
     List,
-    #[command(about = "Read a retained plain-text transcript for this repository", after_help = COMPACT_STORAGE_HELP)]
+    #[command(about = "Read a retained transcript for this repository", after_help = COMPACT_STORAGE_HELP)]
     Show {
         id: String,
         #[arg(long, group = "selection", help = "Show all retained text")]
@@ -710,35 +707,25 @@ impl Cli {
             result.output_chars,
             result.retained,
         ) && !self.json
+            && (result.truncated || child_ok == Some(false))
         {
-            match result.compact_footer {
-                Some(true) if result.truncated || child_ok == Some(false) => {
-                    let short_id = &id[..id.len().min(8)];
-                    let reason = if result.omitted_lines > 0 {
-                        format!("{} lines omitted", result.omitted_lines)
-                    } else if result.truncated {
-                        "output truncated".to_owned()
-                    } else {
-                        "command failed".to_owned()
-                    };
-                    let newline = if result.stderr_unterminated { "\n" } else { "" };
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "{newline}[keel: {reason} | full: keel output show {short_id}]"
-                    );
-                }
-                None if io::stdout().is_terminal() && io::stderr().is_terminal() => {
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "keel: recover with keel output show {id}"
-                    );
-                }
-                _ => {}
-            }
+            let short_id = &id[..id.len().min(8)];
+            let reason = if result.omitted_lines > 0 {
+                format!("{} lines omitted", result.omitted_lines)
+            } else if result.truncated {
+                "output truncated".to_owned()
+            } else {
+                "command failed".to_owned()
+            };
+            let newline = if result.stderr_unterminated { "\n" } else { "" };
+            let _ = writeln!(
+                io::stderr().lock(),
+                "{newline}[keel: {reason} | full: keel output show {short_id}]"
+            );
         }
     }
 
-    fn rewrite(&self, base: &std::path::Path, stdin: bool, command: &[String]) -> Result<()> {
+    fn rewrite(&self, stdin: bool, command: &[String]) -> Result<()> {
         const LIMIT: u64 = 64 * 1024;
         let input = if stdin {
             let mut bytes = Vec::new();
@@ -755,16 +742,11 @@ impl Cli {
         } else {
             command.join(" ")
         };
-        let root = paths::select_root(base, self.root.is_some(), false)
-            .ok()
-            .filter(|r| !r.fallback);
-        let config = CompactConfig::load(root.as_ref().map(|r| r.path.as_path()));
-        let (outcome, command) =
-            match compact::rewrite_command(&input, &[], &config.passthrough_commands) {
-                RewriteOutcome::Rewritten(command) => ("rewritten", Some(command)),
-                RewriteOutcome::Passthrough => ("passthrough", None),
-                RewriteOutcome::Denied => ("denied", None),
-            };
+        let (outcome, command) = match compact::rewrite_command(&input, &[], &[]) {
+            RewriteOutcome::Rewritten(command) => ("rewritten", Some(command)),
+            RewriteOutcome::Passthrough => ("passthrough", None),
+            RewriteOutcome::Denied => ("denied", None),
+        };
         if self.json {
             self.print(&serde_json::json!({"outcome":outcome,"command":command}))?;
         } else if let Some(command) = command {
@@ -951,7 +933,7 @@ pub(crate) fn run() -> Result<()> {
         .as_ref()
         .map_or_else(|| cwd.clone(), |path| cwd.join(path));
     if let Action::Rewrite { stdin, command } = &cli.command {
-        return cli.rewrite(&base, *stdin, command);
+        return cli.rewrite(*stdin, command);
     }
     if let Action::Compact {
         command:

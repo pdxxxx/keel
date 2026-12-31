@@ -21,8 +21,6 @@ pub struct Completion {
     pub omitted_lines: usize,
     /// Evidence was cut short, as distinct from routine lines being folded.
     pub truncated: bool,
-    /// None selects the legacy terminal-only recovery message.
-    pub(crate) compact_footer: Option<bool>,
     pub(crate) stderr_unterminated: bool,
     pub(crate) retained: Option<Transcript>,
 }
@@ -66,10 +64,9 @@ impl Meter {
         }
     }
 
-    fn finish(self, other: Self, family: Family, profile: Profile, footer: bool) -> Completion {
+    fn finish(self, other: Self, family: Family) -> Completion {
         Completion {
             family: family.id(),
-            compact_footer: (profile == Profile::Compact).then_some(footer),
             stderr_unterminated: other.unterminated,
             input_chars: self.input + other.input,
             output_chars: self.output + other.output,
@@ -195,12 +192,7 @@ fn drain(
     family: Family,
     interactive: bool,
     original: Stream,
-    profile: Profile,
 ) -> io::Result<Capture> {
-    if profile != Profile::Compact {
-        return transfer(source, target, family, interactive, original, profile)
-            .map(Capture::Streamed);
-    }
     let mut chunk = [0; 8192];
     let mut buffer = Vec::with_capacity(chunk.len());
     let mut progress = false;
@@ -228,7 +220,7 @@ fn drain(
                 family,
                 interactive,
                 original,
-                profile.streaming(),
+                Profile::current(),
             )
             .map(Capture::Streamed);
         }
@@ -371,9 +363,8 @@ fn transfer(
 pub fn filter(family: Family, root: Option<&Path>) -> io::Result<Option<Completion>> {
     // Unknown stdin formats still require exact forwarding. Generic reduction
     // is enabled only by an explicit run --compact.
-    let config = CompactConfig::load(root);
-    let profile = config.effective_profile();
-    if family == Family::Generic || profile == Profile::Full {
+    let config = CompactConfig::default();
+    if family == Family::Generic {
         io::copy(&mut io::stdin().lock(), &mut io::stdout().lock())?;
         return Ok(None);
     }
@@ -384,10 +375,9 @@ pub fn filter(family: Family, root: Option<&Path>) -> io::Result<Option<Completi
         family,
         false,
         Stream::new(root),
-        profile,
     )?
     .display(output, family, None, None, &config)?;
-    Ok(stream.map(|meter| meter.finish(Meter::default(), family, profile, config.footer)))
+    Ok(stream.map(|meter| meter.finish(Meter::default(), family)))
 }
 
 #[cfg(unix)]
@@ -416,13 +406,8 @@ pub fn run(
     let mut command = win_exec::prepare_command(program, args)?;
     let terminal = io::stdout().is_terminal() && io::stderr().is_terminal();
     let family = Family::from_argv(argv);
-    let config = CompactConfig::load(root);
-    let profile = config.effective_profile();
-    if full
-        || profile == Profile::Full
-        || (!compact && !terminal)
-        || !can_filter(family, argv, compact, terminal)
-    {
+    let config = CompactConfig::default();
+    if full || (!compact && !terminal) || !can_filter(family, argv, compact, terminal) {
         return inherit(&mut command).map(|status| (status, None));
     }
 
@@ -454,26 +439,10 @@ pub fn run(
     let stderr = child.stderr.take().unwrap();
     let out_stream = Stream::new(root);
     let err_stream = Stream::new(root);
-    let out = thread::spawn(move || {
-        drain(
-            stdout,
-            io::stdout().lock(),
-            family,
-            interactive,
-            out_stream,
-            profile,
-        )
-    });
-    let err = thread::spawn(move || {
-        drain(
-            stderr,
-            io::stderr().lock(),
-            family,
-            interactive,
-            err_stream,
-            profile,
-        )
-    });
+    let out =
+        thread::spawn(move || drain(stdout, io::stdout().lock(), family, interactive, out_stream));
+    let err =
+        thread::spawn(move || drain(stderr, io::stderr().lock(), family, interactive, err_stream));
     #[cfg(windows)]
     let status = child.wait()?;
     #[cfg(windows)]
@@ -498,7 +467,7 @@ pub fn run(
     let completion = match (stdout, stderr) {
         (Ok(stdout), Ok(stderr)) => stdout
             .zip(stderr)
-            .map(|(stdout, stderr)| stdout.finish(stderr, family, profile, config.footer)),
+            .map(|(stdout, stderr)| stdout.finish(stderr, family)),
         _ => {
             let _ = writeln!(
                 io::stderr(),
@@ -629,7 +598,6 @@ mod tests {
                 Family::Log,
                 interactive,
                 Stream::fixture(),
-                Profile::Compact,
             )
             .unwrap();
             assert!(matches!(capture, Capture::Streamed(None)));
@@ -650,7 +618,6 @@ mod tests {
             Family::Log,
             false,
             Stream::fixture(),
-            Profile::Compact,
         )
         .unwrap();
         let Capture::Streamed(Some(meter)) = capture else {
@@ -730,7 +697,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let completion = out.finish(err, Family::Generic, Profile::Balanced, false);
+        let completion = out.finish(err, Family::Generic);
         let display = String::from_utf8(display).unwrap();
         assert!(display.contains("warn: important"));
         assert!(display.contains("100 routine lines omitted"));
@@ -838,7 +805,7 @@ mod tests {
                 assert_eq!(meter.input, text.chars().count() as u64);
                 assert_eq!(meter.output, display.chars().count() as u64);
                 let saved = meter
-                    .finish(Meter::default(), Family::Log, Profile::Balanced, false)
+                    .finish(Meter::default(), Family::Log)
                     .retained
                     .unwrap();
                 assert!(saved.text() == text);
@@ -860,7 +827,7 @@ mod tests {
             assert!(display == text.as_bytes());
             assert_eq!(meter.input, text.chars().count() as u64);
             assert_eq!(meter.input, meter.output);
-            let completion = meter.finish(Meter::default(), Family::Log, Profile::Balanced, false);
+            let completion = meter.finish(Meter::default(), Family::Log);
             assert!(completion.retained.unwrap().text() == text);
         }
     }
@@ -893,8 +860,7 @@ mod tests {
                     assert!(display.ends_with(&tail));
                     assert_eq!(measured.input, input.chars().count() as u64);
                     assert_eq!(measured.output, display.chars().count() as u64);
-                    let completion =
-                        measured.finish(Meter::default(), family, Profile::Balanced, false);
+                    let completion = measured.finish(Meter::default(), family);
                     assert_eq!(completion.retained.unwrap().text(), input);
                 }
             }
@@ -961,7 +927,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let completion = out.finish(err, family, Profile::Balanced, false);
+        let completion = out.finish(err, family);
         assert_eq!(completion.family, "cargo-test");
         assert_eq!(
             completion.retained.unwrap().text(),
@@ -992,7 +958,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let completion = meter.finish(Meter::default(), family, Profile::Balanced, false);
+        let completion = meter.finish(Meter::default(), family);
         assert_eq!(completion.retained.unwrap().text(), original);
         assert_eq!(completion.input_chars, original.chars().count() as u64);
         assert_eq!(
@@ -1049,3 +1015,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "stream_tests.rs"]
+mod stream_tests;

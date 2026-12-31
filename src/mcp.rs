@@ -1,5 +1,3 @@
-mod output;
-
 use crate::config::Jobs;
 pub use crate::mcp_root::McpRoots;
 use crate::paths::{self, RootSelection, trim};
@@ -655,7 +653,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 pub(crate) fn desktop_probe(mut roots: McpRoots) -> Result<Value> {
     let mut call = |id: u32, method: &str| {
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}});
-        handle_request(&mut roots, &request, None, None, &mut None)
+        handle_request(&mut roots, &request, None, None)
             .ok_or_else(|| anyhow!("Missing local MCP response"))
     };
     let init = call(1, "initialize")?;
@@ -676,7 +674,6 @@ fn handle_request(
     request: &Value,
     cancel: Option<&AtomicBool>,
     watch_roots: Option<&mpsc::Sender<std::path::PathBuf>>,
-    credit: &mut Option<crate::compact_store::Credit>,
 ) -> Option<Value> {
     let id = &request["id"];
     let Some(method) = request["method"].as_str() else {
@@ -707,7 +704,6 @@ fn handle_request(
         "ping" => json!({}),
         "tools/list" => {
             let mut catalog = tools(&roots.memory_scope);
-            output::advertise(roots, &mut catalog);
             if roots.desktop && let Some(entries) = catalog["tools"].as_array_mut() {
                 for entry in entries {
                     entry["inputSchema"]["properties"]["root"]["description"] = json!(crate::desktop::ROOT_HINT);
@@ -722,12 +718,7 @@ fn handle_request(
             };
             let empty = json!({});
             let args = params.get("arguments").unwrap_or(&empty);
-            if name.starts_with("keel_output_") {
-                if id.is_null() {
-                    return None;
-                }
-                output::call(roots, name, args, credit)
-            } else if args.get("root").is_some_and(|raw| !raw.is_string()) {
+            if args.get("root").is_some_and(|raw| !raw.is_string()) {
                 let mut result = text(format!("Invalid root directory: {}", args["root"]), true);
                 result["_meta"] = json!({"root": null});
                 result
@@ -856,9 +847,6 @@ fn feed(
         }
         let cancellation = (value["method"] == "tools/call"
             && (value["params"]["name"] == "keel_verify"
-                || value["params"]["name"]
-                    .as_str()
-                    .is_some_and(|name| name.starts_with("keel_output_"))
                 || remote_call(&value))
             && (value["id"].is_number() || value["id"].is_string()))
         .then(|| {
@@ -941,7 +929,6 @@ impl RemoteJobs {
                         &value,
                         cancel.as_deref(),
                         Some(&touched),
-                        &mut None,
                     )
                 })?;
             self.active.push(ActiveVerification { job: Some(job), cancellation });
@@ -983,7 +970,7 @@ pub fn serve_session(
     mut output: impl Write,
 ) -> io::Result<()> {
     let mut watchers = context_client::WatchPool::default();
-    let watch_startup = !roots.desktop && !output::enabled();
+    let watch_startup = !roots.desktop;
     let mut watched_root = None;
     let (watch_tx, watch_rx) = mpsc::channel::<std::path::PathBuf>();
     let mut remote = RemoteJobs::default();
@@ -1091,7 +1078,6 @@ pub fn serve_session(
                         &value,
                         cancel.as_deref(),
                         Some(&touched),
-                        &mut None,
                     )
                 })?;
             active = Some(ActiveVerification {
@@ -1105,7 +1091,6 @@ pub fn serve_session(
             cancellation,
         } = frame;
         let mut snapshot = snapshot;
-        let mut credit = None;
         let cancelled = || {
             cancellation
                 .as_ref()
@@ -1134,22 +1119,12 @@ pub fn serve_session(
                 &value,
                 cancellation.as_ref().map(|(_, flag)| flag.as_ref()),
                 Some(&watch_tx),
-                &mut credit,
             )
             && !cancelled()
         {
             verify::check_interrupted()?;
             write_frame(&mut output, &response)?;
             verify::check_interrupted()?;
-            if let Some(credit) = credit
-                && !cancelled()
-                && credit.commit(false).is_err()
-            {
-                let _ = writeln!(
-                    io::stderr(),
-                    "Compact output delivered, but recovery accounting could not be confirmed"
-                );
-            }
         }
         forget_request(&flags, cancellation);
         verify::check_interrupted()?;

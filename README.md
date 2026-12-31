@@ -101,10 +101,10 @@ keel migrate cleanup --dry-run   # preview safe removal (backed up; undo with `k
 For an existing npm installation (Node.js 20+):
 
 ```sh
-npm install -g @pdxxxx/keel@5.0.0 && keel --version
+npm install -g @pdxxxx/keel@5.1.0 && keel --version
 ```
 
-For this version, confirm the output is `keel 5.0.0`. Restart persistent MCP servers and run `keel update --dry-run` to preview updated managed guidance and skills. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
+For this version, confirm the output is `keel 5.1.0`. Restart persistent MCP servers and run `keel update --dry-run` to preview updated managed guidance and skills. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
 
 ## Commands
 
@@ -134,7 +134,7 @@ Global flags include `-C, --root <PATH>` and `--json`. Repository writes require
 
 Start a new session with `keel context`. Gates can declare `env` and `os`; ignore `.keel/config.local.yaml` in Git and use it for machine-specific repo paths, jobs, and memory sources. Project memory includes sessions from sibling Git worktrees by default without rescanning their rules or tasks. Use `--no-worktrees` for this checkout only.
 
-## Compact in Keel 5.0.0
+## Compact in Keel 5.1.0
 
 ```sh
 keel rewrite 'cd app && npm test'
@@ -144,13 +144,13 @@ keel compact init --host claude,codex --status
 keel output list
 ```
 
-`keel rewrite` previews a shell change offline. `run --compact` runs a command once for a human-readable view. The default `compact` profile summarizes whole streams, including Git, search, build, test and CI output. For exact data use `keel run --full -- cargo test --locked`. On Windows, Keel runs recognized npm, pnpm, yarn and npx shims via Node and falls back to `cmd.exe` for other `.cmd` and `.bat` files.
+`keel rewrite` previews a shell change offline. `run --compact` runs a command once for a human-readable view. The built-in policy summarizes whole streams, including Git, search, build, test and CI output. For exact data use `keel run --full -- cargo test --locked`. On Windows, Keel runs recognized npm, pnpm, yarn and npx shims via Node and falls back to `cmd.exe` for other `.cmd` and `.bat` files.
 
 **Automatic rewriting is opt-in.** `keel compact init` detects global installations of Claude Code (Bash and PowerShell), Codex, Antigravity, OpenCode (V1 and V2 plugin), Cursor and Gemini CLI. Review the preview before omitting `--dry-run`. Select a subset with `--host claude,codex`. For a repository use `--local --host codex`. Check host permissions and [RTK migration](docs/compact-hooks.md#rtk-coexistence-and-rollback) before switching.
 
-Tune profiles and custom filters in [`~/.config/keel/compact.toml` or `.keel/compact.toml`](docs/compact-profiles.md). For a retained output, use `keel output show <id> --full` with a unique prefix of at least 8 lowercase hex characters. If Keel saves the transcript, truncation or failure can trigger a short ID hint on stderr. The shared LRU cache defaults to 256 MiB.
+[Compact](docs/compact-engine.md) selects the filter automatically. Use `keel output show <id> --full` to recover a saved original in the same repository. Unique ID prefixes of at least eight lowercase hex characters work.
 
-**Privacy.** [Eligible output](docs/compact-storage.md) is stored locally as plain text, including secrets. Set `KEEL_COMPACT_STORAGE=counts` for measurements only or `off` before sensitive work. Registered projects automatically send aggregate counters to trusted user-configured services. `KEEL_COMPACT_AUTO_SYNC=off` disables scheduling. `keel gain --sync` sends this project's counters manually.
+[Local SQLite storage](docs/compact-storage.md) compresses eligible transcripts, which can include secrets. Use `keel run --full -- …` to skip capture. Cleanup limits the cache to 24 hours, 1,024 entries and 256 MiB of original text. Registered projects report aggregate counters to trusted services.
 
 ## Search while editing
 

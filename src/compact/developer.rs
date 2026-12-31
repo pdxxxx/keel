@@ -275,6 +275,14 @@ enum Search {
     Grep,
 }
 
+pub(super) fn rg_sort(name: &str, value: &str) -> bool {
+    matches!(name, "--sort" | "--sortr")
+        && matches!(
+            literal(value),
+            "none" | "path" | "modified" | "accessed" | "created"
+        )
+}
+
 fn search(mut args: &[&str], tool: Search) -> bool {
     let mut numbered = false;
     let mut found = false;
@@ -292,7 +300,7 @@ fn search(mut args: &[&str], tool: Search) -> bool {
             {
                 numbered = true
             }
-            "-S" | "-s" | "--smart-case" | "--case-sensitive" | "--no-heading"
+            "-S" | "-s" | "--smart-case" | "--case-sensitive" | "--no-heading" | "--hidden"
             | "--word-regexp"
                 if tool == Search::Rg => {}
             "--" => {
@@ -342,6 +350,7 @@ fn search(mut args: &[&str], tool: Search) -> bool {
                             && !literal(value).contains("..") => {}
                     "-t" | "-T" | "--type" | "--type-not"
                         if tool == Search::Rg && operand(value) => {}
+                    _ if tool == Search::Rg && rg_sort(name, value) => {}
                     "--color" if tool != Search::Git && value == "never" => {}
                     _ => return false,
                 }
@@ -751,6 +760,9 @@ mod tests {
                 Family::Pytest,
             ),
             ("rg -n -A2 'fn (open|read)' --glob '*.rs' src", Family::Rg),
+            ("rg -n --sort path assert_eq tests", Family::Rg),
+            ("rg --sort=modified -n -C 2 needle src", Family::Rg),
+            ("rg -n --hidden --sortr=path needle src", Family::Rg),
             (
                 "node --test --test-name-pattern 'one case'",
                 Family::NodeTest,
@@ -779,6 +791,29 @@ mod tests {
                     command.contains("--no-pager")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sorting_does_not_enable_machine_or_invalid_search_flags() {
+        // Native arguments can contain punctuation and absolute paths outside
+        // the shell command recognizer's grammar.
+        for sort in ["--sort path", "--sortr=modified"] {
+            let mut argv = vec![OsString::from("rg"), OsString::from("-n")];
+            argv.extend(sort.split_whitespace().map(OsString::from));
+            argv.extend([OsString::from("assert_eq!"), OsString::from("/repo/tests")]);
+            assert!(Family::Rg.can_filter(&argv, false));
+            argv.push("--json".into());
+            assert!(!Family::Rg.can_filter(&argv, false));
+        }
+        for command in [
+            "rg -n --sort bogus needle src",
+            "rg --sort path --json needle src",
+            "rg -n --sortr=path --null needle src",
+            "rg --sort=path --pre other needle src",
+            "git grep -n --sort path needle",
+        ] {
+            assert_eq!(Family::for_gate(command), Family::Generic, "{command}");
         }
     }
 

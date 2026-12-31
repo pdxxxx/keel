@@ -101,10 +101,10 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 原来通过 npm 安装的机器（Node.js 20+）：
 
 ```sh
-npm install -g @pdxxxx/keel@5.0.0 && keel --version
+npm install -g @pdxxxx/keel@5.1.0 && keel --version
 ```
 
-确认输出为 `keel 5.0.0`，再重启常驻 MCP，运行 `keel update --dry-run` 预览新版托管指引与技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
+确认输出为 `keel 5.1.0`，再重启常驻 MCP，运行 `keel update --dry-run` 预览新版托管指引与技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
 
 ## 命令一览
 
@@ -134,7 +134,7 @@ npm install -g @pdxxxx/keel@5.0.0 && keel --version
 
 新会话可先运行 `keel context`。检查项可配置 `env` 和 `os`；机器专属的仓库路径、并发度、记忆目录放在 `.keel/config.local.yaml`，并加入 `.gitignore`。项目记忆默认包含同一仓库的其他 Git worktree 会话，不重复读取它们的规则或任务；用 `--no-worktrees` 仅看当前检出。
 
-## Keel 5.0.0 的 Compact
+## Keel 5.1.0 的 Compact
 
 ```sh
 keel rewrite 'cd app && npm test'
@@ -144,13 +144,13 @@ keel compact init --host claude,codex --status
 keel output list
 ```
 
-`keel rewrite` 离线预览命令改写。`run --compact` 执行一次命令，生成便于阅读的摘要。默认的 `compact` 档位按完整输出流汇总 Git、搜索、构建、测试和 CI 日志。需要原样输出时用 `keel run --full -- cargo test --locked`。在 Windows 上，Keel 直接用 Node 运行能识别的 npm、pnpm、yarn 和 npx 启动脚本，其他 `.cmd` 和 `.bat` 文件交给 `cmd.exe`。
+`keel rewrite` 离线预览命令改写。`run --compact` 执行一次命令，生成便于阅读的摘要。内置高压缩策略按完整输出流汇总 Git、搜索、构建、测试和 CI 日志。需要原样输出时用 `keel run --full -- cargo test --locked`。在 Windows 上，Keel 直接用 Node 运行能识别的 npm、pnpm、yarn 和 npx 启动脚本，其他 `.cmd` 和 `.bat` 文件交给 `cmd.exe`。
 
 **自动改写需单独启用。** `keel compact init` 默认在用户范围检测 Claude Code（Bash 和 PowerShell）、Codex、Antigravity、OpenCode（插件兼容 V1 和 V2）、Cursor 和 Gemini CLI。核对预览后再去掉 `--dry-run`。可用 `--host claude,codex` 指定部分宿主，或用 `--local --host codex` 仅为当前项目配置 Codex。切换前检查宿主权限和 [RTK 迁移说明](docs/compact-hooks.md#rtk-coexistence-and-rollback)。
 
-在 [`~/.config/keel/compact.toml` 或 `.keel/compact.toml`](docs/compact-profiles.md) 中设置档位和自定义过滤器。使用 `keel output show <id> --full` 读取已存原文，ID 可用至少 8 位小写十六进制的唯一前缀。若原文已保存且输出被截断或命令失败，标准错误中会提示短 ID。共享 LRU 缓存默认上限为 256 MiB。
+[Compact](docs/compact-engine.md) 自动选择过滤器。使用 `keel output show <id> --full` 在对应仓库读取原文，ID 可用至少 8 位小写十六进制的唯一前缀。
 
-**隐私。** [符合条件的输出](docs/compact-storage.md)默认在本地明文保存，可能含有敏感信息。敏感操作前将 `KEEL_COMPACT_STORAGE` 设为 `counts` 仅计量，或设为 `off` 禁用存储。已注册的项目默认向用户配置的可信服务上报聚合计数。用 `KEEL_COMPACT_AUTO_SYNC=off` 关闭自动上报，用 `keel gain --sync` 手动同步当前项目的计数。
+[本地 SQLite 缓存](docs/compact-storage.md)压缩保存符合条件的输出，可能含有敏感信息。使用 `keel run --full -- …` 可跳过采集。自动清理上限为 24 小时、1,024 条、原始数据合计 256 MiB。已注册项目向可信服务上报聚合计数。
 
 ## 持续编辑时检索
 

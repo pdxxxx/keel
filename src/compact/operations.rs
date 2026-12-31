@@ -571,7 +571,7 @@ pub(super) fn family(words: &[&str]) -> Option<Family> {
         "docker" if args.first() == Some(&"compose") => return compose(&args[1..]),
         "docker-compose" => return compose(args),
         "docker" | "podman" => return containers(args),
-        "kubectl" => return kubectl(args),
+        "kubectl" | "oc" => return kubectl(args),
         "helm" if !args.starts_with(&["lint"]) => helm(args),
         "systemctl" => return systemctl(args),
         "journalctl" => {

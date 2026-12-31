@@ -8,7 +8,7 @@ use std::{
 
 pub(super) fn search(text: &str, c: &CompactConfig) -> Output {
     static HIT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(?:(.+?):)?([0-9]+):(.+)?$").unwrap());
+        LazyLock::new(|| Regex::new(r"^(?:([0-9]+):|(.+?):([0-9]+):)(.*)$").unwrap());
     let mut out = Output::default();
     let mut paths = HashMap::new();
     let mut groups = Vec::<(&str, Vec<String>, usize)>::new();
@@ -18,19 +18,15 @@ pub(super) fn search(text: &str, c: &CompactConfig) -> Output {
     let mut extra_files = HashSet::new();
     for row in text.lines() {
         let line = row.trim();
-        if is_proof_or_critical(row) {
-            out.push(row);
-            continue;
-        }
-        if line.is_empty() || line == "--" || !seen.insert(line) {
+        if line.is_empty() || line == "--" {
             out.omitted += 1;
             continue;
         }
         let (path, number, body) = if let Some(cap) = HIT.captures(line) {
             (
-                cap.get(1).map_or("", |v| v.as_str()),
-                cap.get(2).unwrap().as_str(),
-                cap.get(3).map_or("", |v| v.as_str()),
+                cap.get(2).map_or("", |v| v.as_str()),
+                cap.get(1).or_else(|| cap.get(3)).unwrap().as_str(),
+                cap.get(4).unwrap().as_str(),
             )
         } else if let Some(pos) = line.match_indices(':').find_map(|(i, _)| {
             // A drive prefix in unnumbered grep output isn't a separator.
@@ -40,6 +36,29 @@ pub(super) fn search(text: &str, c: &CompactConfig) -> Output {
         } else {
             ("", "", line)
         };
+        // Match numbers (including 5xx) and source paths are not diagnostics.
+        // Keep explicit execution evidence even in a source snippet.
+        let message = body
+            .split_once(':')
+            .filter(|(column, _)| {
+                !column.is_empty() && column.bytes().all(|ch| ch.is_ascii_digit())
+            })
+            .map_or(body, |(_, content)| content);
+        let pinned = if number.is_empty() {
+            is_proof_or_critical(row)
+        } else {
+            super::proof(message)
+                || is_proof_or_critical(message)
+                    && !crate::compact::formats::rg::can_share_path(message)
+        };
+        if pinned {
+            out.push(row);
+            continue;
+        }
+        if !seen.insert(line) {
+            out.omitted += 1;
+            continue;
+        }
         if total >= c.max_rg_total {
             overflow += 1;
             out.omitted += 1;
@@ -285,13 +304,13 @@ mod tests {
                 &[
                     "module_00.ts\nL1: export",
                     "(+4 more in file)",
-                    "[+127 matches across 12 more files omitted]",
+                    "[+154 matches across 15 more files omitted]",
                     "SKIP unavailable database",
                     "EXECUTED slow case",
                     "rg: error: unreadable input",
                 ],
             );
-            assert_eq!(display.lines().filter(|s| s.starts_with('L')).count(), 45);
+            assert_eq!(display.lines().filter(|s| s.starts_with('L')).count(), 30);
         }
         let raw = format!(
             "C:\\src\\app.js:43:{}\n--\nC:\\src\\app.js:44: value\nC:\\src\\app.js:44: value\n",
@@ -301,6 +320,26 @@ mod tests {
         assert!(outcome.display.starts_with("C:\\src\\app.js\nL43: 界"));
         assert!(outcome.display.ends_with("...\nL44: value\n"));
         assert_eq!(outcome.omitted_lines, 2);
+    }
+
+    #[test]
+    fn source_line_numbers_and_error_identifiers_share_the_normal_budget() {
+        let mut input = (500..600)
+            .map(|n| format!("src/error.rs:{n}:    assert_eq!(error.kind(), expected);\n"))
+            .collect::<String>();
+        input.push_str(
+            "src/error.rs:601:7:error: missing column\nsrc/error.rs:602:SKIP unavailable\n",
+        );
+        let result = compress(
+            Family::Rg,
+            Some("rg -n error"),
+            &input,
+            Some(0),
+            &Default::default(),
+        );
+        assert!(result.display.contains("(+94 more in file)"));
+        assert!(result.display.contains("601:7:error: missing column"));
+        assert!(result.display.contains("602:SKIP unavailable"));
     }
 
     #[test]
@@ -328,7 +367,7 @@ mod tests {
             &raw,
             0,
             70,
-            &["dirs: src/", "files: module 0.rs", "(+181 more entries)"],
+            &["dirs: src/", "files: module 0.rs", "(+209 more entries)"],
         );
         fixture(
             Family::Generic,
@@ -336,7 +375,7 @@ mod tests {
             &ps,
             0,
             70,
-            &["C:/work/", "src/", "module 1.rs", "(+181 more entries)"],
+            &["C:/work/", "src/", "module 1.rs", "(+209 more entries)"],
         );
         for cmd in ["find .", "fd"] {
             fixture(
@@ -348,7 +387,7 @@ mod tests {
                 &[
                     "./node_modules/ (240 entries)",
                     "./src/pages/: view0.tsx",
-                    "(+180 more entries)",
+                    "(+208 more entries)",
                 ],
             );
         }
@@ -379,9 +418,9 @@ mod tests {
             65,
             &[
                 "line one\n\nlet view_5",
-                "lines 61-200 omitted",
+                "lines 33-200 omitted",
                 "EXECUTED smoke",
-                "lines 202-340 omitted",
+                "lines 202-368 omitted",
                 "let view_400",
             ],
         );

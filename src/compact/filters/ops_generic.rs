@@ -1,64 +1,7 @@
 use super::{CompactConfig, Output, is_proof_or_critical, truncate_line};
-use regex::{
-    Regex,
-    bytes::{RegexSet, RegexSetBuilder},
-};
+use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
-
-fn patterns(expressions: &[String]) -> Result<RegexSet, regex::Error> {
-    // Keel builds regex without Unicode character tables. Fall back to
-    // ASCII character classes for user patterns containing \s, \d, \b, etc.
-    RegexSet::new(expressions).or_else(|_| RegexSetBuilder::new(expressions).unicode(false).build())
-}
-
-pub(super) fn custom(hint: &str, text: &str, c: &CompactConfig) -> Option<Output> {
-    if hint.is_empty() {
-        return None;
-    }
-    for filter in &c.custom_filters {
-        if filter.match_command.is_empty()
-            || !patterns(std::slice::from_ref(&filter.match_command))
-                .is_ok_and(|r| r.is_match(hint.as_bytes()))
-        {
-            continue;
-        }
-        let (Ok(strip), Ok(keep)) = (patterns(&filter.strip_lines), patterns(&filter.keep_lines))
-        else {
-            // An invalid allowlist must not be treated as an empty selection.
-            return Some(Output::default());
-        };
-        let mut out = Output::default();
-        for line in text.lines() {
-            if !is_proof_or_critical(line)
-                && (strip.is_match(line.as_bytes())
-                    || !keep.is_empty() && !keep.is_match(line.as_bytes()))
-            {
-                out.omitted += 1;
-            } else {
-                out.line(line, filter.max_line_chars.unwrap_or(c.max_line_chars));
-            }
-        }
-        if filter.max_lines.is_some() || filter.head_lines.is_some() || filter.tail_lines.is_some()
-        {
-            let max = filter.max_lines.unwrap_or(usize::MAX);
-            let tail = filter.tail_lines.unwrap_or(0).min(max);
-            let head = filter
-                .head_lines
-                .unwrap_or_else(|| {
-                    if filter.max_lines.is_some() {
-                        max - tail
-                    } else {
-                        0
-                    }
-                })
-                .min(max - tail);
-            out.window(head, tail);
-        }
-        return Some(out);
-    }
-    None
-}
 
 pub(super) fn ops(
     program: &str,
@@ -70,8 +13,11 @@ pub(super) fn ops(
     match program {
         "gh" | "glab" => markdown(text, c),
         "journalctl" => generic(text, c),
+        "systemctl" if args.iter().any(|arg| arg.starts_with("list-")) => table(text, c),
         _ if args.contains(&"logs") => generic(text, c),
-        "docker" if args.contains(&"build") || args.contains(&"buildx") => docker_build(text, code),
+        "docker" | "podman" if args.contains(&"build") || args.contains(&"buildx") => {
+            docker_build(text, code)
+        }
         _ if args.iter().any(|v| {
             matches!(
                 *v,
@@ -241,7 +187,11 @@ fn sample(value: &mut Value, width: usize) -> bool {
             let mut dropped = 0;
             let mut kept = Vec::new();
             for (i, mut item) in items.drain(..).enumerate() {
-                if i >= 3 && i + 1 < n && !contains_signal(&item) {
+                if i >= 3
+                    && i + 1 < n
+                    && !contains_signal(&item)
+                    && !crate::compact::formats::json_evidence(&item)
+                {
                     dropped += 1;
                 } else {
                     changed |= sample(&mut item, width);
@@ -259,10 +209,10 @@ fn sample(value: &mut Value, width: usize) -> bool {
             let mut seen = 0;
             obj.retain(|k, v| {
                 seen += 1;
-                if is_proof_or_critical(k) {
+                if is_proof_or_critical(k) || crate::compact::formats::protected_key(k) {
                     return true;
                 }
-                if seen > 16 && !contains_signal(v) {
+                if seen > 16 && !contains_signal(v) && !crate::compact::formats::json_evidence(v) {
                     return false;
                 }
                 changed |= sample(v, width);
@@ -289,7 +239,7 @@ fn sample(value: &mut Value, width: usize) -> bool {
     changed
 }
 
-fn json(text: &str, c: &CompactConfig) -> Option<Output> {
+pub(super) fn json(text: &str, c: &CompactConfig) -> Option<Output> {
     if !text.trim_start().starts_with(['[', '{', '"']) {
         return None;
     }
@@ -356,6 +306,10 @@ pub(super) fn generic(text: &str, c: &CompactConfig) -> Output {
             out.push(row);
             continue;
         }
+        if text.len() > 2048 && row.trim_start().starts_with("TRACE ") {
+            out.omitted += 1;
+            continue;
+        }
         let (first, body) = log_parts(row);
         let key = VOLATILE.replace_all(body, "$1=#");
         let mut last = first;
@@ -419,6 +373,8 @@ mod tests {
         for cmd in [
             "docker ps",
             "docker compose ps",
+            "podman ps",
+            "docker-compose ps",
             "docker images",
             "docker stats --no-stream",
         ] {
@@ -431,7 +387,7 @@ mod tests {
                 &[
                     "000000000000\texample/server:v3",
                     "Exited (43)",
-                    "(+190 more rows)",
+                    "(+218 more rows)",
                 ],
             );
             assert!(!display.contains("sha256:"));
@@ -439,6 +395,8 @@ mod tests {
         for cmd in [
             "kubectl get pods",
             "kubectl top pods",
+            "oc get pods",
+            "systemctl list-units",
             "kubectl events",
             "helm list",
         ] {
@@ -451,7 +409,7 @@ mod tests {
                 &[
                     "NAME\tREADY\tSTATUS",
                     "api-worker-0001",
-                    "(+190 more rows)",
+                    "(+218 more rows)",
                     "auth-service",
                     "CrashLoopBackOff",
                 ],
@@ -569,17 +527,17 @@ mod tests {
             &result,
             60,
             &[
-                "worker 19\n[... 155 lines omitted ...]\nERROR bad configuration\nSKIP auth\nEXECUTED db",
+                "worker 15\n[... 159 lines omitted ...]\nERROR bad configuration\nSKIP auth\nEXECUTED db",
                 "worker 319",
                 "same row ×120",
             ],
         );
-        assert_eq!(result.omitted_lines, 395);
+        assert_eq!(result.omitted_lines, 408);
         assert!(result.truncated);
         let raw = format!("{}\n", "🦀".repeat(10_000));
         let result = compress(Family::Generic, None, &raw, None, &Default::default());
         assert!(
-            result.truncated && result.omitted_lines == 0 && result.display.chars().count() == 201
+            result.truncated && result.omitted_lines == 0 && result.display.chars().count() == 161
         );
     }
 
@@ -621,72 +579,6 @@ mod tests {
             0,
             80,
             &["item-249", "failed to load item", "EXECUTED payments"],
-        );
-    }
-
-    #[test]
-    fn toml_custom_filters_are_scoped_and_cannot_suppress_proofs() {
-        let config: CompactConfig = toml::from_str(
-            r#"
-            [[custom_filters]]
-            name = "pipeline"
-            match_command = '^my-tool\s+build\b'
-            strip_lines = ['^DEBUG','^result: ignore','^ERROR']
-            keep_lines = ['^result:']
-            max_lines = 4
-            head_lines = 2
-            tail_lines = 2
-            max_line_chars = 24
-        "#,
-        )
-        .unwrap();
-        let mut raw = String::new();
-        for i in 0..200 {
-            raw.push_str(&format!(
-                "DEBUG chunk {i}\ntrace: loading {i}\nresult: ignore {i}\nresult: row-{i} {}\n",
-                "x".repeat(50)
-            ));
-            if i == 90 {
-                raw.push_str(
-                    "ERROR full diagnostic beyond the width limit\nSKIP auth\nEXECUTED cleanup\n",
-                );
-            }
-        }
-        let result = compress(
-            Family::Generic,
-            Some("my-tool build --fast"),
-            &raw,
-            Some(1),
-            &config,
-        );
-        measure(
-            "custom TOML",
-            &raw,
-            &result,
-            85,
-            &[
-                "row-0 ",
-                "row-1 ",
-                "row-198 ",
-                "row-199 ",
-                "ERROR full diagnostic beyond the width limit",
-                "SKIP auth",
-                "EXECUTED cleanup",
-            ],
-        );
-        assert!(
-            !result.display.contains("ignore")
-                && !result.display.contains("DEBUG")
-                && !result.display.contains("trace:")
-        );
-        assert_eq!(result.display.lines().next().unwrap().chars().count(), 24);
-        let mut invalid = config;
-        invalid.custom_filters[0].keep_lines.push("[".into());
-        assert!(!compress(Family::Generic, Some("my-tool build"), &raw, None, &invalid).applied);
-        assert!(
-            compress(Family::Generic, Some("other"), &raw, None, &invalid)
-                .display
-                .contains("DEBUG")
         );
     }
 }

@@ -61,9 +61,9 @@ keel output show <id> --lines 1:20
 keel gain --project --daily --json
 ```
 
-[`run`](../../compact-engine.md) 在当前目录执行一次命令，默认透传重定向输出。用 `--compact` 压缩捕获的文本，管道用 `--full`。Windows 支持 `.cmd` 和 `.bat`。`compact --format` 读取标准输入，`keel rewrite` 只离线预览改写。5.0.0 默认档位是 `compact`，可在 [`compact.toml`](../../compact-profiles.md) 中调整。`output list` 按时间倒序列出已存原文的元数据，JSON 为不含路径的数组。`output show <id> --full` 接受至少 8 位小写十六进制的唯一前缀，读取已存原文，无需重跑。
+[`run`](../../compact-engine.md) 在当前目录执行一次命令，默认透传重定向输出。用 `--compact` 压缩捕获的文本，管道用 `--full`。Windows 支持 `.cmd` 和 `.bat`。`compact --format` 读取标准输入，`keel rewrite` 只离线预览改写。Compact 自动选择内置过滤器。`output list` 按时间倒序列出已存原文的元数据，JSON 为不含路径的数组。`output show <id> --full` 接受至少 8 位小写十六进制的唯一前缀，读取已存原文，无需重跑。
 
-[本地缓存](../../compact-storage.md)默认明文保存符合条件的完整输出，包含其中的敏感信息。文件沿用操作系统默认权限，LRU 原文缓存默认上限为 256 MiB。敏感操作前请设置 `KEEL_COMPACT_STORAGE=counts` 仅记录统计，或设为 `off` 禁用存储。用户已配置可信服务端时，默认在后台合并上报已注册项目的聚合计数，不发送输出原文。用 `KEEL_COMPACT_AUTO_SYNC=off` 关闭自动上报，或在用户配置的 `context` 下设置 `compactAutoSync: false`。`keel gain --sync` 立即上报当前项目，加 `--dry-run` 只预览。
+[本地 SQLite 缓存](../../compact-storage.md)压缩保存符合条件的输出，可能含有敏感信息。缓存自动清理，保留 24 小时、最多 1,024 条、原始数据合计 256 MiB。`keel gain --sync` 上报当前项目聚合计数，加 `--dry-run` 预览。
 
 ## Claude Desktop
 
@@ -84,7 +84,7 @@ keel desktop uninstall --global --dry-run
 keel hook install --host claude-desktop-code --compact --with-reminder --global --powershell --dry-run
 ```
 
-5.0.0 默认匹配 Bash 和 PowerShell。`--powershell` 为兼容旧命令而保留，仅能与单个 Claude 宿主的 `hook install --compact` 一起使用。省略它也会注册两种工具。
+5.1.0 默认匹配 Bash 和 PowerShell。`--powershell` 为兼容旧命令而保留，仅能与单个 Claude 宿主的 `hook install --compact` 一起使用。省略它也会注册两种工具。
 
 完全退出并重新打开 Claude Desktop。在新对话中仅要求调用 `keel_context` 并核实实际返回的项目。配置文件、扩展清单或进程内自检都不能代替真实调用。[详细说明](../../claude-desktop.md)。
 

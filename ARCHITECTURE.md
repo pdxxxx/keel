@@ -21,7 +21,7 @@ Keel assumes your coding tool (Claude Code, Codex, Cursor, OpenCode, Antigravity
   - `init.rs` & `doctor.rs` — non-destructive `init`, template-only `update`, strict config & marker `doctor`
   - `hook.rs` — host configuration, advisory context and native output formats. `git.rs` bounds the read-only status process group.
   - `hook/compact.rs` and `hook/compact/` — JSON adapters, the managed OpenCode plugin and the batch installer
-  - `compact/` — lexical rewrite, Windows launch, filtering, profiles and the verification reducer
+  - `compact/` — lexical rewrite, Windows launch, built-in filters and the verification reducer
   - `compact_store/` — local transcript retention, recovery and aggregate counters
   - `repos.rs` & `linked.rs` — canonical, bounded one-hop repository selection shared by CLI and MCP
   - `context.rs` — read-only aggregation of tasks, changes, body-aware rules, project memory, and current-root hotspots
@@ -82,7 +82,7 @@ hooks:
 
 The emitter uses a nonempty `cwd` or the first nonempty `workspace_roots` entry from stdin before falling back to the working directory. Outside a Keel project it skips all task and Git work. Inside one, it lists the two newest open tasks with unresolved questions by descending ID, counts any additional tasks and shows up to five active invariant IDs matching changed files. A zero timeout disables Git. A timeout terminates the process group and drops only that signal. The host receives `{}` when there is no context. Reminder responses never contain an allow or deny decision.
 
-### Compact in Keel 5.0.0
+### Compact in Keel 5.1.0
 
 [`keel compact init`](./docs/compact-hooks.md) detects hosts in the user scope by default. `--local` selects all six repository targets unless `--host` limits the list. `keel hook install --host <host> --compact` defaults to the project. Neither command enables reminders implicitly. Explicit `--replace-rtk` on `compact init` backs up competing JSON registrations before writing. Foreign plugins remain untouched.
 
@@ -103,9 +103,9 @@ flowchart LR
 - Antigravity changes only `overwrite.CommandLine`. Cursor registers `beforeShellExecution` and also accepts shell `preToolUse`. Gemini CLI uses `BeforeTool`. Cursor and Gemini pair their decisions with changed shell input.
 - OpenCode loads one managed TypeScript module for V1 `tool.execute.before` and V2 `execute.before` and calls `keel rewrite --stdin`.
 
-The [runner](./docs/compact-engine.md) starts the child once. Windows runs recognized npm, pnpm, yarn and npx shims via Node, falls back to `cmd.exe /d /s /c` for other `.cmd` and `.bat` files and manages filtered children in a Job Object. The default `compact` profile processes each eligible stream up to 8 MiB as a whole. Larger streams use `balanced` blocks. [`compact.toml`](./docs/compact-profiles.md) controls profiles, custom filters, budgets and the recovery footer. Project `.keel/compact.toml` overlays user settings.
+The [runner](./docs/compact-engine.md) starts the child once. Windows runs recognized npm, pnpm, yarn and npx shims via Node, falls back to `cmd.exe /d /s /c` for other `.cmd` and `.bat` files and manages filtered children in a Job Object. One policy handles each eligible stream up to 8 MiB as a whole and processes larger streams in bounded blocks.
 
-[Storage](./docs/compact-storage.md) defaults to a 256 MiB LRU limit across retained plaintext transcripts. Each expires after 24 hours. `keel output show <id> --full` resolves a unique lowercase hexadecimal prefix of at least eight characters within the project. The short stderr footer requires a saved transcript and truncation or command failure.
+[Storage](./docs/compact-storage.md) uses a per-user SQLite database. A transaction commits the checksummed ledger and zlib payloads together. Expiry and LRU eviction limit retained originals to 24 hours, 1,024 entries and 256 MiB before compression. The CLI resolves short IDs within the project and credits a recovery after flushing the output.
 
 ### Verification gates (`.keel/config.yaml`)
 

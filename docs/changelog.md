@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.1.0 - 2027-01-01
+
+- Compact uses one built-in policy. Remove old `compact.toml` files and Compact environment overrides from setup instructions. Use `keel run --full -- …` for uncaptured commands. Recovery is available through the CLI, and the standard MCP catalog contains 17 tools.
+- Recover eligible output from compressed SQLite records using the same short IDs. The first successful write migrates the previous ledger. Older clients cannot read the new cache. Automatic cleanup enforces 24 hours, 1,024 entries and a combined 256 MiB of original data.
+- Sorted ripgrep results, file lists and successful Cargo suites are shorter. Windows shell rewriting respects calculated properties and built-in file aliases. New filters cover Podman, OpenShift, Deno, Swift, PHPUnit and additional tools.
+
 ## 5.0.0 - 2026-12-31
 
 - **Compact now defaults to `compact`.** Whole-output filters summarize Git, search and file listings, multi-language builds, tests and lint, DevOps and CI output, and large JSON. A generic fallback folds noise and groups similar error signatures. Add custom filters in `compact.toml`. The 4.13 profiles `safe`, `balanced` and `aggressive` retain lossless, reversible abbreviations for search and Git records. Use `full` for passthrough.

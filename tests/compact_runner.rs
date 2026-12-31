@@ -145,7 +145,6 @@ fn client(dir: &Path) -> Command {
 fn wrapper(dir: &Path, cargo: &Path, mode: &str, flags: &[&str]) -> Command {
     let mut command = client(dir);
     command
-        .env("KEEL_COMPACT_PROFILE", "balanced")
         .env(CASE, mode)
         .arg("run")
         .args(flags)
@@ -237,7 +236,7 @@ fn machine_json_on_either_native_stream_bypasses_measurement() {
 }
 
 #[test]
-fn operations_run_once_preserve_evidence_and_only_retain_with_explicit_full_storage() {
+fn operations_run_once_and_retain_only_counts() {
     let temp = compact_temp::tempdir();
     let dir = temp.path();
     let repo = dir.join("repo");
@@ -251,7 +250,6 @@ fn operations_run_once_preserve_evidence_and_only_retain_with_explicit_full_stor
         fs::write(repo.join("out"), raw).unwrap();
         fs::write(repo.join("err"), "warning: check pod\n").unwrap();
         let mut command = client(dir);
-        command.env("KEEL_COMPACT_PROFILE", "balanced");
         if let Some(mode) = mode {
             command.env("KEEL_COMPACT_STORAGE", mode);
         }
@@ -287,7 +285,7 @@ fn operations_run_once_preserve_evidence_and_only_retain_with_explicit_full_stor
         table,
     );
     assert!(condensed.len() < table.len());
-    assert!(condensed.contains("api-1  1/1  Running"));
+    assert!(condensed.contains("api-1\t1/1\tRunning"));
     assert!(condensed.contains("api-2        0/1           CrashLoopBackOff"));
     let machine = "{\"items\":[\"api       pod\"]}\r\n";
     assert_eq!(run(&kubectl, &["get", "pods"], None, machine), machine);
@@ -296,17 +294,17 @@ fn operations_run_once_preserve_evidence_and_only_retain_with_explicit_full_stor
         table
     );
     let logs = (0..50)
-        .map(|second| format!("api | 2026-12-27T12:00:{second:02}Z INFO request completed\n"))
+        .map(|second| format!("2026-12-27T12:00:{second:02}Z INFO request completed\n"))
         .collect::<String>()
         + "api | ERROR database down\n";
     let args = ["logs", "--tail", "80", "api"];
     let condensed = run(&docker, &args, None, &logs);
-    assert!(condensed.contains("48 repeated lines omitted"));
+    assert!(condensed.contains("×50"));
     assert!(condensed.contains("12:00:00Z") && condensed.contains("12:00:49Z"));
     assert!(condensed.contains("ERROR database down"));
     assert_eq!(run(&docker, &args, Some("off"), &logs), condensed);
     assert_eq!(run(&docker, &args, Some("counts"), &logs), condensed);
-    assert_eq!(metadata(&["gain", "--project"])["totals"]["runs"], 3);
+    assert_eq!(metadata(&["gain", "--project"])["totals"]["runs"], 4);
     assert_eq!(metadata(&["output", "list"]), serde_json::json!([]));
     #[cfg(windows)]
     let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
@@ -330,15 +328,7 @@ fn operations_run_once_preserve_evidence_and_only_retain_with_explicit_full_stor
     assert!(report["gates"][0]["outputId"].is_null());
     assert_eq!(metadata(&["output", "list"]), serde_json::json!([]));
     assert_eq!(run(&docker, &args, Some("full"), &logs), condensed);
-    let saved = metadata(&["output", "list"]);
-    assert_eq!(saved.as_array().unwrap().len(), 1);
-    let original = metadata(&[
-        "output",
-        "show",
-        saved[0]["outputId"].as_str().unwrap(),
-        "--full",
-    ]);
-    assert_eq!(original["text"], logs + "warning: check pod\n");
+    assert_eq!(metadata(&["output", "list"]), serde_json::json!([]));
 }
 
 #[test]
@@ -546,9 +536,14 @@ fn cargo_test_streams_are_independent_even_on_cancel_and_failure() {
                 .output()
                 .unwrap();
             assert_eq!(result.status.code(), Some(43));
-            assert!(result.stdout.ends_with(tail.as_bytes()));
+            assert!(
+                result
+                    .stdout
+                    .ends_with(tail.replace("\r\n", "\n").as_bytes())
+            );
             let stderr = "stderr 尾部 🦀\n";
-            assert_eq!(result.stderr, stderr.as_bytes());
+            assert!(result.stderr.starts_with(stderr.as_bytes()));
+            assert!(result.stderr[stderr.len()..].starts_with(b"[keel: "));
             let original = format!("{header}{source}{stderr}");
             inputs += original.chars().count() as u64;
             outputs += (std::str::from_utf8(&result.stdout).unwrap().chars().count()
@@ -568,5 +563,18 @@ fn cargo_test_streams_are_independent_even_on_cancel_and_failure() {
     #[cfg(target_os = "macos")]
     let dir = dir.join("Library/Application Support");
     let bytes = fs::read(dir.join("keel-compact-v1/ledger")).unwrap();
-    assert!(!String::from_utf8_lossy(&bytes).contains("PrivacyProbe"));
+    assert!(bytes.starts_with(b"SQLite format 3\0"));
+    let db = rusqlite::Connection::open(dir.join("keel-compact-v1/ledger")).unwrap();
+    let snapshot: Vec<u8> = db
+        .query_row("SELECT snapshot FROM state", [], |row| row.get(0))
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&snapshot).contains("PrivacyProbe"));
+    let rows: i64 = db
+        .query_row(
+            "SELECT count(*) FROM outputs WHERE length(zlib) > 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 14);
 }

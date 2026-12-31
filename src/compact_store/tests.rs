@@ -1,6 +1,7 @@
 use super::*;
 use chrono::TimeDelta;
 use serde_json::{Value, json};
+use std::env;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -99,6 +100,23 @@ fn state() -> PathBuf {
     #[cfg(not(target_os = "macos"))]
     let base = home.join("state");
     base.join("keel-compact-v1")
+}
+
+fn peek(root: &Path, id: &str) -> Vec<u8> {
+    let (lock, ledger) = Ledger::open(root, false).unwrap();
+    let entry = ledger.entries.iter().find(|e| e.id == id).unwrap();
+    let mut bytes = Vec::new();
+    lock.unwrap()
+        .output(id, entry.payload.as_ref().unwrap().bytes)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    bytes
+}
+
+fn metadata_text(root: &Path) -> String {
+    let store = private::Locked::open(root, false).unwrap().unwrap();
+    String::from_utf8(store.read().unwrap().unwrap()).unwrap()
 }
 
 fn stats(root: &Path) -> Value {
@@ -357,11 +375,7 @@ fn recovery_counts_only_successful_distinct_reads() {
         assert_eq!(all["totals"]["runs"], 3);
         assert!(all.get("daily").is_none());
         assert!(!all.to_string().contains("private"));
-        assert!(
-            !fs::read_to_string(state().join("ledger"))
-                .unwrap()
-                .contains("private-command-label")
-        );
+        assert!(!metadata_text(root).contains("private-command-label"));
     });
 }
 
@@ -421,7 +435,7 @@ fn literal_text_and_terminal_safety() {
         let saved = show(root, &id, true, None).unwrap();
         assert!(!saved.partial && !saved.redacted);
         assert_eq!(saved.text(), tail);
-        let raw = fs::read_to_string(state().join("ledger")).unwrap();
+        let raw = metadata_text(root);
         assert!(!raw.contains("CANARY"));
         assert!(!raw.contains("omitted_tail"));
         assert!(!raw.contains("compact-test-repo"));
@@ -455,16 +469,18 @@ fn unsafe_reads_do_not_get_credit() {
         let id = record(root, "log", 10, 5, Some("valid text"), true)
             .unwrap()
             .unwrap();
-        let file = state().join(format!("output-{id}.txt"));
+        let file = state().join("ledger");
+        let bytes = fs::read(&file).unwrap();
         let external = root.join("linked");
         fs::hard_link(&file, &external).unwrap();
         assert!(show(root, &id, true, None).is_err());
-        assert!(list(root).unwrap().is_empty());
-        assert_eq!(fs::read(&external).unwrap(), b"valid text");
+        assert!(list(root).is_err());
+        assert_eq!(fs::read(&external).unwrap(), bytes);
         fs::remove_file(&external).unwrap();
-        fs::write(&file, b"other text").unwrap();
-        assert!(show(root, &id, true, None).is_err());
-        fs::write(&file, b"\x1b[2J").unwrap();
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.execute("UPDATE outputs SET zlib=zeroblob(length(zlib))", [])
+            .unwrap();
+        drop(db);
         assert!(show(root, &id, true, None).is_err());
         assert_eq!(stats(root)["totals"]["recoveredRuns"], 0);
     });
@@ -519,8 +535,14 @@ fn payload_expiry_and_revision_retention() {
         }
         ledger.save(&lock).unwrap();
         drop(lock);
-        let payload = state().join(format!("output-{id}.txt"));
-        assert!(payload.is_file());
+        let stored = || {
+            let db = rusqlite::Connection::open(state().join("ledger")).unwrap();
+            db.query_row("SELECT count(*) FROM outputs", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(stored(), 17);
         fs::write(state().join("unowned"), "untouched").unwrap();
         assert!(
             show(root, &id, true, None)
@@ -529,7 +551,7 @@ fn payload_expiry_and_revision_retention() {
                 .to_string()
                 .contains("expired")
         );
-        assert!(!payload.exists());
+        assert_eq!(stored(), 0);
         assert!(
             record(root, "log", 12, 6, Some("new evidence"), true)
                 .unwrap()
@@ -568,8 +590,11 @@ fn hardlinks_corruption_and_foreign_files_are_refused() {
                 assert_eq!(fs::read(&outside).unwrap(), bytes);
                 fs::remove_file(&outside).unwrap();
             }
-            let mut bytes = fs::read(&location).unwrap();
-            *bytes.last_mut().unwrap() ^= 1;
+            let db = rusqlite::Connection::open(&location).unwrap();
+            db.execute("UPDATE state SET snapshot = zeroblob(length(snapshot))", [])
+                .unwrap();
+            drop(db);
+            let bytes = fs::read(&location).unwrap();
             fs::write(&location, &bytes).unwrap();
             assert!(gain(root, false, true, false, false).is_err());
             assert!(record(root, "log", 3, 1, None, true).is_err());
@@ -646,37 +671,11 @@ fn concurrent_process_and_thread_updates() {
 }
 
 #[test]
-fn disabled_counts_only_and_unsafe_locations() {
-    isolated("disabled_counts_only_and_unsafe_locations", |root| {
-        if let Ok(case) = env::var("KEEL_LEDGER_MODE") {
-            let result = record(root, "log", 12, 6, Some("withheld"), true);
-            match case.as_str() {
-                "off" | "unknown" => {
-                    assert!(result.unwrap().is_none());
-                    assert!(gain(root, false, false, true, false).is_err());
-                }
-                "counts" => {
-                    assert!(result.unwrap().is_none());
-                    assert_eq!(stats(root)["totals"]["runs"], 1);
-                    assert!(
-                        !fs::read_to_string(state().join("ledger"))
-                            .unwrap()
-                            .contains("withheld")
-                    );
-                }
-                _ => assert!(result.is_err()),
-            }
+fn unsafe_locations_are_declined() {
+    isolated("unsafe_locations_are_declined", |root| {
+        if env::var_os("KEEL_LEDGER_MODE").is_some() {
+            assert!(record(root, "log", 12, 6, Some("withheld"), true).is_err());
             return;
-        }
-        for case in ["off", "unknown"] {
-            check_child(
-                child(root, "disabled_counts_only_and_unsafe_locations")
-                    .env("KEEL_LEDGER_MODE", case)
-                    .env("KEEL_COMPACT_STORAGE", case)
-                    .output()
-                    .unwrap(),
-            );
-            assert!(!state().exists());
         }
         #[cfg(not(target_os = "macos"))]
         for base in [
@@ -685,7 +684,7 @@ fn disabled_counts_only_and_unsafe_locations() {
             root.join("..").join("escape"),
         ] {
             check_child(
-                child(root, "disabled_counts_only_and_unsafe_locations")
+                child(root, "unsafe_locations_are_declined")
                     .env("KEEL_LEDGER_MODE", "unsafe")
                     .env("XDG_STATE_HOME", &base)
                     .env("LOCALAPPDATA", &base)
@@ -696,13 +695,6 @@ fn disabled_counts_only_and_unsafe_locations() {
         assert!(!root.join("relative").exists() && !root.join("subdir").exists());
         assert!(record(root.parent().unwrap(), "log", 1, 2, None, true).is_err());
         assert!(record(Path::new("."), "log", 1, 2, None, true).is_err());
-        check_child(
-            child(root, "disabled_counts_only_and_unsafe_locations")
-                .env("KEEL_LEDGER_MODE", "counts")
-                .env("KEEL_COMPACT_STORAGE", "counts")
-                .output()
-                .unwrap(),
-        );
     });
 }
 
@@ -747,7 +739,7 @@ fn aliases_are_refused_but_inherited_permissions_work() {
                 let reference = private.join("reference");
                 fs::write(&reference, "normal").unwrap();
                 let inherited = fs::metadata(reference).unwrap().mode();
-                for name in ["ledger".into(), "lock".into(), format!("output-{id}.txt")] {
+                for name in ["ledger", "lock"] {
                     assert_eq!(fs::metadata(private.join(name)).unwrap().mode(), inherited);
                 }
             }
@@ -949,10 +941,7 @@ fn dropped_response_restart_replay_and_inflight_updates() {
             .unwrap();
             let before = fs::read(state().join("ledger")).unwrap();
             assert!(!String::from_utf8_lossy(&before).contains("TOKEN=CANARY"));
-            assert_eq!(
-                fs::read(state().join(format!("output-{id}.txt"))).unwrap(),
-                b"safe!\nTOKEN=CANARY"
-            );
+            assert_eq!(peek(root, &id), b"safe!\nTOKEN=CANARY");
             assert_eq!(sync_result(root, true, true)["pendingBuckets"], 1);
             assert_eq!(fs::read(state().join("ledger")).unwrap(), before);
             assert_eq!(stats(root)["totals"]["runs"], 1);
@@ -1109,7 +1098,7 @@ fn unavailable_config_rotation_and_workspace_isolation() {
             assert_eq!(original["inputChars"], 10);
             assert_eq!(sync_result(&other, true, true)["pendingBuckets"], 1);
             assert_eq!(sync_result(root, true, true)["pendingBuckets"], 0);
-            let bytes = fs::read_to_string(state().join("ledger")).unwrap();
+            let bytes = metadata_text(root);
             assert!(
                 !bytes.contains(DEVICE)
                     && !bytes.contains("second-key")
@@ -1217,6 +1206,87 @@ fn reject_inherited_key_for_local_destination_and_tampered_counts() {
             drop(locked);
             assert_eq!(sync_result(root, true, true)["pendingInputChars"], 3);
             no_contact(&listener);
+        },
+    );
+}
+
+#[test]
+fn sqlite_migrates_checked_payloads_and_inline_entries_atomically() {
+    isolated(
+        "sqlite_migrates_checked_payloads_and_inline_entries_atomically",
+        |root| {
+            let project = Project::open(root).unwrap();
+            let now = Utc::now();
+            let mut ledger = Ledger::default();
+            let text = "queue processed\r\n".repeat(8000);
+            let id = private::opaque_id().unwrap();
+            let payload = ledger::Payload {
+                bytes: text.len() as u64,
+                sha256: crate::context_client::hash(text.as_bytes()),
+            };
+            for _ in 0..2 {
+                ledger
+                    .record(
+                        Run {
+                            workspace: &project.key,
+                            destination: None,
+                            family: "log",
+                            input_chars: 10,
+                            output_chars: 2,
+                            transcript: Some((private::opaque_id().unwrap(), payload.clone())),
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+            ledger.entries[0].id = id.clone();
+            let old = &mut ledger.entries[1];
+            let inline_id = old.id.clone();
+            old.payload = None;
+            old.text = "older evidence".to_owned();
+            old.partial = true;
+            old.redacted = true;
+            fs::create_dir_all(state()).unwrap();
+            fs::write(state().join("lock"), []).unwrap();
+            let path = state().join("ledger");
+            let original = ledger.encode().unwrap();
+            fs::write(&path, &original).unwrap();
+            let file = state().join(format!("output-{id}.txt"));
+            fs::write(&file, "x".repeat(text.len())).unwrap();
+            assert!(record(root, "log", 5, 2, Some("new"), true).is_err());
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(fs::metadata(&file).unwrap().len(), payload.bytes);
+            fs::write(&file, &text).unwrap();
+            assert_eq!(list(root).unwrap().len(), 2);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            record(root, "log", 5, 2, Some("new"), true)
+                .unwrap()
+                .unwrap();
+            assert!(!file.exists());
+            let db = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(
+                db.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM outputs", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                3
+            );
+            let size: i64 = db
+                .query_row("SELECT length(zlib) FROM outputs WHERE id=?1", [&id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(size < (text.len() / 10) as i64);
+            drop(db);
+            assert_eq!(show(root, &id[..8], true, None).unwrap().text(), text);
+            let recovered = show(root, &inline_id, true, None).unwrap();
+            assert!(recovered.partial && recovered.redacted);
+            assert_eq!(recovered.text(), "older evidence");
+            assert_eq!(stats(root)["totals"]["runs"], 3);
+            assert_eq!(stats(root)["totals"]["recoveredRuns"], 2);
         },
     );
 }

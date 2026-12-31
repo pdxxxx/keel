@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 mod git;
-mod rg;
+pub(super) mod rg;
 
 #[derive(Clone, Copy, Default)]
 pub(super) enum TerminalText {
@@ -237,6 +237,7 @@ impl Family {
                 Self::Pytest
             }
             "node" if first == Some("--test") => Self::NodeTest,
+            "rg" if args.iter().any(|arg| arg == "--files") => Self::Generic,
             "rg" => Self::Rg,
             _ => Self::Generic,
         };
@@ -267,7 +268,8 @@ impl Family {
         {
             return false;
         }
-        argv[1..].iter().all(|arg| {
+        let args = &argv[1..];
+        args.iter().enumerate().all(|(index, arg)| {
             let Some(arg) = arg.to_str() else {
                 return false;
             };
@@ -336,6 +338,14 @@ impl Family {
                     "-q" | "-v" | "-vv" | "-m" | "-k" | "-x" | "--" | "--disable-warnings"
                 ),
                 Self::NodeTest => arg == "--test",
+                Self::Rg if arg.starts_with("--sort") => {
+                    let next = args.get(index + 1).and_then(|s| s.to_str());
+                    let (flag, value) = arg
+                        .split_once('=')
+                        .unwrap_or((arg, next.unwrap_or_default()));
+                    matches!(Self::program(argv), Some(("rg", _)))
+                        && super::developer::rg_sort(flag, value)
+                }
                 Self::Rg => matches!(
                     arg,
                     "-n" | "-i"
@@ -565,7 +575,7 @@ fn progress(text: &str) -> bool {
         .is_some_and(|percent| percent.trim().parse::<u8>().is_ok_and(|value| value <= 100))
 }
 
-fn summarize_json(raw: &str) -> Option<String> {
+pub(super) fn summarize_json(raw: &str) -> Option<String> {
     let mut value = crate::hook::strict::decode(raw.as_bytes()).ok()?;
     let shape = match &value {
         Value::Object(entries) => format!("object, {} keys", entries.len()),
@@ -586,6 +596,9 @@ fn summarize_json(raw: &str) -> Option<String> {
         Value::Array(items) => omitted = sample(items),
         _ => unreachable!(),
     }
+    if omitted == 0 {
+        return None;
+    }
     Some(format!(
         "[json: {shape}; {omitted} array entries omitted]\n{value}\n"
     ))
@@ -601,11 +614,11 @@ fn json_signal(text: &str) -> bool {
             .any(|line| Family::Json.kind(line) != Kind::Ordinary)
 }
 
-fn protected_key(key: &str) -> bool {
+pub(super) fn protected_key(key: &str) -> bool {
     matches!(key, "diagnostics" | "locations" | "stack" | "context") || json_signal(key)
 }
 
-fn json_evidence(value: &Value) -> bool {
+pub(super) fn json_evidence(value: &Value) -> bool {
     match value {
         Value::String(text) => json_signal(text),
         Value::Array(items) => items.iter().any(json_evidence),

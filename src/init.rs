@@ -46,7 +46,7 @@ Start unfamiliar repositories with `keel_context`. Use `keel_code_search` first 
 
 Use the installed Compact hook for supported single commands. Never double-wrap, rewrite compound commands or change permissions. For a manual human view use `keel run --compact -- <command> [args...]`. Preserve exact, piped, interactive and machine-readable output. Recover originals with `keel output list` and `keel output show <id> --full`.
 
-Local plaintext transcripts can contain secrets. Use `KEEL_COMPACT_STORAGE=off` before sensitive work. Only aggregates are reported to configured trusted services; `KEEL_COMPACT_AUTO_SYNC=off` disables scheduling.
+Local compressed SQLite captures can contain secrets and expire after 24 hours. Use keel run --full -- for uncaptured execution. Trusted services receive only aggregate counters.
 <!-- KEEL:END -->"#;
 const INDEX: &str = include_str!("../.keel/rules/index.md");
 const SKILLS: &[(&str, &str)] = &[

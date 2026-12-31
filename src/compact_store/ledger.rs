@@ -12,20 +12,10 @@ use std::{
 const MAX_COUNT: u64 = 9_007_199_254_740_991;
 const VERSION: u8 = 5;
 const TTL: i64 = 24 * 60 * 60;
-const MIB: u64 = 1024 * 1024;
+pub(super) const CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_OUTPUTS: usize = 1024;
 const INVALID: &str = "Invalid or damaged Compact ledger";
 const FULL: &str = "Compact ledger capacity reached";
-
-pub(super) fn cache_budget(root: Option<&Path>) -> u64 {
-    std::env::var("KEEL_COMPACT_MAX_CACHE_MB")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .or_else(|| {
-            root.map(|root| crate::compact::config::CompactConfig::load(Some(root)).max_cache_mb)
-        })
-        .and_then(|mb| mb.checked_mul(MIB))
-        .unwrap_or(256 * MIB)
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,10 +173,10 @@ pub(super) struct Ledger {
     pub buckets: Vec<Bucket>,
     pub entries: Vec<Entry>,
     #[serde(skip)]
-    retired: Vec<(String, Payload)>,
-    // Snapshot the project's policy for this transaction, never persist it.
+    pub(super) retired: Vec<(String, Payload)>,
+    #[cfg(test)]
     #[serde(skip)]
-    budget: Option<u64>,
+    pub(super) budget: Option<u64>,
 }
 
 impl Ledger {
@@ -266,7 +256,7 @@ impl Ledger {
         Ok(ledger)
     }
 
-    fn encode(&self) -> Result<Vec<u8>> {
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let mut bytes = vec![VERSION; 65];
         serde_json::to_writer(&mut bytes, self)?;
@@ -277,29 +267,40 @@ impl Ledger {
 
     pub(super) fn open(root: &Path, create: bool) -> Result<(Option<private::Locked>, Self)> {
         let locked = private::Locked::open(root, create)?;
-        let mut ledger = if let Some(store) = &locked
+        let ledger = if let Some(store) = &locked
             && let Some(bytes) = store.read()?
         {
             Self::decode(&bytes)?
         } else {
             Self::default()
         };
-        ledger.budget = Some(cache_budget(Some(root)));
         Ok((locked, ledger))
     }
 
     pub(super) fn budget(&self) -> u64 {
-        self.budget.unwrap_or_else(|| cache_budget(None))
+        #[cfg(test)]
+        if let Some(limit) = self.budget {
+            return limit;
+        }
+        CACHE_BYTES
     }
 
     pub(super) fn save(&mut self, locked: &Option<private::Locked>) -> Result<()> {
+        self.save_output(locked, None)
+    }
+
+    pub(super) fn save_output(
+        &mut self,
+        locked: &Option<private::Locked>,
+        output: Option<(String, private::Stage)>,
+    ) -> Result<()> {
+        self.validate()?;
         self.limit_size();
-        let store = locked.as_ref().context(INVALID)?;
-        store.save(&self.encode()?)?;
-        for (id, payload) in self.retired.drain(..) {
-            let _ = store.discard(&id, &payload);
-        }
-        Ok(())
+        let retired = std::mem::take(&mut self.retired);
+        locked
+            .as_ref()
+            .context(INVALID)?
+            .save(self, output, retired)
     }
 
     pub(super) fn save_recovery(
@@ -308,11 +309,7 @@ impl Ledger {
         now: DateTime<Utc>,
     ) -> Result<()> {
         self.expire(now);
-        self.limit_size();
-        let store = locked.context(INVALID)?;
-        store.save(&self.encode()?)?;
-        store.cleanup_after_unlock(self.retired);
-        Ok(())
+        self.save(&locked)
     }
 
     // Entries are ordered least to most recently used. Keep the original capture
@@ -323,6 +320,7 @@ impl Ledger {
             .entries
             .iter()
             .rev()
+            .take(MAX_OUTPUTS)
             .take_while(|entry| {
                 if let Some(rest) = remaining.checked_sub(entry.bytes()) {
                     remaining = rest;
@@ -475,6 +473,19 @@ mod tests {
             redacted: false,
             recovered: false,
         });
+    }
+
+    #[test]
+    fn cap_keeps_the_most_recent_entries_and_all_counters() {
+        let mut ledger = Ledger::default();
+        let now = Utc::now();
+        for i in 0..MAX_OUTPUTS + 3 {
+            inline(&mut ledger, now, &i.to_string(), false);
+        }
+        ledger.limit_size();
+        assert_eq!(ledger.entries.len(), MAX_OUTPUTS);
+        assert_eq!(ledger.entries[0].text, "3");
+        assert_eq!(ledger.buckets[0].snapshot.runs, (MAX_OUTPUTS + 3) as u64);
     }
 
     #[test]

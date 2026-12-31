@@ -5,7 +5,7 @@ mod git;
 mod ops_generic;
 mod search_fs;
 
-use super::{Family, Profile, config::CompactConfig};
+use super::{Family, config::CompactConfig};
 use regex::Regex;
 use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
 
@@ -103,16 +103,7 @@ pub fn compress(
         applied: false,
     };
     let hint = command_hint.unwrap_or_default().trim();
-    if raw.is_empty()
-        || raw.contains('\0')
-        || config.effective_profile() == Profile::Full
-        || config.passthrough_commands.iter().any(|p| {
-            !p.is_empty()
-                && hint
-                    .strip_prefix(p)
-                    .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
-        })
-    {
+    if raw.is_empty() || raw.contains('\0') {
         return unchanged();
     }
 
@@ -124,8 +115,24 @@ pub fn compress(
     if clean.contains('\r') {
         clean = Cow::Owned(collapse_carriage_returns(&clean));
     }
-    let output = if let Some(custom) = ops_generic::custom(hint, &clean, config) {
-        custom
+    // Use the structured sampler for small JSON documents and reject ambiguous
+    // keys before generic line filtering could change a machine record.
+    let output = if family == Family::Json {
+        if clean.chars().nth(1500).is_none() {
+            let Some(display) = crate::compact::formats::summarize_json(&clean) else {
+                return unchanged();
+            };
+            Output {
+                lines: display.lines().map(String::from).collect(),
+                clipped: true,
+                ..Default::default()
+            }
+        } else {
+            let Some(output) = ops_generic::json(&clean, config) else {
+                return unchanged();
+            };
+            output
+        }
     } else {
         dispatch(family, hint, &clean, exit_code, config)
     };
@@ -134,6 +141,7 @@ pub fn compress(
         display.push('\n');
     }
     if display.is_empty()
+        || raw.contains("\r\n") && display == clean
         || display.len() >= raw.len()
         || display.chars().count() >= raw.chars().count()
     {
@@ -179,27 +187,36 @@ fn dispatch(
                     "show" | "diff" => return git::diff(text, c),
                     "log" => return git::log(text, c),
                     "grep" => return search_fs::search(text, c),
+                    "ls-files" | "ls-tree" => return search_fs::list(text, c),
                     "push" | "pull" | "fetch" | "commit" | "add" | "branch" | "stash"
                     | "worktree" => return git::action(text, code, c),
                     _ => break,
                 }
             }
         }
-        "rg" | "grep" | "egrep" | "fgrep" | "select-string" | "sls" => {
+        "rg" if args.contains(&"--files") => return search_fs::list(text, c),
+        "rg" | "grep" | "egrep" | "fgrep" | "select-string" | "sls" | "ast-grep" => {
             return search_fs::search(text, c);
         }
-        "ls" | "dir" | "get-childitem" | "gci" | "tree" | "find" | "fd" => {
+        "ls" | "dir" | "get-childitem" | "gci" | "tree" | "find" | "fd" | "fdfind" | "eza"
+        | "exa" => {
             return search_fs::list(text, c);
         }
-        "cat" | "head" | "tail" | "get-content" | "gc" => return search_fs::read(text, c),
-        "docker" | "kubectl" | "helm" | "journalctl" | "gh" | "glab" => {
+        "cat" | "bat" | "batcat" | "head" | "tail" | "get-content" | "gc" => {
+            return search_fs::read(text, c);
+        }
+        "docker" | "docker-compose" | "podman" | "oc" | "systemctl" | "kubectl" | "helm"
+        | "journalctl" | "gh" | "glab" => {
             return ops_generic::ops(program, &args, text, code, c);
         }
-        "cargo" | "rustc" | "rustfmt" | "npm" | "pnpm" | "yarn" | "bun" | "npx" | "vitest"
-        | "jest" | "mocha" | "playwright" | "tsc" | "eslint" | "biome" | "prettier" | "vite"
-        | "next" | "pytest" | "py.test" | "unittest" | "ruff" | "mypy" | "pip" | "pip3" | "uv"
-        | "go" | "dotnet" | "mvn" | "mvnw" | "gradle" | "gradlew" | "cmake" | "ninja" | "ctest"
-        | "make" | "g++" | "clang" | "gcc" => return build_test::build(text, code, c),
+        "rspec" | "phpunit" | "pest" | "deno" | "swift" | "sbt" | "mvnw" | "mvnd"
+        | "golangci-lint" | "rubocop" | "bunx" | "cargo" | "rustc" | "rustfmt" | "npm" | "pnpm"
+        | "yarn" | "bun" | "npx" | "vitest" | "jest" | "mocha" | "playwright" | "tsc"
+        | "eslint" | "biome" | "prettier" | "vite" | "next" | "pytest" | "py.test" | "unittest"
+        | "ruff" | "mypy" | "pip" | "pip3" | "uv" | "go" | "dotnet" | "mvn" | "gradle"
+        | "gradlew" | "cmake" | "ninja" | "ctest" | "make" | "g++" | "clang" | "gcc" => {
+            return build_test::build(family, text, code, c);
+        }
         "node" | "python" | "python3"
             if args.iter().any(|arg| {
                 matches!(
@@ -209,7 +226,7 @@ fn dispatch(
                     || arg.contains("jest")
             }) =>
         {
-            return build_test::build(text, code, c);
+            return build_test::build(family, text, code, c);
         }
         _ => {}
     }
@@ -223,7 +240,7 @@ fn dispatch(
         | Family::CargoBuild
         | Family::Pytest
         | Family::NodeTest
-        | Family::Developer => build_test::build(text, code, c),
+        | Family::Developer => build_test::build(family, text, code, c),
         Family::OpsTable => ops_generic::table(text, c),
         Family::OpsLog | Family::Generic | Family::Log | Family::Json => {
             ops_generic::generic(text, c)
@@ -425,8 +442,8 @@ mod tests {
     }
 
     #[test]
-    fn noop_passthrough_and_full_never_report_false_savings() {
-        let mut c = CompactConfig::default();
+    fn noop_never_reports_false_savings() {
+        let c = CompactConfig::default();
         for (family, raw) in [
             (Family::Generic, "abc\n"),
             (Family::GitStatus, " M file\n"),
@@ -443,12 +460,6 @@ mod tests {
                 }
             );
         }
-        let raw = "repeat me\n".repeat(200);
-        c.passthrough_commands.push("my tool".into());
-        assert!(!compress(Family::Log, Some("my tool run"), &raw, None, &c).applied);
-        assert!(compress(Family::Log, Some("my tools"), &raw, None, &c).applied);
-        c.profile = Some("full".into());
-        assert!(!compress(Family::Log, None, &raw, None, &c).applied);
     }
 
     #[test]
@@ -466,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn no_family_or_custom_budget_may_hide_critical_output() {
+    fn tight_budgets_keep_critical_output_visible() {
         let c = CompactConfig {
             max_line_chars: 5,
             max_diff_lines: 0,

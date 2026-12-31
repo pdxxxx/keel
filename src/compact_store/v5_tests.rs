@@ -1,38 +1,6 @@
 use super::*;
 
-#[test]
-fn budget_defaults_to_256_mib_and_accepts_zero() {
-    const TEST: &str = "compact_store::v5_tests::budget_defaults_to_256_mib_and_accepts_zero";
-    if env::var("KEEL_COMPACT_FIXTURE").as_deref() == Ok(TEST) {
-        let expected = env::var("KEEL_TEST_BYTES").unwrap().parse::<u64>().unwrap();
-        assert_eq!(ledger::cache_budget(None), expected);
-        return;
-    }
-    for (mb, expected) in [
-        (None, 256 * 1024 * 1024),
-        (Some("bad"), 256 * 1024 * 1024),
-        (Some("18446744073709551615"), 256 * 1024 * 1024),
-        (Some("0"), 0),
-        (Some("3"), 3 * 1024 * 1024),
-    ] {
-        let mut command = std::process::Command::new(env::current_exe().unwrap());
-        command.env_remove("KEEL_COMPACT_MAX_CACHE_MB");
-        if let Some(value) = mb {
-            command.env("KEEL_COMPACT_MAX_CACHE_MB", value);
-        }
-        let output = command
-            .args(["--exact", TEST, "--nocapture"])
-            .env("KEEL_COMPACT_FIXTURE", TEST)
-            .env("KEEL_TEST_BYTES", expected.to_string())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "budget {mb:?} {:?}",
-            output
-        );
-    }
-}
+use std::env;
 
 #[test]
 fn new_families_round_trip_through_the_existing_snapshot_contract() {
@@ -99,7 +67,6 @@ fn prefix_scope_and_cache_eviction() {
             .current_dir(&repo)
             .args(["--exact", TEST, "--nocapture"])
             .env("KEEL_COMPACT_FIXTURE", TEST)
-            .env("KEEL_COMPACT_MAX_CACHE_MB", "1")
             .env("KEEL_COMPACT_AUTO_SYNC", "off")
             .env("KEEL_COMPACT_STORAGE", "full")
             .env("HOME", &home)
@@ -138,9 +105,7 @@ fn prefix_scope_and_cache_eviction() {
     let b = add(&text).unwrap();
     assert_eq!(show(&root, &a[..8], true, None).unwrap().text(), text);
     assert_eq!(
-        OutputProject::open(&root)
-            .unwrap()
-            .show(&b[..12], None)
+        show(&root, &b[..12], false, None)
             .unwrap()
             .text()
             .chars()
@@ -148,13 +113,43 @@ fn prefix_scope_and_cache_eviction() {
         8192
     );
     assert_eq!(show(&root, &a, true, None).unwrap().text(), text);
+    let (lock, mut entries) = Ledger::open(&root, false).unwrap();
+    entries.budget = Some(1024 * 1024 - 1);
+    entries.save(&lock).unwrap();
+    drop(lock);
     let c = add("error: sample\n").unwrap();
     let selected = OutputProject::open(&root)
         .unwrap()
         .select(&c[..8], None, Some("sample"), false)
         .unwrap();
     assert!(selected.text().contains("sample"));
-    assert!(add(&text.repeat(3)).is_none());
+    let mut small = Ledger {
+        budget: Some(1),
+        ..Default::default()
+    };
+    assert!(
+        small
+            .record(
+                Run {
+                    workspace: &"a".repeat(64),
+                    destination: None,
+                    family: "log",
+                    input_chars: 2,
+                    output_chars: 1,
+                    transcript: Some((
+                        private::opaque_id().unwrap(),
+                        ledger::Payload {
+                            bytes: 2,
+                            sha256: "a".repeat(64)
+                        }
+                    ))
+                },
+                Utc::now()
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(record(&root, "go-test", 2, 1, None).unwrap().is_none());
     for bad in [&a[..7], &b, "ABCDEFFF", "00abcdeZ", &format!("{a}a")] {
         assert_eq!(
             show(&root, bad, true, None).err().unwrap().to_string(),
@@ -179,6 +174,9 @@ fn prefix_scope_and_cache_eviction() {
         collision.replace_range(8..9, "1");
     }
     let other = &mut ledger.entries[1];
+    ledger
+        .retired
+        .push((other.id.clone(), other.payload.take().unwrap()));
     other.id = collision.clone();
     other.payload = None;
     other.text = "legacy".into();

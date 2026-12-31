@@ -16,7 +16,7 @@
 
 `keel_verify` 支持 `plan: true` 预览，或 `task` 配合 `record: true` 留存结果。验证期间仍响应读取和 ping；另一次验证及写操作排队，客户端按 JSON-RPC ID 关联结果。`gates`、`paths` 和 `repos` 要传字符串数组，元素不能为空白；类型错误不会当成全选。
 
-[`outputMode`](../../compact-verify.md) 可选 `compact`、`full` 或 `failures-only`。省略时保留原有尾部输出，不写入 Compact。显式选择上述任一模式都可能在本地明文保存原始输出，包含其中的敏感信息。敏感操作前请在 MCP 服务进程环境中设置 `KEEL_COMPACT_STORAGE=counts` 或 `off`。仅成功缓存的检查项返回 `outputId`，在该检查所属仓库用 `keel output show <id>` 读取。MCP 仅运行已配置的检查命令，不提供任意命令执行工具。
+`keel_verify` 的 [`outputMode`](../../compact-verify.md) 控制检查报告的显示。已保存的输出会返回 `outputId`，可在对应仓库使用 CLI `keel output show <id> --full` 读取。
 
 工具的 JSON 文本正文继续返回 `root` 和 `rootFallback`；原数组仍在 `items` 中。外层 MCP 工具结果只在标准 `_meta` 对象里携带这些字段，例如 `"_meta": {"root": "/path/to/project", "rootFallback": false}`。根解析失败时，工具错误返回 `"_meta": {"root": null}`。取消验证请发送 `notifications/cancelled`，只终止该请求启动的检查进程树。
 

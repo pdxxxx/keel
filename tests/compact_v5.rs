@@ -74,7 +74,7 @@ fn rewrite_is_offline_and_works_outside_a_repository() {
     let temp = compact_temp::tempdir();
     let dir = temp.path().join("unmarked");
     fs::create_dir(&dir).unwrap();
-    assert_eq!(read(&dir, &["--version"]), b"keel 5.0.0\n");
+    assert_eq!(read(&dir, &["--version"]), b"keel 5.1.0\n");
     assert_eq!(
         read(&dir, &["rewrite", "cargo", "test", "--locked"]),
         b"keel run --compact -- cargo test --locked\n"
@@ -114,7 +114,10 @@ fn rewrite_is_offline_and_works_outside_a_repository() {
         "passthrough_commands=['cargo']",
     )
     .unwrap();
-    assert!(read(&dir, &["rewrite", "cargo", "test"]).is_empty());
+    assert_eq!(
+        read(&dir, &["rewrite", "cargo", "test"]),
+        b"keel run --compact -- cargo test\n"
+    );
 }
 
 fn footer(stderr: &[u8], prefix: &str, reason: &str) -> String {
@@ -139,16 +142,6 @@ fn compact_filters_both_pipes_after_exit_and_recovers_the_unmodified_transcript(
     fs::create_dir_all(dir.join(".git")).unwrap();
     fs::create_dir(dir.join(".keel")).unwrap();
     let config = dir.join(".keel/compact.toml");
-    fs::write(
-        &config,
-        r#"
-        [[custom_filters]]
-        name = "fixture"
-        match_command = 'push custom$'
-        strip_lines = ['^noise ']
-    "#,
-    )
-    .unwrap();
     let program = format!("./git{}", std::env::consts::EXE_SUFFIX);
     fs::write(dir.join("child.rs"),r#"
         use std::{env, fs, io::{self, Write}};
@@ -180,10 +173,10 @@ fn compact_filters_both_pipes_after_exit_and_recovers_the_unmodified_transcript(
         assert_eq!(result.status.code(), Some(code), "{result:?}");
         result
     };
-    let noise = "noise ordinary output 文\r\n".repeat(5000);
+    let noise = "Counting objects: 50% (10/20)\r\n".repeat(5000);
     let out = format!("{noise}EXECUTED fixture 🦀\n");
     let err = format!("{noise}warning: keep me\n");
-    let result = run("custom", 0, &out, &err);
+    let result = run("custom", 1, &out, &err);
     assert_eq!(result.stdout, "EXECUTED fixture 🦀\n".as_bytes());
     let id = footer(&result.stderr, "warning: keep me\n", "10000 lines omitted");
     let raw = format!("{out}{err}");
@@ -212,57 +205,39 @@ fn compact_filters_both_pipes_after_exit_and_recovers_the_unmodified_transcript(
     assert_eq!(success.stdout, b"unchanged\n");
     assert!(success.stderr.is_empty());
     fs::write(&config, "footer=false").unwrap();
-    assert!(run("origin", 9, "example\n", "").stderr.is_empty());
+    footer(
+        &run("origin", 9, "example\n", "").stderr,
+        "",
+        "command failed",
+    );
     assert_eq!(fs::read(dir.join("calls")).unwrap(), b"xxxxxx");
 }
 
 #[test]
-fn project_profile_and_cache_budget_apply_to_stdin_with_environment_precedence() {
+fn obsolete_configuration_cannot_change_the_builtin_policy() {
     let temp = compact_temp::tempdir();
     let dir = temp.path().join("repo");
     fs::create_dir_all(dir.join(".git")).unwrap();
     fs::create_dir(dir.join(".keel")).unwrap();
     let config = dir.join(".keel/compact.toml");
-    let filter = || {
-        let mut cmd = keel(&dir);
-        cmd.args(["compact", "--format", "log"]);
-        cmd
-    };
-    let input = "ordinary row\n".repeat(120);
-    for profile in ["safe", "balanced", "aggressive", "full"] {
-        fs::write(&config, format!("profile='{profile}'")).unwrap();
-        let result = feed(&mut filter(), input.as_bytes());
-        assert!(result.status.success() && result.stderr.is_empty());
-        let control = feed(
-            filter().env("KEEL_COMPACT_PROFILE", profile),
-            input.as_bytes(),
+    fs::write(&config, "profile='full'\nmax_cache_mb=0\nfooter=false\n").unwrap();
+    let raw = "ordinary line\n".repeat(200);
+    for value in ["safe", "balanced", "aggressive", "full", "invalid"] {
+        let result = feed(
+            keel(&dir)
+                .args(["compact", "--format", "log"])
+                .env("KEEL_COMPACT_PROFILE", value)
+                .env("KEEL_COMPACT_CONFIG", &config)
+                .env("KEEL_COMPACT_MAX_CACHE_MB", "0")
+                .env("KEEL_COMPACT_STORAGE", "off"),
+            raw.as_bytes(),
         );
-        assert_eq!(result.stdout, control.stdout);
-        if profile == "safe" {
-            assert!(
-                String::from_utf8(result.stdout)
-                    .unwrap()
-                    .contains("120 times total")
-            );
-        } else if profile == "full" {
-            assert_eq!(result.stdout, input.as_bytes());
-        }
+        assert!(result.status.success());
+        assert_eq!(result.stdout, "ordinary line ×200\n".as_bytes());
+        let id = footer(&result.stderr, "", "199 lines omitted");
+        assert_eq!(
+            read(&dir, &["output", "show", &id, "--full"]),
+            raw.as_bytes()
+        );
     }
-    fs::write(&config, "max_cache_mb=0\nmax_line_chars=20").unwrap();
-    let raw = "z".repeat(300);
-    let result = feed(&mut filter(), raw.as_bytes());
-    assert!(result.status.success() && result.stderr.is_empty());
-    assert_eq!(result.stdout.len(), 20);
-    assert_eq!(metadata(&dir, &["output", "list"]), json!([]));
-    let result = feed(
-        filter().env("KEEL_COMPACT_MAX_CACHE_MB", "1"),
-        raw.as_bytes(),
-    );
-    let id = footer(&result.stderr, "", "output truncated");
-    assert_eq!(read(&dir, &["output", "show", &id]), raw.as_bytes());
-    let result = feed(
-        filter().arg("--json").env("KEEL_COMPACT_MAX_CACHE_MB", "1"),
-        raw.as_bytes(),
-    );
-    assert!(result.status.success() && result.stderr.is_empty());
 }

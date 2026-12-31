@@ -225,9 +225,7 @@ pub(super) fn load_with_budget(root: &Path, budget_ms: Option<u64>) -> Result<Se
         explicitly_disabled: layer.enabled == Some(false),
         compact_auto_sync: layer.compact_auto_sync.unwrap_or(true)
             && config_source.url != Source::Local
-            && config_source.key != Source::Local
-            && env::var_os("KEEL_COMPACT_AUTO_SYNC")
-                .is_none_or(|value| matches!(value.to_str(), Some("1" | "on" | "true"))),
+            && config_source.key != Source::Local,
         url: url.trim_end_matches('/').to_owned(),
         key,
         sync_mem: layer.sync_mem.unwrap_or_default(),

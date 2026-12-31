@@ -192,13 +192,29 @@ fn stdin_recovery_preserves_literal_names_values_and_failed_harness_output() {
         .find(|file| file.file_name() == "ledger")
         .unwrap();
     let bytes = fs::read(ledger.path()).unwrap();
-    assert_eq!(bytes[0], 5);
-    let stored: Value = serde_json::from_slice(&bytes[65..]).unwrap();
+    assert!(bytes.starts_with(b"SQLite format 3\0"));
+    let db = rusqlite::Connection::open(ledger.path()).unwrap();
+    let snapshot: Vec<u8> = db
+        .query_row("SELECT snapshot FROM state", [], |row| row.get(0))
+        .unwrap();
+    let stored: Value = serde_json::from_slice(&snapshot[65..]).unwrap();
     let last = stored["entries"].as_array().unwrap().last().unwrap();
     assert!(last.get("text").is_none());
     assert_eq!(last["payload"]["bytes"], transcript.len());
     let payload = ledger.path().with_file_name(format!("output-{id}.txt"));
-    assert_eq!(fs::read(payload).unwrap(), transcript.as_bytes());
+    assert!(!payload.exists());
+    let blob: Vec<u8> = db
+        .query_row("SELECT zlib FROM outputs WHERE id=?1", [&id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let mut original = Vec::new();
+    std::io::copy(
+        &mut flate2::read::ZlibDecoder::new(&blob[..]),
+        &mut original,
+    )
+    .unwrap();
+    assert_eq!(original, transcript.as_bytes());
     assert_eq!(last["id"], id);
     assert_eq!(
         read(&["gain", "--project"])["totals"]["recoveredRuns"],
@@ -234,7 +250,6 @@ fn multi_megabyte_lines_and_json_survive_new_records_and_restart() {
         ),
     ] {
         let mut child = command(&home, &repo)
-            .env("KEEL_COMPACT_PROFILE", "balanced")
             .args(["compact", "--format", family])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -246,7 +261,11 @@ fn multi_megabyte_lines_and_json_survive_new_records_and_restart() {
             scope.spawn(move || pipe.write_all(bytes).unwrap());
             child.wait_with_output().unwrap()
         });
-        assert!(result.status.success() && result.stdout == input.as_bytes());
+        assert!(
+            result.status.success()
+                && !result.stdout.is_empty()
+                && result.stdout.len() <= input.len()
+        );
         let items = metadata(&["output", "list"]);
         assert_eq!(items[0]["partial"], false);
         saved.push((items[0]["outputId"].as_str().unwrap().to_owned(), input));
@@ -301,7 +320,12 @@ fn automatic_reports_only_registered_same_destination_without_waiting_for_http()
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if !automatic {
-            cmd.env("KEEL_COMPACT_AUTO_SYNC", "off");
+            fs::create_dir_all(roots[index].join(".keel")).unwrap();
+            fs::write(
+                roots[index].join(".keel/config.local.yaml"),
+                "context:\n  compactAutoSync: false\n",
+            )
+            .unwrap();
         }
         let mut child = cmd.spawn().unwrap();
         child
@@ -317,12 +341,9 @@ fn automatic_reports_only_registered_same_destination_without_waiting_for_http()
     for index in 1..roots.len() {
         run(index, false);
     }
-    fs::create_dir(roots[4].join(".keel")).unwrap();
-    fs::write(
-        roots[4].join(".keel/config.local.yaml"),
-        "context:\n  compactAutoSync: false\n",
-    )
-    .unwrap();
+    for root in &roots[1..4] {
+        fs::write(root.join(".keel/config.local.yaml"), "context: {}\n").unwrap();
+    }
     assert_eq!(
         server.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock

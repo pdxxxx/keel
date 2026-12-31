@@ -15,51 +15,19 @@ pub use reducer::{Outcome, Reducer, Summary, finish};
 pub use rewrite::{RewriteOutcome, rewrite_command};
 pub use runner::{Completion, filter, run};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Profile {
-    #[default]
-    Compact,
+// Internal block encoding choices. Only the adaptive strategy is used by the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profile {
     Safe,
     Balanced,
     Aggressive,
     Full,
 }
 
-impl std::str::FromStr for Profile {
-    type Err = ();
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "compact" => Ok(Self::Compact),
-            "safe" => Ok(Self::Safe),
-            "balanced" => Ok(Self::Balanced),
-            "aggressive" => Ok(Self::Aggressive),
-            "full" => Ok(Self::Full),
-            _ => Err(()),
-        }
-    }
-}
-
 impl Profile {
-    fn from_env() -> Option<Self> {
-        match std::env::var("KEEL_COMPACT_PROFILE").as_deref() {
-            Err(std::env::VarError::NotPresent) => None,
-            Ok(value) => Some(value.parse().unwrap_or(Self::Safe)),
-            Err(_) => Some(Self::Safe),
-        }
-    }
-
-    // Verification and oversized streams use the legacy block formatter.
-    fn streaming(self) -> Self {
-        if self == Self::Compact {
-            Self::Balanced
-        } else {
-            self
-        }
-    }
-
+    // Verification and oversized output use the bounded streaming reducer.
     fn current() -> Self {
-        Self::from_env().unwrap_or_default().streaming()
+        Self::Aggressive
     }
 }
 
@@ -68,9 +36,7 @@ impl Family {
         self,
         stream: crate::compact_store::Stream,
     ) -> crate::compact_store::Stream {
-        if matches!(self, Self::OpsTable | Self::OpsLog)
-            && std::env::var("KEEL_COMPACT_STORAGE").as_deref() != Ok("full")
-        {
+        if matches!(self, Self::OpsTable | Self::OpsLog) {
             return crate::compact_store::Stream::default();
         }
         stream

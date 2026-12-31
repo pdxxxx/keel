@@ -124,6 +124,17 @@ pub(super) fn status(text: &str, c: &CompactConfig) -> Output {
         };
         out.lines.insert(0, format!("branch: {name}{suffix}"));
     }
+    // A clean tree already has a complete one-line description. Avoid a
+    // recovery notice that would cost more than the omitted Git boilerplate.
+    if files.is_empty()
+        && out.lines.len() == 2
+        && out.lines[0].starts_with("branch: ")
+        && out.lines[1] == "nothing to commit, working tree clean"
+    {
+        out.lines.pop();
+        out.lines[0].push_str(" (clean)");
+        out.omitted = 0;
+    }
     for (kind, paths) in files {
         let take = if kind == "conflicts" {
             paths.len()
@@ -538,8 +549,8 @@ mod tests {
         let display = compress(Family::GitDiff, None, &large, None, &Default::default()).display;
         assert!(display.contains("=== src/lib.rs (+302 -0)"));
         assert!(display.contains("+EXECUTED hidden test\n+SKIP fixture"));
-        assert!(display.contains("(+183 more diff lines across 1 files)"));
-        assert_eq!(display.lines().count(), 122); // the two proofs are exempt
+        assert!(display.contains("(+223 more diff lines across 1 files)"));
+        assert_eq!(display.lines().count(), 82); // the two proofs are exempt
     }
 
     #[test]

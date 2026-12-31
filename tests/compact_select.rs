@@ -202,20 +202,10 @@ fn invalid_and_empty_selectors_cannot_earn_credit() {
     }
     project.check(&id, &["--match", "[X].*"], "");
     project.check(&id, &["--errors"], "");
-    for mode in ["counts", "off"] {
-        let result = project
-            .command()
-            .env("KEEL_COMPACT_STORAGE", mode)
-            .args(["output", "show", &id, "--match", "safe"])
-            .output()
-            .unwrap();
-        assert!(!result.status.success() && result.stdout.is_empty());
-    }
     assert_eq!(project.recovered(), 0);
     project.check(&id, &["--match", "[x].*"], "safe [x].*\n");
     let legacy = project
         .command()
-        .env("KEEL_COMPACT_STORAGE", "counts")
         .args(["output", "show", &id, "--full"])
         .output()
         .unwrap();

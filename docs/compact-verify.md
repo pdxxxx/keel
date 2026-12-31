@@ -65,11 +65,6 @@ flowchart LR
 - All three explicit modes measure once per started gate, including failures.
   Use `keel -C <gate-repo> output show <id> --full` for the saved transcript,
   not a replay. Recognized [operations and CI](./compact-hooks.md#operations-and-ci)
-  gates record only measurements unless `KEEL_COMPACT_STORAGE=full` is explicit.
-  For other gates the default [local cache](./compact-storage.md) stores
-  eligible gate output as plain text, including secrets, even if the display
-  omits that output. It is separate from task receipts. Set
-  `KEEL_COMPACT_STORAGE=counts` to exclude new transcripts or `off` to
-  disable storage. Neither setting hides the displayed gate output.
-  With trusted user credentials, [aggregate counts](./compact-storage.md#automatic-and-manual-sync)
-  are reported automatically. Set `KEEL_COMPACT_AUTO_SYNC=off` to disable scheduling.
+  gates record only measurements. Other eligible originals go into the
+  [local SQLite cache](./compact-storage.md) and may contain sensitive data.
+  Trusted services receive [aggregate counts](./compact-storage.md#automatic-and-manual-sync).
