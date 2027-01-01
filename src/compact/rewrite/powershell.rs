@@ -4,13 +4,18 @@ use super::{file, limit, number};
 /// Keel filter chosen by the recognizer. Use a steppable pipeline instead of
 /// collecting $input in an end block. Finish the native filter *after* observing
 /// the upstream exit code, even when no objects arrived. PS 5.1 defaults to ASCII.
+/// On Windows PowerShell 5.1, End starts the native process. Its stdin writer
+/// takes the preamble from Console.InputEncoding independently of $OutputEncoding.
 pub(super) fn filter(command: &str) -> String {
     format!(
         "& {{ begin {{ $OutputEncoding = [Text.UTF8Encoding]::new($false); \
          $p = {{ {command} }}.GetSteppablePipeline(); $p.Begin($true, $ExecutionContext) }} \
          process {{ $p.Process($_) }} \
          end {{ $c = $ExecutionContext.SessionState.PSVariable.GetValue('global:LASTEXITCODE'); \
-         try {{ $p.End() }} finally {{ $global:LASTEXITCODE = $c }} }} }}"
+         $bom = $PSVersionTable.PSVersion.Major -eq 5 -and \
+         [Console]::InputEncoding.CodePage -eq 65001 -and [Console]::InputEncoding.GetPreamble().Length; \
+         try {{ if ($bom) {{ $enc = [Console]::InputEncoding; [Console]::InputEncoding = $OutputEncoding }}; \
+         $p.End() }} finally {{ if ($bom) {{ [Console]::InputEncoding = $enc }}; $global:LASTEXITCODE = $c }} }} }}"
     )
 }
 

@@ -106,6 +106,8 @@ Keel can append a stdin filter to a recognized display pipeline. The shell runs 
 - Supported search and Git views can end with `head`, non-following `tail` or `cat`. In Windows shells, use `cat.exe` for the external program. Bare `cat` stays with PowerShell.
 - `git diff --numstat -- backend | Out-String` can fold repeated directory prefixes while keeping the two count columns. Bare `--numstat` and NUL-delimited output stay untouched.
 
+On Windows PowerShell 5.1, Keel prevents the shell from adding a UTF-8 BOM when it starts the final filter and restores the console input encoding afterward. Recovery starts with the text selected by the shell. Earlier native-to-native pipeline stages can lose non-ASCII characters under PowerShell 5.1's default ASCII encoding.
+
 Preview the proposal in PowerShell with the whole command in quotes.
 
 ```powershell

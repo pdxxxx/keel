@@ -390,6 +390,9 @@ fn native_child_reduction_preserves_exit_stderr_and_single_execution() {
 #[test]
 #[cfg(windows)]
 fn powershell_selects_before_compaction_and_keeps_native_failure() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
     let fixture = Fixture::new();
     let binary = native_tool(&fixture);
     let path = "src/nested/example/module.rs";
@@ -413,13 +416,23 @@ fn powershell_selects_before_compaction_and_keeps_native_failure() {
     ])
     .unwrap();
     let result = Command::new("powershell.exe")
+        // Reproduce UTF-8 Windows runners without changing the caller's console.
+        .creation_flags(CREATE_NO_WINDOW)
         .current_dir(&fixture.repo)
         .env_clear()
-        .envs(cli.get_envs().filter_map(|(key, value)| Some((key, value?))))
+        .envs(
+            cli.get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
         .env("PATH", path)
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!(
-            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{command}\nif ($?) {{ exit 0 }} else {{ exit $LASTEXITCODE }}"
+            "[Console]::InputEncoding = [Text.UTF8Encoding]::new($true)\n\
+             [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n\
+             {command}\n\
+             $succeeded = $?\n\
+             if ([Console]::InputEncoding.GetPreamble().Length -ne 3) {{ exit 44 }}\n\
+             if ($succeeded) {{ exit 0 }} else {{ exit $LASTEXITCODE }}"
         ))
         .stdin(Stdio::null())
         .output()
