@@ -88,8 +88,8 @@ impl Fixture {
     fn metadata(&self, arguments: &[&str]) -> Value {
         let output = self
             .command("full")
-            .args(arguments)
             .arg("--json")
+            .args(arguments)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -365,6 +365,83 @@ fn native_child_reduction_preserves_exit_stderr_and_single_execution() {
     nonexpanding("native-rg", &input, &output);
     ordered(&output, &[path, "L100: 17:hit 100", "(+26 more in file)"]);
     shrinks(&input, &output);
+
+    // The native runner must still filter context when the path and glob
+    // would not be valid operands in the offline shell recognizer.
+    let context = rg_context(path, 100);
+    let absolute = fixture.repo.to_str().unwrap();
+    let result = run_tool(
+        &fixture,
+        &binary,
+        &["-n", "-A37", "hit", absolute, "-g", "!**/*test.go"],
+        context.as_bytes(),
+        b"",
+    );
+    let display = String::from_utf8(result.stdout).unwrap();
+    shrinks(&context, &display);
+    ordered(
+        &display,
+        &[
+            "before 0", "hit 0", "after 0", "before 7", "hit 7", "after 7",
+        ],
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn powershell_selects_before_compaction_and_keeps_native_failure() {
+    let fixture = Fixture::new();
+    let binary = native_tool(&fixture);
+    let path = "src/nested/example/module.rs";
+    let line = |n| format!("{path}:{n}:    needle {n} 中文\r\n");
+    fs::write(fixture.repo.join("expected"), "-n\nneedle\nsrc").unwrap();
+    fs::write(
+        fixture.repo.join("stdout"),
+        (1..=30).map(line).collect::<String>(),
+    )
+    .unwrap();
+    fs::write(fixture.repo.join("stderr"), "").unwrap();
+
+    let input = "rg -n needle src | Select-Object -Skip 10 -Last 12";
+    let proposal = fixture.metadata(&["rewrite", input]);
+    let command = proposal["command"].as_str().unwrap();
+    assert!(command.starts_with(input));
+    let cli = fixture.command("full");
+    let path = std::env::join_paths([
+        binary.parent().unwrap(),
+        Path::new(env!("CARGO_BIN_EXE_keel")).parent().unwrap(),
+    ])
+    .unwrap();
+    let result = Command::new("powershell.exe")
+        .current_dir(&fixture.repo)
+        .env_clear()
+        .envs(cli.get_envs().filter_map(|(key, value)| Some((key, value?))))
+        .env("PATH", path)
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!(
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{command}\nif ($?) {{ exit 0 }} else {{ exit $LASTEXITCODE }}"
+        ))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(43), "{result:?}");
+    assert_eq!(fs::read(fixture.repo.join("calls")).unwrap(), b"x");
+    let saved = fixture.metadata(&["output", "list"]);
+    assert_eq!(saved.as_array().unwrap().len(), 1);
+    let original = fixture
+        .command("full")
+        .args([
+            "output",
+            "show",
+            saved[0]["outputId"].as_str().unwrap(),
+            "--full",
+        ])
+        .output()
+        .unwrap();
+    assert!(original.status.success());
+    let expected = (9..=20).map(line).collect::<String>();
+    assert_eq!(original.stdout, expected.as_bytes());
+    shrinks(&expected, std::str::from_utf8(&result.stdout).unwrap());
 }
 
 #[test]
@@ -379,6 +456,8 @@ fn machine_command_options_bypass_human_compaction_and_measurement() {
     let input = rg_context("synthetic long directory/bypass module.rs", 100);
     for (tool, arguments) in [
         (&binary, vec!["--json", "hit", "."]),
+        (&binary, vec!["-n", "-A37", "--json", "hit", "."]),
+        (&binary, vec!["--context=bad", "hit", "."]),
         (&binary, vec!["--null", "hit", "."]),
         (&git, vec!["status", "--porcelain=v1"]),
         (&git, vec!["status", "--porcelain=v2", "-z"]),

@@ -21,9 +21,12 @@ function rewrite(tool?: string, args?: Args) {
     })
     if (result.error || result.status !== 0) return
     const command = result.stdout.trimEnd()
-    if (command.length > 0 && command !== args.command && command.includes("keel run --compact -- ") && !/[\r\n\0]/.test(command)) {
-      args.command = command
-    }
+    if (!command || command === args.command || /[\r\n\0]/.test(command)) return
+    const original = args.command.trimEnd()
+    // PowerShell scopes the filter to preserve the native exit code and encoding.
+    const suffix = command.startsWith(original) ? command.slice(original.length).trimStart() : ""
+    const filtered = suffix.startsWith("|") && suffix.includes("keel compact --format ")
+    if (filtered || command.includes("keel run --compact -- ")) args.command = command
   } catch {
     // Missing CLI, timeout, unsupported response or immutable input. Leave the call alone.
   }
@@ -137,7 +140,9 @@ mod tests {
                 "execute.before",
                 "spawnSync(\"keel\", [\"rewrite\", \"--stdin\"]",
                 "timeout: 250",
-                r#"command.length > 0 && command !== args.command && command.includes("keel run --compact -- ") && !/[\r\n\0]/.test(command)"#,
+                r#"command.includes("keel run --compact -- ")"#,
+                r#"suffix.startsWith("|") && suffix.includes("keel compact --format ")"#,
+                r#"command === args.command || /[\r\n\0]/.test(command)"#,
             ] {
                 assert!(source.contains(symbol), "{symbol}");
             }

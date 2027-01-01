@@ -82,7 +82,7 @@ hooks:
 
 The emitter uses a nonempty `cwd` or the first nonempty `workspace_roots` entry from stdin before falling back to the working directory. Outside a Keel project it skips all task and Git work. Inside one, it lists the two newest open tasks with unresolved questions by descending ID, counts any additional tasks and shows up to five active invariant IDs matching changed files. A zero timeout disables Git. A timeout terminates the process group and drops only that signal. The host receives `{}` when there is no context. Reminder responses never contain an allow or deny decision.
 
-### Compact in Keel 5.1.0
+### Compact in Keel 5.2.0
 
 [`keel compact init`](./docs/compact-hooks.md) detects hosts in the user scope by default. `--local` selects all six repository targets unless `--host` limits the list. `keel hook install --host <host> --compact` defaults to the project. Neither command enables reminders implicitly. Explicit `--replace-rtk` on `compact init` backs up competing JSON registrations before writing. Foreign plugins remain untouched.
 
@@ -92,6 +92,9 @@ flowchart LR
     C[OpenCode V1 and V2 plugin] -->|keel rewrite --stdin| B
     B -->|Proposal or no change| D[Host]
     D -->|Runs wrapped command| E[keel run --compact]
+    D -->|Runs a display pipeline| I[keel compact reads the final text]
+    I --> G
+    I --> H
     E --> F[Independent stream filters]
     F --> G[Display and child status]
     F --> H[Optional local transcript and counters]
@@ -104,6 +107,8 @@ flowchart LR
 - OpenCode loads one managed TypeScript module for V1 `tool.execute.before` and V2 `execute.before` and calls `keel rewrite --stdin`.
 
 The [runner](./docs/compact-engine.md) starts the child once. Windows runs recognized npm, pnpm, yarn and npx shims via Node, falls back to `cmd.exe /d /s /c` for other `.cmd` and `.bat` files and manages filtered children in a Job Object. One policy handles each eligible stream up to 8 MiB as a whole and processes larger streams in bounded blocks.
+
+For [display pipelines](./docs/compact-hooks.md#display-pipelines), the original shell selects lines and renders objects before the stdin filter. The PowerShell stage scopes UTF-8 encoding locally and restores the native exit code. Process tables record aggregate counters only.
 
 [Storage](./docs/compact-storage.md) uses a per-user SQLite database. A transaction commits the checksummed ledger and zlib payloads together. Expiry and LRU eviction limit retained originals to 24 hours, 1,024 entries and 256 MiB before compression. The CLI resolves short IDs within the project and credits a recovery after flushing the output.
 

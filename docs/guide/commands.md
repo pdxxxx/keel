@@ -61,7 +61,7 @@ keel output show <id> --lines 1:20
 keel gain --project --daily --json
 ```
 
-[`run`](../compact-engine.md) runs once in the current directory and inherits redirected streams by default. Use `--compact` for captured human-readable text and `--full` for pipelines. Windows supports `.cmd` and `.bat`. `compact --format` reads stdin. `keel rewrite` previews a change offline. Compact selects built-in filters automatically. `output list` returns retained metadata as a path-free JSON array with `--json`, newest first. `output show <id> --full` reads the saved transcript using a unique prefix of at least 8 lowercase hex characters.
+[`run`](../compact-engine.md) runs once in the current directory and inherits redirected streams by default. Use `--compact` for captured human-readable text and `--full` for exact output. Windows supports `.cmd` and `.bat`. `compact --format` reads stdin. `keel rewrite` previews a change offline. For [display pipelines](../compact-hooks.md#display-pipelines), the hook filters the final text after the shell selects lines. `output list` returns retained metadata as a path-free JSON array with `--json`, newest first. `output show <id> --full` reads the saved transcript using a unique prefix of at least 8 lowercase hex characters.
 
 The [local SQLite cache](../compact-storage.md) stores eligible output in compressed form. It may contain sensitive data. Cleanup limits retention to 24 hours, 1,024 entries and 256 MiB of original data. Use `keel gain --sync` to send aggregate counters or add `--dry-run` to preview.
 

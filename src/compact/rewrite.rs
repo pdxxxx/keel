@@ -1,6 +1,8 @@
 //! Offline shell rewriting. Inspect cooked words, but insert only into the original
 //! string. In particular, never reproduce shell quoting from a parsed argv.
 
+mod display;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RewriteOutcome {
     Rewritten(String),
@@ -23,6 +25,7 @@ struct Segment {
     skip: bool,
     piped: bool,
     producer: bool,
+    end: usize,
 }
 
 enum Redirect {
@@ -51,6 +54,7 @@ impl Segment {
 struct Script {
     segments: Vec<Segment>,
     unsupported: bool,
+    redirected: bool,
 }
 
 fn lex(command: &str) -> Script {
@@ -137,6 +141,7 @@ fn lex(command: &str) -> Script {
         match ch {
             '#' if word.is_none() => while chars.next_if(|&(_, c)| c != '\n').is_some() {},
             '<' | '>' => {
+                script.redirected = true;
                 let fd = word
                     .as_ref()
                     .filter(|w| !w.text.is_empty() && w.text.bytes().all(|b| b.is_ascii_digit()));
@@ -189,9 +194,10 @@ fn lex(command: &str) -> Script {
                 if double {
                     chars.next();
                 }
-                let pipe = ch == '|' && !double;
                 script.unsupported |= (ch == '&' && !double) || part.words.is_empty();
+                let pipe = ch == '|' && !double;
                 part.producer = pipe;
+                part.end = i;
                 script.segments.push(std::mem::take(&mut part));
                 part.piped = pipe;
                 if ch == '\n' {
@@ -222,6 +228,7 @@ fn lex(command: &str) -> Script {
         }
     }
     part.push(&mut word);
+    part.end = command.len();
     script.unsupported |=
         quote.is_some() || (part.words.is_empty() && command.trim_end().ends_with(['|', '&']));
     script.segments.push(part);
@@ -548,38 +555,14 @@ fn shell_only(name: &str, program: &str) -> bool {
         })
 }
 
-fn data_consumer(name: &str) -> bool {
-    matches!(
-        name,
-        "cat"
-            | "jq"
-            | "awk"
-            | "sed"
-            | "cut"
-            | "sort"
-            | "uniq"
-            | "wc"
-            | "xargs"
-            | "tee"
-            | "clip"
-            | "pbcopy"
-            | "python"
-            | "python3"
-            | "node"
-            | "sh"
-            | "bash"
-            | "grep"
-            | "rg"
-            | "head"
-            | "tail"
-    )
-}
-
 fn inspect(command: &str, rules: &[Rule<'_>], extra: &[String], depth: u8) -> RewriteOutcome {
     use RewriteOutcome::*;
     let mut script = lex(command);
     let mut positions = Vec::new();
-    for segment in script.segments {
+    if rules.iter().any(|rule| rule.matches(command.trim())) {
+        return Denied;
+    }
+    for segment in &script.segments {
         let offset = segment
             .words
             .iter()
@@ -588,7 +571,15 @@ fn inspect(command: &str, rules: &[Rule<'_>], extra: &[String], depth: u8) -> Re
         let words: Vec<_> = segment.words.iter().map(|w| w.text.as_str()).collect();
         if !rules.is_empty() {
             let text = words.join(" ");
-            if !text.is_empty() && rules.iter().any(|rule| rule.matches(&text)) {
+            let raw = segment
+                .words
+                .first()
+                .and_then(|word| command.get(word.start..segment.end));
+            if !text.is_empty()
+                && rules.iter().any(|rule| {
+                    rule.matches(&text) || raw.is_some_and(|s| rule.matches(s.trim_end()))
+                })
+            {
                 return Denied;
             }
         }
@@ -675,15 +666,18 @@ fn inspect(command: &str, rules: &[Rule<'_>], extra: &[String], depth: u8) -> Re
                 return Denied;
             }
         }
+        // A pipeline is one unit. Even an unknown last command may consume or
+        // produce data for another command, so don't wrap any of its stages.
         if wrapped
             || segment.skip
             || segment.redirect.is_some()
             || segment.producer
-            || segment.piped && data_consumer(&name)
+            || segment.piped
             || shell_only(&name, &program.text)
             || interactive(&name, args)
             || streaming(&name, args)
             || machine_output(args)
+            || name == "git" && args.contains(&"--numstat")
             || extra.iter().any(|item| basename(item) == name)
         {
             continue;
@@ -698,8 +692,11 @@ fn inspect(command: &str, rules: &[Rule<'_>], extra: &[String], depth: u8) -> Re
         }
         positions.push(program.start);
     }
-    if script.unsupported || positions.is_empty() {
+    if script.unsupported {
         return Passthrough;
+    }
+    if positions.is_empty() {
+        return display::rewrite(command, &script, rules, extra);
     }
     let mut result = String::with_capacity(command.len() + WRAPPER.len() * positions.len());
     let mut copied = 0;
@@ -953,6 +950,214 @@ mod tests {
         assert_eq!(
             rewrite_command("tool a; tool2 x", &[], &extra),
             Rewritten(format!("tool a; {WRAPPER}tool2 x"))
+        );
+    }
+
+    #[test]
+    fn only_the_final_display_is_filtered_once() {
+        for (input, format, render) in [
+            (
+                "rg -n '^(fn |struct )' src -g '*.rs' | rg -i 'one|two' | Select-Object -First 6",
+                "rg",
+                false,
+            ),
+            (
+                "  rg -n -i 'fn (one|two)[(]|a\\s*=' src src -g '!**/*test.rs' | Select-Object -First 12 ",
+                "rg",
+                false,
+            ),
+            (
+                r#"rg -n -A37 "foo.*(one|two)" src/ws*go | Select-Object -Skip 10 -First 50"#,
+                "rg",
+                false,
+            ),
+            (
+                "rg -C 4 '^(one|two)$' 'dir with spaces' | select-object -last 8 | Out-String",
+                "rg",
+                false,
+            ),
+            (
+                "rg --files -g '*.rs' src | Select-Object -First 10",
+                "file-list",
+                false,
+            ),
+            (
+                "git ls-files --others --exclude-standard | Out-String -Stream",
+                "file-list",
+                false,
+            ),
+            (
+                "git diff --unified=2 --no-ext-diff -- 'a b' | Out-String",
+                "git-diff",
+                false,
+            ),
+            ("git diff --check | Out-String", "git-diff", false),
+            (
+                "git diff --numstat -- backend | Out-String",
+                "git-diff",
+                false,
+            ),
+            ("git diff --numstat | Out-String", "git-diff", false),
+            (
+                "Get-Content -LiteralPath 'C:\\a b\\文.rs' -Encoding UTF8",
+                "file-read",
+                false,
+            ),
+            (
+                "Get-Content -Encoding UTF8 ./one.rs | Select-Object -Skip 10 -First 50",
+                "file-read",
+                false,
+            ),
+            (
+                "Get-Process -Name go,compile,postgres -ErrorAction SilentlyContinue | Group-Object Name | Select-Object Name,Count",
+                "ops-table",
+                true,
+            ),
+            (
+                "Get-Process | Sort-Object CPU -Descending | Select-Object -First 8 | Format-Table Name, Id, CPU -AutoSize",
+                "ops-table",
+                true,
+            ),
+            (
+                "Get-Process | Format-Table | Out-String -Stream -Width 240",
+                "ops-table",
+                false,
+            ),
+            ("Get-Process", "ops-table", true),
+        ] {
+            let Rewritten(output) = rewrite_command(input, &[], &[]) else {
+                panic!("{input}")
+            };
+            let tail = output.strip_prefix(input).unwrap();
+            assert_eq!(tail.starts_with(" | Out-String -Stream"), render, "{input}");
+            assert!(
+                tail.contains(&format!("{{ keel compact --format {format} }}")),
+                "{input}"
+            );
+            assert_eq!(tail.matches("keel ").count(), 1);
+            assert!(!tail.contains("exit ") && !tail.contains("$input"));
+            check(&output, Passthrough);
+        }
+        for (input, format) in [
+            ("rg -n x src | head", "rg"),
+            ("git diff | tail", "git-diff"),
+            ("rg -n x src | head -n 3 | tail -2", "rg"),
+            ("git log --oneline | head.exe -n 5 | cat.exe", "git-log"),
+            ("git status --short | tail.exe -15", "git-status"),
+            (
+                "git ls-files --others --exclude-standard | head -n 3",
+                "file-list",
+            ),
+            ("cat.exe 'a b' | head -n 8", "file-read"),
+            ("tail -30 demo.txt | head -n 4", "file-read"),
+            #[cfg(not(windows))]
+            ("cat foo.rs | tail -n 10 | cat", "file-read"),
+        ] {
+            let output = format!("{input} | keel compact --format {format}");
+            check(input, Rewritten(output.clone()));
+            check(&output, Passthrough);
+        }
+    }
+
+    #[test]
+    fn ambiguous_pipeline_stages_and_non_display_consumers_are_untouched() {
+        for input in [
+            "unknown | head -n 10",
+            "rg x | head -n 2 | unknown",
+            "git log | grep x | head -n 2",
+            "rg -n x src | rg -i text",
+            "rg -n x src | rg -i text src | Select-Object -First 6",
+            "rg -n x src | rg -i text* | Select-Object -First 6",
+            "rg -n x src | rg -n y | Select-Object -First 6",
+            "rg -n x src | rg -o y | Select-Object -First 6",
+            "rg -n x src | rg -f path | Select-Object -First 6",
+            "rg -n x src | rg -i --json | Select-Object -First 6",
+            "rg -n x src | rg -i x | unknown | Select-Object -First 6",
+            "rg x | head -n 2 | jq .",
+            "rg x | cat.exe file",
+            "rg x | head file",
+            "git diff | tail file",
+            "rg x | head -n 10 more.txt",
+            "rg x | tail -f",
+            "tail -F log | head -n 3",
+            "git diff --numstat",
+            "git diff --numstat | head -n 1",
+            "git diff --numstat | Select-Object -First 1 | Out-String",
+            "git diff --numstat -z | Out-String",
+            "git diff --numstat | Out-String > stats",
+            "git diff --binary | Out-String",
+            "git diff --output=patch | Out-String",
+            "git ls-files --others -z | Out-String",
+            "git status --porcelain=v2 | Out-String",
+            "git log --format=%H | head -n 10",
+            "git log | tail -n +5",
+            "rg --pre tool x src | head -n 2",
+            "rg -n --json x src | Select-Object -First 12",
+            "rg -n --binary x src | Select-Object -First 12",
+            "rg -n x | Select-Object -First 0",
+            "rg -n x | Select-Object -First 999999999",
+            "rg -n x | Select-Object -ExpandProperty Path",
+            "rg -n x | Select-Object -First $count",
+            "rg -n x | Select-Object -First 12 # comment",
+            "rg -n x | Select-Object -First 12; echo end",
+            "cd src && rg x | head -n 3",
+            "rg $pattern src | Select-Object -First 12",
+            "rg \"a$env:VALUE\" src | Select-Object -First 12",
+            "rg 'x’ ; other; ‘' src | Select-Object -First 12",
+            "rg @args | Select-Object -First 12",
+            "rg x $(pwd) | head -n 2",
+            "rg x <file | head -n 3",
+            "rg x 2>&1 | Select-Object -First 2",
+            "rg x | Select-Object -First 2 2>$null",
+            "rg x | keel compact --format rg",
+            "keel run --compact -- rg x | head -n 2",
+            "rtk rg x | head -n 2",
+            "Get-Content env:PATH",
+            "Get-Content -LiteralPath data.json",
+            "Get-Content trace.log -Wait | Select-Object -Last 5",
+            "Get-Content -AsByteStream demo.txt",
+            "Get-Content -Raw demo.txt | Out-String",
+            "Get-Content demo.txt | ForEach-Object { $_ }",
+            "Get-Process | ConvertTo-Json",
+            "Get-Process | Select-Object @{n='Name';e={$_.Name}}",
+            "Get-Process | Format-Table | Select-Object -First 2",
+            "Get-Process | head -n 2",
+            #[cfg(windows)]
+            "git status | cat",
+            #[cfg(windows)]
+            "cat foo | head -n 2",
+        ] {
+            check(input, Passthrough);
+        }
+    }
+
+    #[test]
+    fn original_rendering_and_filter_denials_veto_the_whole_pipeline() {
+        let input = "Get-Process | Group-Object Name | Select-Object Name,Count";
+        for rule in [
+            "PowerShell(Get-Process:*)",
+            "Group-Object *",
+            "Select-Object Name,Count",
+            "*Group-Object*Select-Object*",
+            "PowerShell(Out-String -Stream)",
+            "keel:*",
+            "keel compact --format ops-table",
+            "*keel compact*",
+        ] {
+            assert_eq!(
+                rewrite_command(input, &[rule.into()], &[]),
+                Denied,
+                "{rule}"
+            );
+        }
+        for extra in ["keel.exe", "select-object", "out-string", "Get-Process"] {
+            assert_eq!(rewrite_command(input, &[], &[extra.into()]), Passthrough);
+        }
+        check("rg x | head -n 2; git reset --hard", Denied);
+        check("rg x | sudo tool | head -n 2", Denied);
+        assert_eq!(
+            rewrite_command("pytest; rg 'x' src | head", &["rg 'x'".into()], &[]),
+            Denied
         );
     }
 

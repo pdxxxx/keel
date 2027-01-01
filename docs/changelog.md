@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.2.0 - 2027-01-02
+
+- Compact now filters the final text of supported display pipelines. PowerShell applies `Select-Object` and `Out-String` first. Common `head`, `tail` and `cat` pipelines are supported too.
+- Read selected source lines with `Get-Content` and compact process tables with `Get-Process`. Keel preserves the native exit status on supported PowerShell pipelines. Process tables contribute aggregate counts only.
+- Keep ripgrep context with its matches and Git edits with their hunk locations. The `git diff --numstat | Out-String` view can fold repeated directory prefixes while preserving every count. Recover eligible text after selection with `keel output show <id> --full`.
+
 ## 5.1.0 - 2027-01-01
 
 - Compact uses one built-in policy. Remove old `compact.toml` files and Compact environment overrides from setup instructions. Use `keel run --full -- …` for uncaptured commands. Recovery is available through the CLI, and the standard MCP catalog contains 17 tools.

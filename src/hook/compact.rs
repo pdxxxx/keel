@@ -608,7 +608,9 @@ mod tests {
                 "rtk git status",
                 "git add -p",
                 "git status > out",
+                #[cfg(windows)]
                 "git status | cat",
+                "git status | cat log",
                 "git status && git reset --hard",
             ] {
                 assert!(

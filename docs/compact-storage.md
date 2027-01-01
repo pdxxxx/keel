@@ -51,8 +51,9 @@ to stderr; JSON provides `text`, `partial`, `redacted`, `preview` and
 `clipped` instead. Successful JSON responses also use Keel's local root
 envelope. Do not confuse it with the upload payload.
 
-Choose one of `--full`, `--lines`, `--file`, `--match` and `--errors`. The last three
-require default or full storage. After checking the entire capture, Keel
+Choose one of `--full`, `--lines`, `--file`, `--match` and `--errors`. For a
+[display pipeline](./compact-hooks.md#display-pipelines), these selectors apply
+to the text the shell sent to the filter. After checking the entire capture, Keel
 filters original records in order and preserves duplicates, line endings
 and the final newline state. A filter with zero matches succeeds with empty
 stdout or an empty JSON `text` string. It earns zero recovery credit.

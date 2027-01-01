@@ -1,5 +1,11 @@
 # 更新日志
 
+## 5.2.0 - 2027-01-02
+
+- Compact 支持在显示管道末尾压缩文本。PowerShell 先执行 `Select-Object` 和 `Out-String`，再由 Keel 压缩最终结果。也支持常用的 `head`、`tail` 和 `cat` 显示管道。
+- 新增 `Get-Content` 文件片段和 `Get-Process` 进程表格压缩。支持的 PowerShell 管道保留原生命令退出状态，进程表格只记录汇总计数。
+- 保留 ripgrep 匹配及关联上下文、Git 变更和差异块位置。`git diff --numstat | Out-String` 可折叠重复目录前缀，保留每行增删数。用 `keel output show <id> --full` 恢复符合条件的筛选后文本。
+
 ## 5.1.0 - 2027-01-01
 
 - Compact 统一采用内置高压缩策略，停用 `compact.toml`、压缩档位和压缩环境变量。用 `keel run --full -- …` 原样执行并跳过采集。原文通过 CLI 恢复，MCP 保留 17 个标准工具。

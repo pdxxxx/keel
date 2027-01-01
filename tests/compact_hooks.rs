@@ -254,6 +254,109 @@ fn powershell_payload(command: &str) -> Value {
 }
 
 #[test]
+fn display_pipeline_hooks_share_the_offline_proposal_and_never_execute_it() {
+    let fixture = Fixture::marked();
+    fixture.ok(INSTALL);
+    fixture.ok(CODEX_INSTALL);
+    let before = fixture.snapshot();
+    for (original, format) in [
+        (
+            r#"rg -n -i -A37 'fn .*[(]|a\s*=' src src -g '!**/*.go' | Select-Object -First 12"#,
+            "rg",
+        ),
+        (
+            "git diff --unified=2 --no-ext-diff -- 'work tree' | Out-String",
+            "git-diff",
+        ),
+        ("git diff --numstat -- backend | Out-String", "git-diff"),
+        (
+            "Get-Content -LiteralPath '文 path.txt' -Encoding UTF8 | Select-Object -Skip 10 -First 50",
+            "file-read",
+        ),
+        (
+            "Get-Process -Name go,compile,postgres -ErrorAction SilentlyContinue | Group-Object Name | Select-Object Name,Count",
+            "ops-table",
+        ),
+    ] {
+        let result = fixture.ok(&["rewrite", original]);
+        assert_eq!(result["outcome"], "rewritten");
+        let command = result["command"].as_str().unwrap();
+        let tail = command.strip_prefix(original).unwrap();
+        assert_eq!(
+            tail.starts_with(" | Out-String -Stream"),
+            format == "ops-table"
+        );
+        assert!(tail.contains(&format!("keel compact --format {format} ")));
+        let mut request = powershell_payload(original);
+        request["tool_input"]["description"] = json!("view");
+        assert_eq!(
+            fixture.dispatch(request),
+            allowed(json!({"command":command,"description":"view"}))
+        );
+        let mut request = fixture.codex_request(original);
+        request["tool_name"] = json!("exec_command");
+        request["tool_input"] = json!({"cmd":original,"yield_time_ms":1000});
+        assert_eq!(
+            fixture.codex(request),
+            allowed(json!({"cmd":command,"command":command,"yield_time_ms":1000}))
+        );
+        assert_eq!(fixture.dispatch(powershell_payload(command)), json!({}));
+    }
+    for command in [
+        "rg --json hit | Select-Object -First 12",
+        "rg -n hit | Select-Object -First 12 | Set-Content out",
+        "rg -n hit | Select-Object -First 12 | unknown",
+        "rg -n hit | Select-Object -First 12; git reset --hard",
+        "git diff --numstat -z | Out-String",
+        "Get-Content -LiteralPath data -Wait",
+        "Get-Process | Select-Object @{n='x';e={$_.Name}}",
+        "Get-Process | Format-Table > out",
+    ] {
+        assert_eq!(
+            fixture.dispatch(powershell_payload(command)),
+            json!({}),
+            "{command}"
+        );
+    }
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn deny_rules_cover_the_original_stages_and_inserted_commands_in_every_scope() {
+    let fixture = Fixture::marked();
+    fixture.ok(INSTALL);
+    fixture.ok(CODEX_INSTALL);
+    let command = "Get-Process | Group-Object Name | Select-Object Name,Count";
+    for (file, pattern) in [
+        (fixture.home.join(SETTINGS), "PowerShell(Get-Process:*)"),
+        (fixture.project.join(LOCAL), "PowerShell(Group-Object *)"),
+        (fixture.project.join(LOCAL), "PowerShell(Select-Object *)"),
+        (fixture.home.join(SETTINGS), "PowerShell(Out-String *)"),
+        (
+            fixture.project.join(LOCAL),
+            "PowerShell(keel compact --format ops-table)",
+        ),
+        (fixture.home.join(SETTINGS), "keel compact *"),
+    ] {
+        put(&file, json!({"permissions":{"deny":[pattern]}}).to_string());
+        assert_eq!(
+            fixture.dispatch(powershell_payload(command)),
+            json!({}),
+            "{pattern}"
+        );
+        put(&file, "{}");
+        assert_ne!(fixture.dispatch(powershell_payload(command)), json!({}));
+    }
+    let mut request = fixture.codex_request("git status | head -n 2");
+    request["tool_name"] = json!("exec_command");
+    put(
+        &fixture.home.join(CODEX),
+        json!({"permissions":{"deny":["exec_command(keel compact *)"]}}).to_string(),
+    );
+    assert_eq!(fixture.codex(request), json!({}));
+}
+
+#[test]
 fn desktop_code_shares_claude_hooks_and_only_upgrades_the_owned_entry() {
     let fixture = Fixture::marked();
     let reminder = fixture.ok(&["hook", "install", "--host", DESKTOP]);
@@ -499,6 +602,15 @@ fn shell_hooks_share_compound_rewrites_and_skip_unsafe_or_machine_input() {
         check(original, &format!("keel run --compact -- {original}"));
     }
     for (original, rewritten) in [
+        #[cfg(not(windows))]
+        (
+            "git status | cat",
+            "git status | cat | keel compact --format git-status",
+        ),
+        (
+            "git status | cat.exe",
+            "git status | cat.exe | keel compact --format git-status",
+        ),
         (" git status", " keel run --compact -- git status"),
         (
             "git status && whoami",
@@ -528,6 +640,7 @@ fn shell_hooks_share_compound_rewrites_and_skip_unsafe_or_machine_input() {
         "git status\n",
         "git status\r\nwhoami",
         "git status &",
+        #[cfg(windows)]
         "git status | cat",
         "git status > x",
         "git $(echo status)",

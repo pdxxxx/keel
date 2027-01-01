@@ -44,7 +44,7 @@ const GLOBAL: &str = r#"<!-- KEEL:START -->
 
 Start unfamiliar repositories with `keel_context`. Use `keel_code_search` first for intent or cross-file discovery when permitted. Provide the absolute repository root; exact symbols use `lexical: true, noSync: true` (still remote). Use valid hits while indexing; verify locally and supplement gaps. Match rules before edits and run `keel verify` before finishing.
 
-Use the installed Compact hook for supported single commands. Never double-wrap, rewrite compound commands or change permissions. For a manual human view use `keel run --compact -- <command> [args...]`. Preserve exact, piped, interactive and machine-readable output. Recover originals with `keel output list` and `keel output show <id> --full`.
+Use the installed Compact hook for supported commands and display pipelines. Leave pipeline stages, quoting and permissions to the host. Avoid double wrapping. For a manual human view use `keel run --compact -- <command> [args...]`. Preserve exact, interactive and machine-readable output. Recover originals with `keel output list` and `keel output show <id> --full`.
 
 Local compressed SQLite captures can contain secrets and expire after 24 hours. Use keel run --full -- for uncaptured execution. Trusted services receive only aggregate counters.
 <!-- KEEL:END -->"#;

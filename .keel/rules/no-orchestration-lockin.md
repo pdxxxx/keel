@@ -18,8 +18,10 @@ Keep prompt and session reminders read-only and fail open (exit 0).
 Require `keel compact init` or `keel hook install --host <host> --compact`.
 Reminders alone never opt in. Limit changes to shell input. Use the shared offline
 lexical engine (`keel rewrite` / `crate::compact::rewrite_command`) to insert
-`keel run --compact --` at eligible command positions. Apply blacklist exclusions
-and respect explicit host `permissions.deny`, including denials of the wrapper.
+`keel run --compact --` at eligible command positions. For a recognized display
+pipeline, keep the original stages in the host shell and filter only the final
+text with `keel compact --format`. Apply blacklist exclusions and respect explicit
+host `permissions.deny` for every stage, including the wrapper or added filter.
 A matching denial anywhere vetoes the whole proposal. Keep handlers read-only
 and fail open on uncertainty (JSON hooks return `{}` and exit 0). Never execute
 the proposed command in the hook.

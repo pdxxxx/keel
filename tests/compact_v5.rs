@@ -74,7 +74,10 @@ fn rewrite_is_offline_and_works_outside_a_repository() {
     let temp = compact_temp::tempdir();
     let dir = temp.path().join("unmarked");
     fs::create_dir(&dir).unwrap();
-    assert_eq!(read(&dir, &["--version"]), b"keel 5.1.0\n");
+    assert_eq!(
+        read(&dir, &["--version"]),
+        concat!("keel ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
     assert_eq!(
         read(&dir, &["rewrite", "cargo", "test", "--locked"]),
         b"keel run --compact -- cargo test --locked\n"

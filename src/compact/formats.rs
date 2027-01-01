@@ -137,6 +137,25 @@ pub(super) enum Kind {
     Ordinary,
 }
 
+// Native arguments can include absolute paths and regex punctuation outside
+// the shell recognizer's operand grammar. Still validate each display option.
+fn rg_display_flag(arg: &str, next: Option<&str>) -> bool {
+    let (flag, value) = arg
+        .split_once('=')
+        .unwrap_or((arg, next.unwrap_or_default()));
+    match flag {
+        "--sort" | "--sortr" => super::developer::rg_sort(flag, value),
+        "--glob" | "--iglob" => !value.is_empty(),
+        "-A" | "-B" | "-C" | "--after-context" | "--before-context" | "--context" => {
+            super::developer::count(value)
+        }
+        _ => ["-A", "-B", "-C"].iter().any(|prefix| {
+            arg.strip_prefix(prefix)
+                .is_some_and(super::developer::count)
+        }),
+    }
+}
+
 impl Family {
     pub fn id(self) -> &'static str {
         match self {
@@ -338,28 +357,23 @@ impl Family {
                     "-q" | "-v" | "-vv" | "-m" | "-k" | "-x" | "--" | "--disable-warnings"
                 ),
                 Self::NodeTest => arg == "--test",
-                Self::Rg if arg.starts_with("--sort") => {
-                    let next = args.get(index + 1).and_then(|s| s.to_str());
-                    let (flag, value) = arg
-                        .split_once('=')
-                        .unwrap_or((arg, next.unwrap_or_default()));
-                    matches!(Self::program(argv), Some(("rg", _)))
-                        && super::developer::rg_sort(flag, value)
+                Self::Rg => {
+                    matches!(
+                        arg,
+                        "-n" | "-i"
+                            | "-F"
+                            | "-g"
+                            | "-w"
+                            | "-l"
+                            | "--hidden"
+                            | "--line-number"
+                            | "--ignore-case"
+                            | "--fixed-strings"
+                            | "--no-pager"
+                            | "--"
+                    ) || matches!(Self::program(argv), Some(("rg", _)))
+                        && rg_display_flag(arg, args.get(index + 1).and_then(|s| s.to_str()))
                 }
-                Self::Rg => matches!(
-                    arg,
-                    "-n" | "-i"
-                        | "-F"
-                        | "-g"
-                        | "-w"
-                        | "-l"
-                        | "--hidden"
-                        | "--line-number"
-                        | "--ignore-case"
-                        | "--fixed-strings"
-                        | "--no-pager"
-                        | "--"
-                ),
                 _ => false,
             }
         }) || Self::validated(argv) == Some(self)

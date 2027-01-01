@@ -82,7 +82,7 @@ enum Action {
         #[arg(
             long,
             required = true,
-            help = "cargo-test, cargo-build, git-status, git-diff, git-log, pytest, node-test, rg, json, log or generic"
+            help = "cargo-test, cargo-build, git-status, git-diff, git-log, pytest, node-test, rg, file-read, file-list, ops-table, json, log or generic"
         )]
         format: Option<String>,
     },
@@ -1123,8 +1123,7 @@ pub(crate) fn run() -> Result<()> {
             format: Some(format),
             ..
         } => {
-            let family = crate::compact::Family::named(format);
-            cli.record_completion(compact::filter(family, capture_root)?, None);
+            cli.record_completion(compact::filter(format, capture_root)?, None);
             Ok(())
         }
         Action::Output(Output::List) => {

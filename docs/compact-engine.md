@@ -1,4 +1,4 @@
-# Keel Compact in 5.1.0
+# Keel Compact
 
 Use `run --compact` for a human view, `run --full` for exact streams and `compact --format` to read existing text. Use `rewrite` to inspect a proposed shell change offline. Neither the stdin filter nor the rewrite preview runs the supplied command.
 
@@ -22,6 +22,8 @@ flowchart TD
     B -->|No proposal| C[Original request stays with host]
     B -->|Eligible segments| D[Host receives rewritten input]
     D -->|Host runs wrapper| E[keel run]
+    D -->|Host runs display pipeline| K[keel compact reads selected text]
+    K --> L[Display selected text and record one completion]
     F[Manual argv] --> E
     E -->|Bypass| G[Inherit handles]
     E -->|Filter| H[Drain stdout and stderr independently]
@@ -53,11 +55,13 @@ Each eligible stream of up to **8 MiB** is buffered independently. Compact strip
 | Generic text | Repeated and blank line folding, line clipping and head/tail selection. Similar diagnostic signatures can share a `(+N similar)` count. |
 | Large JSON | Explicit `--format json` can sample nested arrays, limit fields and clip long strings while retaining recognized diagnostic entries. |
 
-Recognition is heuristic. Check execution evidence in the original when needed. Streams exceeding 8 MiB switch to bounded 256 KiB blocks. The streaming formatter can preserve oversized records verbatim.
+Recognition is heuristic. Check execution evidence in the original when needed. Streams exceeding 8 MiB switch to bounded 256 KiB blocks. The `file-read`, `file-list` and `ops-table` stdin formats forward oversized streams intact because their filters need the complete input.
 
 ### Stdin and machine data
 
-Use `keel compact --format <name>` with `cargo-test`, `cargo-build` (aliases `cargo-check` and `cargo-clippy`), `git-status`, `git-diff`, `git-log`, `pytest`, `node-test`, `rg`, `json` or `log`. Both `generic` and unknown stdin formats copy bytes unchanged without recording. The generic fallback for commands requires `run --compact`.
+Use `keel compact --format <name>` with `cargo-test`, `cargo-build` (aliases `cargo-check` and `cargo-clippy`), `git-status`, `git-diff`, `git-log`, `pytest`, `node-test`, `rg`, `file-read`, `file-list`, `ops-table`, `json` or `log`. Both `generic` and unknown stdin formats copy bytes unchanged without recording. The generic fallback for commands requires `run --compact`.
+
+The [display pipeline hook](./compact-hooks.md#display-pipelines) chooses a format from the original command. `file-read` handles selected lines, `file-list` groups paths and `ops-table` records counts only. The captured text starts at the filter's stdin, so a range in the filtered display refers to the selected text.
 
 An initial JSON object or recognized array prefix normally bypasses filtering and measurement. Use `--format json` to explicitly request a sampled human view. The sampler retains recognized diagnostics and source coordinates.
 

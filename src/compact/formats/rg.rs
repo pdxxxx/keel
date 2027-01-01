@@ -8,6 +8,94 @@ const MAX_INPUT_BYTES: usize = crate::compact::reducer::BLOCK_BYTES;
 const MAX_CONTEXT_CANDIDATES: usize = 8;
 const MARKER: &str = "[rg :N: -N- = same path]";
 
+#[derive(Clone, Copy)]
+pub(in crate::compact) struct Hit<'a> {
+    pub path: &'a str,
+    pub number: &'a str,
+    pub body: &'a str,
+    pub message: &'a str,
+}
+
+impl Hit<'_> {
+    /// A colon followed by digits in context code is not a hit. For a new
+    /// path containing "-N-" require a second hit under the same prefix.
+    pub fn confirmed(&self, adjacent: [Option<&str>; 2]) -> bool {
+        let ambiguous = self.path.split_inclusive('-').any(|part| {
+            part.strip_suffix('-')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
+        !ambiguous
+            || adjacent.into_iter().flatten().any(|line| {
+                line.strip_prefix(self.path)
+                    .and_then(|s| s.strip_prefix(':'))
+                    .and_then(|s| Numbered::parse(s, false))
+                    .is_some_and(|other| {
+                        other.suffix.starts_with(':') && other.number != self.number
+                    })
+            })
+    }
+}
+
+pub(in crate::compact) fn plain_hit(row: &str) -> Option<Hit<'_>> {
+    let path = if bare_hit(row) { "" } else { hit_path(row)? };
+    let location = &row[path.len()..];
+    let record = Numbered::parse(location, !path.is_empty())?;
+    Some(Hit {
+        path,
+        number: record.number,
+        body: &location[usize::from(!path.is_empty()) + record.number.len() + 1..],
+        message: record.text,
+    })
+}
+
+/// The pipeline may start inside a group, or contain only context. Preserve
+/// every location, delimiter and body, including repeated or very long lines.
+pub(in crate::compact) fn context_view(raw: &str) -> Option<String> {
+    if let Some(grouped) = group_with_profile(raw, Profile::Safe) {
+        return Some(grouped);
+    }
+    if !safe_text(raw) {
+        return None;
+    }
+    // For bare records use one consistent scale, so two-space and four-space
+    // indentation never collapse to the same nesting level. Leave tabs alone.
+    let mut unit = 4;
+    let mut context = false;
+    for row in raw.lines().filter(|row| !row.is_empty() && *row != "--") {
+        let record = Numbered::parse(row, false)?;
+        context |= record.suffix == "-";
+        let indent = record.text.len() - record.text.trim_start_matches(' ').len();
+        if !indent.is_multiple_of(unit) {
+            if !indent.is_multiple_of(2) {
+                return None;
+            }
+            unit = 2;
+        }
+    }
+    if !context {
+        return None;
+    }
+    let mut display = String::with_capacity(raw.len());
+    for row in raw.split_inclusive('\n') {
+        let Some(record) = Numbered::parse(row, false) else {
+            display.push_str(row);
+            continue;
+        };
+        if !can_share_path(record.text) {
+            display.push_str(row);
+            continue;
+        }
+        let body = record.text.trim_start_matches(' ');
+        let indent = record.text.len() - body.len();
+        display.push_str(record.number);
+        display.push_str(record.suffix);
+        display.push_str(&record.text[..indent / unit]);
+        display.push_str(body);
+        display.push_str(record.ending);
+    }
+    (display.len() < raw.len()).then_some(display)
+}
+
 #[cfg(test)]
 pub(super) fn group_matches(raw: &str) -> Option<String> {
     group_with_profile(raw, Profile::Balanced)
@@ -23,7 +111,14 @@ pub(super) fn group_with_profile(raw: &str, profile: Profile) -> Option<String> 
     {
         return None;
     }
-    let paths: HashSet<&str> = raw.split_inclusive('\n').filter_map(hit_path).collect();
+    let mut paths: HashSet<&str> = raw.split_inclusive('\n').filter_map(hit_path).collect();
+    if profile == Profile::Safe {
+        paths.extend(
+            raw.lines()
+                .zip(raw.lines().skip(1))
+                .filter_map(|(a, b)| adjacent_context_path(a, b)),
+        );
+    }
     if paths.is_empty() {
         if !matches!(profile, Profile::Balanced | Profile::Aggressive) || !raw.lines().any(bare_hit)
         {
@@ -446,27 +541,22 @@ fn safe_text(raw: &str) -> bool {
     true
 }
 
-fn hit_path(line: &str) -> Option<&str> {
-    let offset = if matches!(
+fn drive_offset(line: &str) -> usize {
+    if matches!(
         line.as_bytes(),
         [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
     ) {
         2
     } else {
         0
-    };
+    }
+}
+
+fn hit_path(line: &str) -> Option<&str> {
+    let offset = drive_offset(line);
     let location = line[offset..].find(':')? + offset;
     let path = &line[..location];
-    if path.len() <= offset
-        || path.trim() != path
-        || !path.contains(['/', '\\', '.'])
-        || path.contains(['{', '}', '[', ']', '"', '\n', '\r', '\t'])
-        || path.chars().all(|character| character == '.')
-        || path
-            .split(['/', '\\', '.'])
-            .next()
-            .is_some_and(|lead| lead.contains(' ') && Family::OpsTable.kind(lead) != Kind::Ordinary)
-    {
+    if !looks_like_path(path) {
         return None;
     }
     let suffix = &line[location + 1..];
@@ -475,6 +565,36 @@ fn hit_path(line: &str) -> Option<&str> {
         && suffix.as_bytes().get(number_end) == Some(&b':')
         && suffix[..number_end].parse::<u64>().is_ok())
     .then_some(path)
+}
+
+fn looks_like_path(path: &str) -> bool {
+    let rest = &path[drive_offset(path)..];
+    !rest.is_empty()
+        && path.trim() == path
+        && rest.contains(['/', '\\', '.'])
+        && !rest.contains([':', '{', '}', '[', ']', '"', '\n', '\r', '\t'])
+        && !rest.chars().all(|character| character == '.')
+        && !rest
+            .split(['/', '\\', '.'])
+            .next()
+            .is_some_and(|lead| lead.contains(' ') && Family::OpsTable.kind(lead) != Kind::Ordinary)
+}
+
+// A selection may have dropped the only matching row. Confirm the path
+// where adjacent context numbers change, ignoring e.g. "-2026-" in a name.
+fn adjacent_context_path<'a>(first: &'a str, second: &str) -> Option<&'a str> {
+    let shared = first
+        .bytes()
+        .zip(second.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let path = first
+        .get(..shared)?
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .strip_suffix('-')?;
+    let current = Numbered::parse(&first[path.len()..], true)?;
+    let next = Numbered::parse(&second[path.len()..], true)?;
+    (current.consecutive(next) && looks_like_path(path)).then_some(path)
 }
 
 enum Context<'input> {

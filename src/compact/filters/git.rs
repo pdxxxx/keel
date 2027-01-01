@@ -180,130 +180,384 @@ fn changed(row: &str) -> bool {
     row.starts_with(['+', '-'])
 }
 
-// Select whole files first, then edits, then their nearest context. This
-// prevents a large leading context block from consuming the edit budget.
-pub(super) fn diff(text: &str, c: &CompactConfig) -> Output {
+fn numstat_path(row: &str) -> Option<&str> {
+    let (added, rest) = row.split_once('\t')?;
+    let (removed, path) = rest.split_once('\t')?;
+    let count = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (!path.is_empty()
+        && !path.contains('\t')
+        && (count(added) && count(removed) || (added, removed) == ("-", "-")))
+        .then_some(path)
+}
+
+fn numstat_dir(row: &str) -> Option<&str> {
+    let path = numstat_path(row)?;
+    if row.starts_with('-')
+        || path.contains(['"', '\\'])
+        || path.contains(" => ")
+        || is_proof_or_critical(path)
+    {
+        return None;
+    }
+    Some(&path[..=path.rfind('/')?])
+}
+
+// Keep both numeric columns literal. Only factor a contiguous repeated
+// directory, with an explicit scope and an unshortened first example.
+fn numstat(rows: &[&str]) -> Output {
     let mut out = Output::default();
-    let rows: Vec<_> = text.lines().collect();
-    let mut starts: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(i, row)| row.starts_with("diff --git ").then_some(i))
-        .collect();
-    starts.push(rows.len());
-    if starts[0] > 0 {
-        let preamble = rows[..starts[0]].join("\n");
-        if preamble.starts_with("commit ") {
-            out = log(&preamble, c);
-        } else {
-            for row in &rows[..starts[0]] {
-                out.line(row, c.max_line_chars);
-            }
-        }
-    }
-    // A standalone stat or a show preamble can itself exceed the budget.
-    if out.lines.len() > c.max_diff_lines {
-        let limit = c.max_diff_lines.saturating_sub(1);
-        out.window(limit.saturating_sub(1), limit.min(1));
-    }
-    let mut budget = c.max_diff_lines.saturating_sub(out.lines.len());
-    if rows.len() > c.max_diff_lines {
-        budget = budget.saturating_sub(1); // reserve the omission summary
-    }
-    let mut files = Vec::new();
-    let mut edits = 0;
-    for pair in starts.windows(2) {
-        let block = &rows[pair[0]..pair[1]];
-        let path = block[0]
-            .rsplit_once(" b/")
-            .map(|(_, p)| p)
-            .unwrap_or(&block[0][11..]);
-        let body = &block[1..];
-        let pos = body
-            .iter()
-            .position(|r| r.starts_with("@@"))
-            .unwrap_or(body.len());
-        let (meta, hunks) = body.split_at(pos);
-        let added = hunks.iter().filter(|r| r.starts_with('+')).count();
-        let deleted = hunks.iter().filter(|r| r.starts_with('-')).count();
-        if generated(path).is_none() {
-            edits += added + deleted;
-        }
-        files.push((path, meta, hunks, added, deleted));
-    }
-    let headers = budget.min(files.len());
-    budget -= headers;
-    let mut context = budget.saturating_sub(edits);
-    let mut omitted = 0;
-    let mut affected = 0;
-    for (idx, (path, meta, hunks, added, deleted)) in files.into_iter().enumerate() {
-        let before = omitted;
-        let kind = generated(path);
-        if idx >= headers && !is_proof_or_critical(path) {
-            omitted += 1;
-        } else if let Some(label) = kind {
-            out.push(format!("{path}: {label} (+{added} -{deleted} omitted)"));
-        } else {
-            out.push(format!("=== {path} (+{added} -{deleted})"));
-        }
-        for &row in meta {
-            if is_proof_or_critical(row) {
-                out.push(row);
-            } else if kind.is_some()
-                || row.starts_with("index ")
-                || row.starts_with("--- ")
-                || row.starts_with("+++ ")
-            {
-                out.omitted += 1;
-            } else if idx < headers && context > 0 {
-                out.push(row);
-                context -= 1;
-            } else {
-                omitted += 1;
-            }
-        }
-        let mut i = 0;
-        while i < hunks.len() {
-            let row = hunks[i];
-            if is_proof_or_critical(row) {
-                out.push(row);
-            } else if kind.is_some() {
-                out.omitted += 1;
-            } else if changed(row) {
-                if budget > 0 {
-                    out.line(row, c.max_line_chars);
-                    budget -= 1;
-                } else {
-                    omitted += 1;
-                }
-            } else if row.starts_with(' ') {
-                let start = i;
-                while i < hunks.len() && hunks[i].starts_with(' ') {
-                    i += 1;
-                }
-                let after_edit = start > 0 && changed(hunks[start - 1]);
-                let before_edit = i < hunks.len() && changed(hunks[i]);
-                for (j, &line) in hunks[start..i].iter().enumerate() {
-                    if is_proof_or_critical(line) {
-                        out.push(line);
-                    } else if context > 0
-                        && (after_edit && j < c.max_diff_context
-                            || before_edit && i - start - j <= c.max_diff_context)
-                    {
-                        out.line(line, c.max_line_chars);
-                        context -= 1;
-                    } else {
-                        omitted += 1;
-                    }
+    for group in rows.chunk_by(|a, b| numstat_dir(a) == numstat_dir(b)) {
+        let count = group.len() - 1;
+        if count >= 2
+            && let Some(dir) = numstat_dir(group[0])
+        {
+            let marker = format!("[paths: prepend \"{dir}\" to next {count} suffixes]");
+            if marker.chars().count() + 1 < dir.chars().count() * count {
+                out.push(group[0]);
+                out.push(marker);
+                for row in &group[1..] {
+                    let (columns, path) = row.rsplit_once('\t').unwrap();
+                    out.push(format!("{columns}\t{}", &path[dir.len()..]));
                 }
                 continue;
+            }
+        }
+        out.lines.extend(group.iter().map(|&row| row.to_owned()));
+    }
+    out
+}
+
+// A pipe supplies no argv. The patch window must never clip a statistic,
+// a --check location or the offending source line (including its whitespace).
+fn preamble(rows: &[&str], c: &CompactConfig) -> Output {
+    let mut out = Output::default();
+    let Some(start) = rows.iter().position(|row| !row.is_empty()) else {
+        out.lines.resize(rows.len(), String::new());
+        return out;
+    };
+    let end = rows.iter().rposition(|row| !row.is_empty()).unwrap() + 1;
+    let body = &rows[start..end];
+    if let Some(hash) = body[0].strip_prefix("commit ")
+        && (7..=64).contains(&hash.len())
+        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && body
+            .get(1)
+            .is_some_and(|r| r.starts_with("Author: ") || r.starts_with("Merge: "))
+        && !body
+            .iter()
+            .any(|row| row.contains(" | ") || numstat_path(row).is_some())
+    {
+        out = log(&body.join("\n"), c);
+        if out.lines.len() > c.max_diff_lines {
+            let limit = c.max_diff_lines.saturating_sub(1);
+            out.window(limit.saturating_sub(1), limit.min(1));
+        }
+        return out;
+    }
+
+    // Share the existing, totals-checked Git formatter for complete stats.
+    if body.iter().any(|row| row.contains(" | "))
+        && let Some(stat) =
+            super::Family::GitDiff.structured(&body.join("\n"), crate::compact::Profile::current())
+    {
+        out.lines.resize(start, String::new());
+        out.lines.extend(stat.lines().map(str::to_owned));
+        out.lines
+            .resize(out.lines.len() + rows.len() - end, String::new());
+        return out;
+    }
+
+    if body.iter().any(|row| row.contains('\t'))
+        && body
+            .iter()
+            .all(|row| numstat_path(row).is_some() || is_proof_or_critical(row))
+    {
+        return numstat(rows);
+    }
+    out.lines.extend(rows.iter().map(|&row| row.to_owned()));
+    out
+}
+
+// Git does not necessarily quote spaces. Splitting at the last " b/" can
+// turn "folder b/file" into "file". Only abbreviate an identical pair.
+fn same_path(header: &str) -> Option<&str> {
+    let pair = header.strip_prefix("diff --git a/")?;
+    let (old, new) = pair.split_at_checked(pair.len().checked_sub(3)? / 2)?;
+    (!old.is_empty() && new.strip_prefix(" b/") == Some(old)).then_some(old)
+}
+
+fn hunk(row: &str) -> bool {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^@@ -[0-9]+(?:,[0-9]+)? \+[0-9]+(?:,[0-9]+)? @@(?: |$)").unwrap()
+    });
+    row.starts_with("@@ ") && HEADER.is_match(row)
+}
+
+// Select-Object -First can stop before either side of the last hunk ends.
+// Qualify the visible counts instead of claiming a complete file total.
+fn partial_hunk(hunks: &[&str]) -> bool {
+    let Some(i) = hunks.iter().rposition(|row| hunk(row)) else {
+        return false;
+    };
+    let mut ranges = hunks[i].split_ascii_whitespace().skip(1);
+    let body = &hunks[i + 1..];
+    ['-', '+'].into_iter().any(|sign| {
+        let range = ranges.next().unwrap();
+        let expected = range.split_once(',').map_or("1", |(_, n)| n);
+        expected.parse::<usize>().ok()
+            != Some(
+                body.iter()
+                    .filter(|line| line.starts_with([' ', sign]))
+                    .count(),
+            )
+    })
+}
+
+fn metadata(row: &str) -> bool {
+    ["rename ", "copy ", "Binary files ", "GIT binary patch"]
+        .iter()
+        .any(|prefix| row.starts_with(prefix))
+}
+
+// Preserve the differing portion when a replacement has a very long
+// identical prefix. A head-only clip would render both sides alike.
+fn edit(out: &mut Output, body: &[&str], i: usize, width: usize) {
+    let row = body[i];
+    let pair = if row.starts_with('-') {
+        body.get(i + 1).and_then(|next| next.strip_prefix('+'))
+    } else {
+        i.checked_sub(1).and_then(|j| body[j].strip_prefix('-'))
+    };
+    if row.chars().nth(width).is_some()
+        && let Some(other) = pair
+    {
+        let shared = row[1..]
+            .chars()
+            .zip(other.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if shared > width / 2 {
+            let suffix = row[1..]
+                .chars()
+                .skip(shared - width / 4)
+                .collect::<String>();
+            out.clipped = true;
+            out.line(&format!("{}...{suffix}", &row[..1]), width);
+            return;
+        }
+    }
+    out.line(row, width);
+}
+
+// Return the number of edit slots used and the number of suppressed source lines.
+fn render_edits(
+    out: &mut Output,
+    body: &[&str],
+    limit: usize,
+    context: &mut usize,
+    c: &CompactConfig,
+) -> (usize, usize) {
+    let mut omitted = 0;
+    let mut slots = limit;
+    let mut reserve = if slots < body.len() {
+        body.iter()
+            .filter(|r| r.starts_with('+') && !is_proof_or_critical(r))
+            .take(slots.div_ceil(2))
+            .count()
+    } else {
+        0
+    };
+    let context_only = !body.iter().any(|line| changed(line));
+    for (i, &row) in body.iter().enumerate() {
+        if is_proof_or_critical(row) {
+            out.push(row);
+        } else if changed(row) {
+            if row.starts_with('+') {
+                reserve = reserve.saturating_sub(1);
+            }
+            if slots > reserve {
+                edit(out, body, i, c.max_line_chars);
+                slots -= 1;
+            } else {
+                omitted += 1;
+            }
+        } else if row.starts_with("\\ ") {
+            out.push(row);
+        } else if *context > 0
+            && (!row.starts_with(' ')
+                || context_only && i < c.max_diff_context
+                || body[i.saturating_sub(c.max_diff_context)..i]
+                    .iter()
+                    .any(|r| changed(r))
+                || body[i + 1..]
+                    .iter()
+                    .take(c.max_diff_context)
+                    .any(|r| changed(r)))
+        {
+            out.line(row, c.max_line_chars);
+            *context -= 1;
+        } else {
+            omitted += 1;
+        }
+    }
+    (limit - slots, omitted)
+}
+
+// Select whole files first, then located edits, then their nearest context.
+// A partial first hunk has no inferred filename or file-wide statistics.
+pub(super) fn diff(text: &str, c: &CompactConfig) -> Output {
+    let rows: Vec<_> = text.lines().collect();
+    let mut files = Vec::new();
+    let mut out = Output::default();
+    let mut edits = 0;
+    let mut locations = 0;
+    let mut headers = 0;
+    let mut metadata_lines = 0;
+    for block in rows.chunk_by(|_, next| !next.starts_with("diff --git ")) {
+        let (header, body) = if block[0].starts_with("diff --git ") {
+            headers += 1;
+            (Some(block[0]), &block[1..])
+        } else {
+            (None, block)
+        };
+        let pos = body.iter().position(|r| hunk(r)).unwrap_or(body.len());
+        let (mut meta, hunks) = body.split_at(pos);
+        if header.is_none() {
+            out = preamble(meta, c);
+            if hunks.is_empty() {
+                continue;
+            }
+            meta = &[];
+        }
+        metadata_lines += meta.iter().filter(|row| metadata(row)).count();
+        let path = header.and_then(same_path);
+        let kind = path.and_then(generated);
+        let count = |sign: char| {
+            hunks
+                .iter()
+                .filter(|r| r.starts_with(sign) && (kind.is_none() || !is_proof_or_critical(r)))
+                .count()
+        };
+        let (added, deleted) = (count('+'), count('-'));
+        let kind = kind.filter(|_| added + deleted > 0);
+        if kind.is_none() {
+            edits += added + deleted;
+            locations += hunks.iter().filter(|r| hunk(r)).count();
+        }
+        files.push((header, path, meta, hunks, kind, added, deleted));
+    }
+    let mut budget = c
+        .max_diff_lines
+        .saturating_sub(out.lines.len() + metadata_lines);
+    if rows.len() > c.max_diff_lines {
+        budget = budget.saturating_sub(1);
+    }
+    headers = budget.min(headers);
+    budget -= headers;
+    let mut context = budget.saturating_sub(edits + locations);
+    let crowded = edits > budget;
+    let desired_edits = if crowded {
+        edits.min(2 * locations)
+    } else {
+        edits
+    };
+    let mut merge_locations = (locations + desired_edits).saturating_sub(budget);
+    let mut omitted = 0;
+    let mut affected = 0;
+    for (header, path, meta, hunks, kind, added, deleted) in files {
+        let before = omitted;
+        let mut inline = false;
+        if let Some(header) = header {
+            if headers == 0
+                && !is_proof_or_critical(header)
+                && !meta.iter().any(|r| metadata(r) || is_proof_or_critical(r))
+                && !hunks.iter().any(|r| is_proof_or_critical(r))
+            {
+                omitted += 1 + meta.len() + hunks.len();
+                affected += 1;
+                continue;
+            }
+            headers = headers.saturating_sub(1);
+            if let (Some(label), Some(path)) = (kind, path) {
+                out.push(format!("{path}: {label} (+{added} -{deleted} omitted)"));
+            } else if let Some(path) = path
+                && added + deleted > 0
+            {
+                let mut title = format!("=== {path} (+{added} -{deleted})");
+                if partial_hunk(hunks) {
+                    title.push_str(" [partial]");
+                }
+                // A very tight budget can still fit a complete edit pair.
+                if merge_locations > 0 {
+                    title.push(' ');
+                    title.push_str(hunks[0]);
+                    inline = true;
+                    merge_locations -= 1;
+                }
+                out.push(title);
+            } else {
+                out.push(header);
+            }
+        }
+        for &row in meta {
+            if metadata(row) || is_proof_or_critical(row) {
+                out.push(row);
+            } else if !hunks.is_empty()
+                && (row.starts_with("index ")
+                    || path.is_some_and(|p| {
+                        let row = row.trim_end_matches('\t');
+                        row.strip_prefix("--- a/") == Some(p)
+                            || row.strip_prefix("+++ b/") == Some(p)
+                    })
+                    || matches!(row, "--- /dev/null" | "+++ /dev/null"))
+            {
+                out.omitted += 1;
             } else if context > 0 {
-                out.line(row, c.max_line_chars);
+                out.push(row);
                 context -= 1;
             } else {
                 omitted += 1;
             }
-            i += 1;
+        }
+        for chunk in hunks.chunk_by(|_, next| !hunk(next)) {
+            let (location, body) = chunk.split_first().unwrap();
+            // A large replacement begins with all the deletions. Share the
+            // space between hunks, then reserve some of each for additions.
+            let slots = if crowded && kind.is_none() {
+                let share = budget.div_ceil(locations);
+                locations -= 1;
+                share.saturating_sub(1).max(2)
+            } else {
+                budget
+            };
+            if inline {
+                inline = false;
+            } else if kind.is_none() && budget > 0 {
+                out.push(*location);
+                budget -= 1;
+            } else if chunk.iter().any(|r| is_proof_or_critical(r)) {
+                out.push(*location);
+            } else if kind.is_some() {
+                out.omitted += chunk.len();
+                continue;
+            } else {
+                omitted += chunk.len();
+                continue;
+            }
+            if kind.is_some() {
+                for &row in body {
+                    if is_proof_or_critical(row) {
+                        out.push(row);
+                    } else {
+                        out.omitted += 1;
+                    }
+                }
+            } else {
+                let (used, skipped) =
+                    render_edits(&mut out, body, slots.min(budget), &mut context, c);
+                budget -= used;
+                omitted += skipped;
+            }
         }
         affected += usize::from(omitted > before);
     }
@@ -551,6 +805,129 @@ mod tests {
         assert!(display.contains("+EXECUTED hidden test\n+SKIP fixture"));
         assert!(display.contains("(+223 more diff lines across 1 files)"));
         assert_eq!(display.lines().count(), 82); // the two proofs are exempt
+    }
+
+    #[test]
+    fn diff_stats_keep_exact_counts_paths_and_diagnostics_without_a_hint() {
+        let path = format!("backend/{}数据.rs", "长路径/".repeat(50));
+        let check = format!("\r\n{path}:12: trailing whitespace.\r\n+new  \r\n\r\n");
+        let ordinary = format!("\r\n123456789\t3\t{path}\r\n-\t-\t图.png\r\n\r\n");
+        for raw in [
+            "",
+            "\r\n\r\n",
+            &check,
+            &ordinary,
+            &format!("\nplain {path}\n\n"),
+        ] {
+            let result = compress(Family::GitDiff, None, raw, None, &Default::default());
+            assert_eq!(result.display, raw);
+            assert!(!result.truncated);
+        }
+
+        let rows = (0..100)
+            .map(|i| format!("{i}\t17\tbackend/module{i}.rs\r\n"))
+            .collect::<String>();
+        let raw = format!(
+            "71\t29\t{path}\r\n{rows}-\t-\t图.png\r\n4\t3\tbackend/{{a => b}}.rs\r\nwarning: diagnostic\r\n3\t1\tlast.rs\r\n\r\n"
+        );
+        let result = compress(Family::GitDiff, None, &raw, None, &Default::default());
+        assert!(result.applied && !result.truncated && result.display.contains(&path));
+        assert_eq!(result.omitted_lines, 0);
+        let mut expanded = result.display.lines();
+        assert_eq!(expanded.next(), Some(format!("71\t29\t{path}").as_str()));
+        assert_eq!(expanded.next(), Some("0\t17\tbackend/module0.rs"));
+        assert_eq!(
+            expanded.next(),
+            Some("[paths: prepend \"backend/\" to next 99 suffixes]")
+        );
+        for i in 1..100 {
+            assert_eq!(
+                expanded.next(),
+                Some(format!("{i}\t17\tmodule{i}.rs").as_str())
+            );
+        }
+        assert!(result.display.ends_with(
+            "-\t-\t图.png\n4\t3\tbackend/{a => b}.rs\nwarning: diagnostic\n3\t1\tlast.rs\n\n"
+        ));
+        assert_eq!(
+            result,
+            compress(
+                Family::GitDiff,
+                Some("git diff --numstat -- backend"),
+                &raw,
+                Some(0),
+                &Default::default()
+            )
+        );
+
+        let stat = format!(
+            "\n{} image.bin | Bin 120 -> 180 bytes\n 101 files changed, 20000 insertions(+)\n\n",
+            format!(" {path} | 200 {}\n", "+".repeat(40)).repeat(100)
+        );
+        let result = compress(Family::GitDiff, None, &stat, None, &Default::default());
+        assert!(result.applied && !result.truncated);
+        assert!(result.display.contains(&path));
+        assert_eq!(result.display.matches(" | 200 +*40").count(), 100);
+        assert!(result.display.ends_with(
+            " image.bin | Bin 120 -> 180 bytes\n 101 files changed, 20000 insertions(+)\n\n"
+        ));
+    }
+
+    #[test]
+    fn diff_retains_hunk_locations_and_never_invents_empty_changes() {
+        let raw = format!(
+            "diff --git a/before b/after.snap\nsimilarity index 100%\nrename from before\nrename to after.snap\ndiff --git a/图.bin b/图.bin\nindex abc..def\nBinary files a/图.bin and b/图.bin differ\ndiff --git a/src/file.rs b/src/file.rs\nindex abc..def 100644\n--- a/src/file.rs\n+++ b/src/file.rs\n@@ -1 +1 @@ first\n-old\n+new\n@@ -8,5 +8,5 @@ second\n{}-before\n+after\n@@ -20,8 +20,8 @@ cut\n context\n",
+            " nearby context\n".repeat(4)
+        );
+        let display = fixture(
+            Family::GitDiff,
+            "git diff --unified=2 --no-ext-diff -- src",
+            &raw,
+            0,
+            1,
+            &[
+                "rename from before\nrename to after.snap",
+                "Binary files a/图.bin and b/图.bin differ",
+                "@@ -1 +1 @@ first\n-old\n+new",
+                "@@ -8,5 +8,5 @@ second",
+                "-before\n+after",
+                "@@ -20,8 +20,8 @@ cut",
+            ],
+        );
+        assert!(!display.contains("+0 -0") && display.contains("[partial]"));
+        let cut = "diff --git a/a.rs b/a.rs\r\nindex 123..abc 100644\r\n--- a/a.rs\r\n+++ b/a.rs\r\n@@ -7,6 +7,6 @@ f\r\n context\r\n";
+        let display = compress(Family::GitDiff, None, cut, None, &Default::default()).display;
+        assert!(display.contains("@@ -7,6 +7,6 @@ f") && !display.contains("+0 -0"));
+
+        let crowded = format!(
+            "diff --git a/f b/f\n@@ -1,100 +1,100 @@\n{}{}@@ -105 +105 @@ critical\n-old\n+fatal: still visible\n",
+            "-before\n".repeat(100),
+            "+after\n".repeat(100)
+        );
+        let display = compress(Family::GitDiff, None, &crowded, None, &Default::default()).display;
+        assert!(
+            display.contains("@@ -1,100 +1,100 @@") && display.contains("@@ -105 +105 @@ critical")
+        );
+        assert!(display.contains("-before") && display.contains("+after"));
+        assert!(display.contains("-old\n+fatal: still visible"));
+    }
+
+    #[test]
+    fn diff_disambiguates_embedded_b_prefixes_and_shows_the_actual_replacement() {
+        let prefix = "共享".repeat(130);
+        let raw = format!(
+            "diff --git a/folder b/文件 b/folder b/文件\r\n--- a/folder b/文件\t\r\n+++ b/folder b/文件\t\r\n@@ -5 +5 @@\r\n-{prefix}old_value\r\n+{prefix}new_value\r\n"
+        );
+        let result = compress(Family::GitDiff, None, &raw, None, &Default::default());
+        assert!(result.display.contains("=== folder b/文件 (+1 -1)"));
+        assert!(result.display.contains("old_value\n+") && result.display.contains("new_value"));
+        assert!(result.truncated && result.omitted_lines == 2);
+        assert!(
+            result
+                .display
+                .lines()
+                .all(|line| line.chars().count() <= 160)
+        );
     }
 
     #[test]

@@ -47,7 +47,7 @@ For Claude Code, run `keel init --claude` to create its `CLAUDE.md` entry file. 
 ### Prompt for your coding agent (new repository)
 
 ```text
-Initialize Keel in this repository using the installed `keel` CLI (verify `keel --version` is 5.1.0). Complete all steps without pausing, and do not run `git commit` or `git push`:
+Initialize Keel in this repository using the installed `keel` CLI (verify `keel --version` is 5.2.0). Complete all steps without pausing, and do not run `git commit` or `git push`:
 
 1. Run `keel init`.
 2. Review `.keel/config.yaml`: replace or add real `verify.gates` commands based on the repo manifests and CI workflows (add `paths` on module gates in monorepos). If this is a brand-new empty repo with no build scripts yet, leave `verify.gates: []` instead of inventing fake commands. Add any existing ADR directory (e.g. `docs/adr`) to `memory.sources`.
@@ -78,7 +78,7 @@ keel run --compact -- git status
 keel output list
 ```
 
-`keel rewrite` prints an offline proposal without executing it. `run --compact` runs the command once. In Keel 5.1.0 the built-in policy summarizes eligible output for people. Use `keel run --full -- git status` for exact output. Windows supports `.cmd` and `.bat`, using Node directly for recognized npm, pnpm, yarn and npx shims and `cmd.exe` as the batch fallback.
+`keel rewrite` prints an offline proposal without executing it. `run --compact` runs the command once. In Keel 5.2.0 the built-in policy summarizes eligible output for people. Use `keel run --full -- git status` for exact output. Windows supports `.cmd` and `.bat`, using Node directly for recognized npm, pnpm, yarn and npx shims and `cmd.exe` as the batch fallback.
 
 [Local SQLite recovery](../compact-storage.md) stores compressed transcripts that may contain sensitive data. Use `keel run --full -- …` to skip capture. List saved IDs with `keel output list` and read one with `keel output show <id> --full`.
 
@@ -94,7 +94,7 @@ keel compact init --local --host cursor --dry-run
 
 [One built-in policy](../compact-engine.md) selects filters automatically. Earlier Compact overrides are retired.
 
-## Upgrade to Keel 5.1.0 {#upgrade}
+## Upgrade to Keel 5.2.0 {#upgrade}
 
 ### Once per machine
 
@@ -103,18 +103,18 @@ Check `keel --version` and the active executable with `Get-Command keel -All` on
 **npm (Node.js 20+):**
 
 ```sh
-npm install -g @pdxxxx/keel@5.1.0 && keel --version
+npm install -g @pdxxxx/keel@5.2.0 && keel --version
 ```
 
 **Cargo (Rust 1.89+):**
 
 ```sh
-cargo install --git https://github.com/pdxxxx/keel.git --tag v5.1.0 --locked --force && keel --version
+cargo install --git https://github.com/pdxxxx/keel.git --tag v5.2.0 --locked --force && keel --version
 ```
 
-In Windows PowerShell 5.1, run the two commands separately. For a standalone installation, download the matching [release asset](https://github.com/pdxxxx/keel/releases/tag/v5.1.0), check it against `SHA256SUMS.txt` and replace the existing executable.
+In Windows PowerShell 5.1, run the two commands separately. For a standalone installation, download the matching [release asset](https://github.com/pdxxxx/keel/releases/tag/v5.2.0), check it against `SHA256SUMS.txt` and replace the existing executable.
 
-Expect `keel 5.1.0`. If the old version still runs, check PATH order, the npm launcher's `KEEL_BINARY` override and any absolute MCP command paths. Restart persistent Keel MCP servers and refresh the client's tool list.
+Expect `keel 5.2.0`. If the old version still runs, check PATH order, the npm launcher's `KEEL_BINARY` override and any absolute MCP command paths. Restart persistent Keel MCP servers and refresh the client's tool list.
 
 ### Once per project, if needed
 
@@ -136,7 +136,7 @@ From 3.x: `--lock-root` defaults to project memory. MCP clients must send `gates
 ### Copy into your coding agent
 
 ```text
-Upgrade the active Keel installation on this machine to 5.1.0. Check the version, all PATH matches and any MCP command paths. Keep the existing installer. Use npm install -g @pdxxxx/keel@5.1.0 for npm, or cargo install --git https://github.com/pdxxxx/keel.git --tag v5.1.0 --locked --force for Cargo. For standalone binaries verify the asset against the release manifest.
+Upgrade the active Keel installation on this machine to 5.2.0. Check the version, all PATH matches and any MCP command paths. Keep the existing installer. Use npm install -g @pdxxxx/keel@5.2.0 for npm, or cargo install --git https://github.com/pdxxxx/keel.git --tag v5.2.0 --locked --force for Cargo. For standalone binaries verify the asset against the release manifest.
 Check keel --version in a fresh shell and serverInfo.version on a newly started MCP server. Do not interrupt active sessions; report any host restart needed.
 Only in this initialized repository, preview keel update --dry-run and protect local edits before refreshing managed files. Do not reset configuration, commit or push. Run keel doctor, keel rules check --strict and keel verify --plan. Review gate commands before running keel verify. Report the actual path, version, failures and coverage gaps.
 ```

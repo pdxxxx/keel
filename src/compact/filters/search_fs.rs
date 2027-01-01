@@ -1,4 +1,5 @@
 use super::{CompactConfig, Output, is_proof_or_critical, truncate_line};
+use crate::compact::formats::rg;
 use regex::Regex;
 use std::{
     borrow::Cow,
@@ -7,93 +8,77 @@ use std::{
 };
 
 pub(super) fn search(text: &str, c: &CompactConfig) -> Output {
-    static HIT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(?:([0-9]+):|(.+?):([0-9]+):)(.*)$").unwrap());
     let mut out = Output::default();
-    let mut paths = HashMap::new();
-    let mut groups = Vec::<(&str, Vec<String>, usize)>::new();
-    let mut seen = HashSet::new();
+    let mut counts = HashMap::new();
+    let mut active = None;
+    let mut previous = None;
+    let mut more = 0;
     let mut total = 0;
     let mut overflow = 0;
     let mut extra_files = HashSet::new();
-    for row in text.lines() {
-        let line = row.trim();
-        if line.is_empty() || line == "--" {
-            out.omitted += 1;
-            continue;
+    let mut rows = text.lines().peekable();
+    while let Some(row) = rows.next() {
+        let prior = previous.replace(row);
+        let hit = rg::plain_hit(row).filter(|hit| {
+            counts.contains_key(hit.path) || hit.confirmed([prior, rows.peek().copied()])
+        });
+        if hit.is_none() && !row.starts_with("rg: ") && !row.starts_with("grep: ") {
+            // Even the last row may reveal a context group. Never apply the
+            // match budget to a selected slice of source code.
+            let mut context = Output::default();
+            if let Some(mut display) = rg::context_view(text) {
+                if display.ends_with('\n') {
+                    display.pop();
+                }
+                context.push(display);
+            }
+            return context;
         }
-        let (path, number, body) = if let Some(cap) = HIT.captures(line) {
-            (
-                cap.get(2).map_or("", |v| v.as_str()),
-                cap.get(1).or_else(|| cap.get(3)).unwrap().as_str(),
-                cap.get(4).unwrap().as_str(),
-            )
-        } else if let Some(pos) = line.match_indices(':').find_map(|(i, _)| {
-            // A drive prefix in unnumbered grep output isn't a separator.
-            (!(i == 1 && line[2..].starts_with(['/', '\\']))).then_some(i)
-        }) {
-            (&line[..pos], "", &line[pos + 1..])
-        } else {
-            ("", "", line)
-        };
-        // Match numbers (including 5xx) and source paths are not diagnostics.
-        // Keep explicit execution evidence even in a source snippet.
-        let message = body
-            .split_once(':')
-            .filter(|(column, _)| {
-                !column.is_empty() && column.bytes().all(|ch| ch.is_ascii_digit())
-            })
-            .map_or(body, |(_, content)| content);
-        let pinned = if number.is_empty() {
-            is_proof_or_critical(row)
-        } else {
-            super::proof(message)
-                || is_proof_or_critical(message)
-                    && !crate::compact::formats::rg::can_share_path(message)
-        };
-        if pinned {
+
+        // Line numbers (including 5xx) and source identifiers aren't errors.
+        // Keep actual diagnostics and execution evidence in their original slot.
+        let ordinary = hit.filter(|h| !super::proof(h.message) && rg::can_share_path(h.message));
+        if active != ordinary.map(|h| h.path) && more > 0 {
+            out.push(format!("  ... (+{more} more in file)"));
+            more = 0;
+        }
+        let Some(rg::Hit {
+            path, number, body, ..
+        }) = ordinary
+        else {
+            active = None;
             out.push(row);
             continue;
-        }
-        if !seen.insert(line) {
+        };
+        if prior == Some(row) {
             out.omitted += 1;
             continue;
         }
         if total >= c.max_rg_total {
             overflow += 1;
             out.omitted += 1;
-            if !paths.contains_key(path) {
+            if !counts.contains_key(path) {
                 extra_files.insert(path);
             }
             continue;
         }
-        let idx = *paths.entry(path).or_insert_with(|| {
-            groups.push((path, Vec::new(), 0));
-            groups.len() - 1
-        });
-        let (_, matches, more) = &mut groups[idx];
-        if matches.len() >= c.max_rg_per_file {
-            *more += 1;
+        if active.replace(path) != Some(path) && !path.is_empty() {
+            out.push(path);
+        }
+        let count = counts.entry(path).or_insert(0);
+        if *count >= c.max_rg_per_file {
+            more += 1;
             out.omitted += 1;
             continue;
         }
         let body = truncate_line(body.trim(), c.max_line_chars);
         out.clipped |= matches!(body, Cow::Owned(_));
-        matches.push(if number.is_empty() {
-            body.into_owned()
-        } else {
-            format!("L{number}: {body}")
-        });
+        out.push(format!("L{number}: {body}"));
+        *count += 1;
         total += 1;
     }
-    for (path, matches, more) in groups {
-        if !path.is_empty() {
-            out.push(path);
-        }
-        out.lines.extend(matches);
-        if more > 0 {
-            out.push(format!("  ... (+{more} more in file)"));
-        }
+    if more > 0 {
+        out.push(format!("  ... (+{more} more in file)"));
     }
     if overflow > 0 {
         out.push(format!(
@@ -313,13 +298,117 @@ mod tests {
             assert_eq!(display.lines().filter(|s| s.starts_with('L')).count(), 30);
         }
         let raw = format!(
-            "C:\\src\\app.js:43:{}\n--\nC:\\src\\app.js:44: value\nC:\\src\\app.js:44: value\n",
+            "C:\\src\\app.js:43:{}\nC:\\src\\app.js:44: value\nC:\\src\\app.js:44: value\n",
             "界".repeat(2200)
         );
         let outcome = compress(Family::Rg, None, &raw, None, &Default::default());
         assert!(outcome.display.starts_with("C:\\src\\app.js\nL43: 界"));
         assert!(outcome.display.ends_with("...\nL44: value\n"));
-        assert_eq!(outcome.omitted_lines, 2);
+        assert_eq!(outcome.omitted_lines, 1);
+        assert!(outcome.truncated);
+
+        let separated = raw.replacen('\n', "\n--\n", 1);
+        let outcome = compress(Family::Rg, None, &separated, None, &Default::default());
+        assert_eq!(outcome.display, separated);
+        assert_eq!(outcome.omitted_lines, 0);
+        assert!(!outcome.truncated);
+    }
+
+    #[test]
+    fn selected_context_keeps_all_locations_and_bodies_without_a_command_hint() {
+        let mut raw = String::from("101:07:func (s *Service) lockMaintenanceRenewal(ctx) {\r\n");
+        for number in 102..139 {
+            raw.push_str(&format!(
+                "{number}-        call(\"中文:42:值-13-\", {number})\r\n"
+            ));
+        }
+        raw.push_str("--\r\n190-\r\n191:02:next");
+        for start in ["101:", "107-"] {
+            let input = &raw[raw.find(start).unwrap()..];
+            let result = compress(Family::Rg, None, input, None, &Default::default());
+            assert!(result.applied && !result.truncated);
+            assert_eq!(result.omitted_lines, 0);
+            assert_eq!(result.display.lines().count(), input.lines().count());
+            assert_eq!(
+                result.display,
+                input
+                    .replace("\r\n", "\n")
+                    .replace("-        call", "-  call")
+            );
+        }
+        let raw = "7:if ready:\n8-  if locked:\n9-    release()\n10-  finish()\n";
+        let result = compress(Family::Rg, None, raw, None, &Default::default());
+        assert_eq!(
+            result.display,
+            "7:if ready:\n8- if locked:\n9-  release()\n10- finish()\n"
+        );
+    }
+
+    #[test]
+    fn context_paths_reset_at_group_and_diagnostic_boundaries_in_input_order() {
+        let a = r"C:\work tree\模块-2026-12\handler.go";
+        let b = "src/目录/另一份.go";
+        let evidence = format!("{a}-5-{}最后证据:14:保留", "长".repeat(200));
+        let raw = format!(
+            "{a}-1-first\n{a}-2-before\n{a}:003:07:hit\n{a}-4-value\n{evidence}\n--\n\
+             {a}-6-next\n{a}:7:second\n{b}:8:third\n{b}-9-after\n\
+             rg: error: 拒绝访问\n{b}:10:fourth\n{a}:11:back\n{a}-12-SKIP database\n"
+        );
+        let expected = format!(
+            "[rg :N: -N- = same path]\n{a}-1-first\n-2-before\n{a}:003:07:hit\n-4-value\n{evidence}\n--\n\
+             {a}-6-next\n{a}:7:second\n{b}:8:third\n-9-after\n\
+             rg: error: 拒绝访问\n{b}:10:fourth\n{a}:11:back\n{a}-12-SKIP database\n"
+        );
+        for hint in [None, Some("rg -n -C2 hit .")] {
+            let result = compress(Family::Rg, hint, &raw, None, &Default::default());
+            assert_eq!(result.display, expected);
+            assert_eq!(result.omitted_lines, 0);
+            assert!(!result.truncated);
+        }
+    }
+
+    #[test]
+    fn selected_context_without_a_hit_never_invents_a_match() {
+        let path = "src/very long directory/模块-2026-12.rs";
+        let raw = (11..22)
+            .map(|n| format!("{path}-{n}-context {n}\n"))
+            .collect::<String>();
+        let result = compress(Family::Rg, None, &raw, None, &Default::default());
+        assert!(result.applied && !result.truncated);
+        let (_, display) = result.display.split_once('\n').unwrap();
+        assert_eq!(display.replace("\n-", &format!("\n{path}-")), raw);
+        for input in [
+            "rg: error: 文件:22: 不存在\nrg: error: 文件:22: 不存在\n",
+            "unrecognized: only text\nsource - something\n"
+                .repeat(10)
+                .as_str(),
+            "102-log.rs:3: message\n103-log.rs:4: message\n",
+        ] {
+            let result = compress(Family::Rg, None, input, None, &Default::default());
+            assert_eq!(result.display, input);
+            assert!(!result.applied);
+        }
+    }
+
+    #[test]
+    fn numbered_paths_and_interleaved_proof_keep_their_position_and_budget() {
+        let path = "src/模块-2026-12/maintenance.go";
+        let mut raw = (1..=9)
+            .map(|n| format!("{path}:{n}:07:value {n}\n"))
+            .collect::<String>();
+        raw.push_str(&format!(
+            "{path}:10:exit code 43\nsrc/other.go:1:other\n{path}:11:test result: ok.\n"
+        ));
+        let result = compress(Family::Rg, None, &raw, None, &Default::default());
+        assert!(
+            result
+                .display
+                .contains("L6: 07:value 6\n  ... (+3 more in file)")
+        );
+        assert!(result.display.ends_with(&format!(
+            "{path}:10:exit code 43\nsrc/other.go\nL1: other\n{path}:11:test result: ok.\n"
+        )));
+        assert_eq!(result.omitted_lines, 3);
     }
 
     #[test]

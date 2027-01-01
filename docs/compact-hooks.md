@@ -1,6 +1,6 @@
 # Optional shell compaction
 
-In Keel 5.1.0, `keel compact init` installs shell rewriting for six hosts without a configuration file. Start with a preview. The host must be able to find a trusted `keel` on its `PATH`. Neither `keel init` nor `keel update` installs hooks. Prompt and session reminders are independent.
+`keel compact init` installs shell rewriting for six hosts without a configuration file. Start with a preview. The host must be able to find a trusted `keel` on its `PATH`. Neither `keel init` nor `keel update` installs hooks. Prompt and session reminders are independent.
 
 ## Preview and manage
 
@@ -94,9 +94,25 @@ The lexical engine inserts `keel run --compact --` before eligible programs. It 
 
 Keel leaves a command containing a recognized PowerShell hashtable or script block to the shell, including calculated properties in `Select-Object`. On Windows, bare `cat`, `ls` and `dir` also stay in the shell so PowerShell can resolve its aliases. An explicit executable name such as `ls.exe` or an executable path remains eligible for rewriting.
 
-- **Passthrough** skips recognized interactive programs, watch or follow modes, existing `keel` and `rtk` wrappers, machine flags such as `--json` and `--porcelain`, output redirected to files, pipeline producers and common pipeline consumers. Other segments can still change. Unsupported syntax can suppress the entire rewrite. Use `--full` for exact data.
+- **Passthrough** skips recognized interactive programs, watch or follow modes, existing `keel` and `rtk` wrappers, machine flags such as `--json` and `--porcelain`, output redirected to files and data-processing pipelines. Other segments can still change. Unsupported syntax can suppress the entire rewrite. Use `--full` for exact data.
 - **Denied** suppresses the whole proposal for recognized destructive forms such as `git reset --hard` or a matching host deny rule, including a deny on the wrapper. Neither outcome blocks the original host request. Plain CLI output is empty for both. Global `--json` distinguishes `rewritten`, `passthrough` and `denied`.
 - **Host policy** stays with the host. JSON adapters pass applicable explicit `permissions.deny` patterns into the engine. The standalone CLI and the OpenCode plugin receive no host deny list. Their output cannot establish permission.
+
+### Display pipelines
+
+Keel can append a stdin filter to a recognized display pipeline. The shell runs the original stages once. For example, `Select-Object -First 12` counts the original lines before Compact groups file names. If Keel saves an output ID, `keel output show <id> --full` recovers the text that reached the filter after selection.
+
+- PowerShell supports literal `Get-Content` paths, `Select-Object` with `-First`, `-Skip` or `-Last`, and `Out-String`. A scoped final stage sends UTF-8 text to Keel and preserves the upstream native exit code. `Get-Process` supports common projections, grouping by name and table formatting. The shell renders the objects before Keel measures the table.
+- Supported search and Git views can end with `head`, non-following `tail` or `cat`. In Windows shells, use `cat.exe` for the external program. Bare `cat` stays with PowerShell.
+- `git diff --numstat -- backend | Out-String` can fold repeated directory prefixes while keeping the two count columns. Bare `--numstat` and NUL-delimited output stay untouched.
+
+Preview the proposal in PowerShell with the whole command in quotes.
+
+```powershell
+keel rewrite 'rg -n "handler|dispatch" src | Select-Object -First 12'
+keel rewrite 'git diff --unified=2 --no-ext-diff -- src | Out-String'
+keel rewrite 'Get-Content -LiteralPath src/main.rs | Select-Object -Skip 20 -First 80'
+```
 
 ### Host responses
 
@@ -108,7 +124,7 @@ The five JSON registrations call `keel hook emit --host <host> --compact`. The r
 | Antigravity | Changes only `overwrite.CommandLine` for `run_command`. Daemon and sandbox-bypass requests pass through. |
 | Cursor | Accepts a flat or nested command. The handler also accepts `preToolUse` for `Shell` or `Bash`. Only `beforeShellExecution` is registered. The response pairs `permission: "allow"` with `updated_input.command`. |
 | Gemini CLI | Accepts `run_shell_command` or `shell` and pairs `decision: "allow"` with updated `hookSpecificOutput.tool_input`. |
-| OpenCode | One plugin exposes V1 `server()` with `tool.execute.before` and V2 `setup()` with `execute.before`. For `bash` or `shell` it calls `keel rewrite --stdin` with a 250 ms timeout. Only a changed, single-line proposal containing the wrapper replaces the command. |
+| OpenCode | One plugin exposes V1 `server()` with `tool.execute.before` and V2 `setup()` with `execute.before`. For `bash` or `shell` it calls `keel rewrite --stdin` with a 250 ms timeout. A changed, single-line proposal must contain the command wrapper or append a display filter. |
 
 ## Operations and CI
 

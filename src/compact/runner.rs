@@ -157,19 +157,23 @@ enum Capture {
     Buffered(String, Stream),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    Standard,
+    Interactive,
+    Pipeline,
+}
+
 impl Capture {
     fn display(
         self,
         mut target: impl Write,
-        family: Family,
-        hint: Option<&str>,
-        code: Option<i32>,
-        config: &CompactConfig,
+        filter: impl FnOnce(&str) -> filters::FilterOutcome,
     ) -> io::Result<Option<Meter>> {
         match self {
             Self::Streamed(meter) => Ok(meter),
             Self::Buffered(raw, mut original) => {
-                let result = filters::compress(family, hint, &raw, code, config);
+                let result = filter(&raw);
                 target.write_all(result.display.as_bytes())?;
                 target.flush()?;
                 original.push(&raw);
@@ -190,9 +194,10 @@ fn drain(
     mut source: impl Read,
     target: impl Write,
     family: Family,
-    interactive: bool,
+    input: Input,
     original: Stream,
 ) -> io::Result<Capture> {
+    let interactive = input == Input::Interactive;
     let mut chunk = [0; 8192];
     let mut buffer = Vec::with_capacity(chunk.len());
     let mut progress = false;
@@ -212,6 +217,20 @@ fn drain(
             return passthrough(&buffer, bytes.chain(source), target).map(Capture::Streamed);
         }
         if buffer.len() + size > CAPTURE_LIMIT {
+            // A block has neither the table's column boundaries nor the full
+            // file's line numbers. Forward whole-text formats without applying
+            // the unrelated block log reducer or losing the original stream.
+            if input == Input::Pipeline {
+                if prefix != JsonPrefix::Human {
+                    return passthrough(&buffer, bytes.chain(source), target)
+                        .map(Capture::Streamed);
+                }
+                let meter = Meter {
+                    original: family.transcript_stream(original),
+                    ..Meter::default()
+                };
+                return forward(&buffer, bytes.chain(source), target, meter).map(Capture::Streamed);
+            }
             // Replay the prefix exactly once through the bounded block reader,
             // including any partial UTF-8 character at the capture boundary.
             return transfer(
@@ -237,6 +256,14 @@ fn drain(
             Err(_) => return passthrough(&buffer, source, target).map(Capture::Streamed),
         };
         validated += text.len();
+        // A BOM can hide a JSON prefix. Don't collapse literal file data
+        // containing replacement characters or C1 terminal controls.
+        if input == Input::Pipeline
+            && (prefix == JsonPrefix::Leading && text.trim_start().starts_with(['\u{feff}', '"'])
+                || text.contains(['\u{fffd}', '\u{009b}', '\u{009d}']))
+        {
+            return passthrough(&buffer, source, target).map(Capture::Streamed);
+        }
         prefix = prefix.advance(text);
         if prefix == JsonPrefix::Machine {
             return passthrough(&buffer, source, target).map(Capture::Streamed);
@@ -360,7 +387,14 @@ fn transfer(
     }
 }
 
-pub fn filter(family: Family, root: Option<&Path>) -> io::Result<Option<Completion>> {
+pub fn filter(format: &str, root: Option<&Path>) -> io::Result<Option<Completion>> {
+    // These hints select a renderer only. Never accept an argv or a path here.
+    let (family, hint) = match format {
+        "file-read" => (Family::Log, Some("get-content")),
+        "file-list" => (Family::Log, Some("get-childitem")),
+        "ops-table" => (Family::OpsTable, Some("format-table")),
+        _ => (Family::named(format), None),
+    };
     // Unknown stdin formats still require exact forwarding. Generic reduction
     // is enabled only by an explicit run --compact.
     let config = CompactConfig::default();
@@ -373,10 +407,17 @@ pub fn filter(family: Family, root: Option<&Path>) -> io::Result<Option<Completi
         io::stdin().lock(),
         &mut output,
         family,
-        false,
+        if hint.is_some() {
+            Input::Pipeline
+        } else {
+            Input::Standard
+        },
         Stream::new(root),
     )?
-    .display(output, family, None, None, &config)?;
+    .display(output, |raw| match hint {
+        Some(hint) => filters::pipeline(family, hint, raw, &config),
+        None => filters::compress(family, None, raw, None, &config),
+    })?;
     Ok(stream.map(|meter| meter.finish(Meter::default(), family)))
 }
 
@@ -416,7 +457,11 @@ pub fn run(
         .map(|word| word.to_string_lossy())
         .collect::<Vec<_>>()
         .join(" ");
-    let interactive = io::stdin().is_terminal();
+    let input = if io::stdin().is_terminal() {
+        Input::Interactive
+    } else {
+        Input::Standard
+    };
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     let mut group = command.group().kill_on_drop(true).spawn()?;
@@ -425,7 +470,7 @@ pub fn run(
     #[cfg(unix)]
     let _signals = signals::Guard::install()?;
     #[cfg(unix)]
-    let mut process = if interactive {
+    let mut process = if input == Input::Interactive {
         command_group::stdlib::ErasedChild::Ungrouped(command.spawn()?)
     } else {
         command_group::stdlib::ErasedChild::Grouped(command.group_spawn()?)
@@ -439,10 +484,8 @@ pub fn run(
     let stderr = child.stderr.take().unwrap();
     let out_stream = Stream::new(root);
     let err_stream = Stream::new(root);
-    let out =
-        thread::spawn(move || drain(stdout, io::stdout().lock(), family, interactive, out_stream));
-    let err =
-        thread::spawn(move || drain(stderr, io::stderr().lock(), family, interactive, err_stream));
+    let out = thread::spawn(move || drain(stdout, io::stdout().lock(), family, input, out_stream));
+    let err = thread::spawn(move || drain(stderr, io::stderr().lock(), family, input, err_stream));
     #[cfg(windows)]
     let status = child.wait()?;
     #[cfg(windows)]
@@ -460,7 +503,9 @@ pub fn run(
         if bypass && let Capture::Buffered(raw, _) = capture {
             return passthrough(raw.as_bytes(), io::empty(), target);
         }
-        capture.display(target, family, Some(&command_hint), status.code(), &config)
+        capture.display(target, |raw| {
+            filters::compress(family, Some(&command_hint), raw, status.code(), &config)
+        })
     };
     let stdout = display(stdout, &mut io::stdout().lock());
     let stderr = display(stderr, &mut io::stderr().lock());
@@ -596,7 +641,11 @@ mod tests {
                 },
                 &mut output,
                 Family::Log,
-                interactive,
+                if interactive {
+                    Input::Interactive
+                } else {
+                    Input::Standard
+                },
                 Stream::fixture(),
             )
             .unwrap();
@@ -616,7 +665,7 @@ mod tests {
             raw.as_bytes(),
             &mut output,
             Family::Log,
-            false,
+            Input::Standard,
             Stream::fixture(),
         )
         .unwrap();
@@ -631,6 +680,37 @@ mod tests {
             std::str::from_utf8(&output).unwrap().chars().count() as u64
         );
         assert!(meter.original.finish(Stream::default()).unwrap().text() == raw);
+    }
+
+    #[test]
+    fn oversized_pipeline_forwards_unsplit_rows_across_the_unicode_boundary() {
+        let row = "same row\n";
+        let mut raw = row.repeat(CAPTURE_LIMIT.div_ceil(row.len()));
+        raw.truncate(CAPTURE_LIMIT - 1);
+        raw.push_str("🦀\r\nerror: last line\r\n");
+        for family in [Family::Log, Family::OpsTable] {
+            let mut output = Vec::new();
+            let capture = drain(
+                raw.as_bytes(),
+                &mut output,
+                family,
+                Input::Pipeline,
+                Stream::fixture(),
+            )
+            .unwrap();
+            let Capture::Streamed(Some(meter)) = capture else {
+                panic!("expected one streamed measurement")
+            };
+            assert!(output == raw.as_bytes());
+            assert_eq!(meter.input, raw.chars().count() as u64);
+            assert_eq!(meter.input, meter.output);
+            let saved = meter.finish(Meter::default(), family).retained;
+            if family == Family::OpsTable {
+                assert!(saved.is_none());
+            } else {
+                assert!(saved.unwrap().text() == raw);
+            }
+        }
     }
 
     #[test]

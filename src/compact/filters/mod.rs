@@ -3,6 +3,7 @@
 mod build_test;
 mod git;
 mod ops_generic;
+mod powershell;
 mod search_fs;
 
 use super::{Family, config::CompactConfig};
@@ -15,6 +16,17 @@ pub struct FilterOutcome {
     pub omitted_lines: usize,
     pub truncated: bool,
     pub applied: bool,
+}
+
+impl FilterOutcome {
+    fn unchanged(raw: &str) -> Self {
+        Self {
+            display: raw.to_owned(),
+            omitted_lines: 0,
+            truncated: false,
+            applied: false,
+        }
+    }
 }
 
 /// Count suppressed source lines directly. Generated headers and omission
@@ -89,6 +101,35 @@ impl Output {
     }
 }
 
+pub(super) fn pipeline(
+    family: Family,
+    hint: &'static str,
+    raw: &str,
+    config: &CompactConfig,
+) -> FilterOutcome {
+    // A literal file may contain CRs or escape sequences. Treat neither as
+    // progress frames, and preserve the line endings of Windows pipelines.
+    let crlf = raw.contains("\r\n");
+    if raw.split_inclusive('\n').any(|row| {
+        let body = row.strip_suffix("\r\n").unwrap_or(row);
+        body.contains('\r') || crlf && body.ends_with('\n')
+    }) || family != Family::OpsTable
+        && (raw.contains('\x1b') || raw.lines().any(powershell::diagnostic))
+    {
+        return FilterOutcome::unchanged(raw);
+    }
+    let mut result = compress(family, Some(hint), raw, None, config);
+    if crlf && result.applied {
+        result.display = result.display.replace('\n', "\r\n");
+        if result.display.len() >= raw.len()
+            || result.display.chars().count() >= raw.chars().count()
+        {
+            return FilterOutcome::unchanged(raw);
+        }
+    }
+    result
+}
+
 pub fn compress(
     family: Family,
     command_hint: Option<&str>,
@@ -96,12 +137,7 @@ pub fn compress(
     exit_code: Option<i32>,
     config: &CompactConfig,
 ) -> FilterOutcome {
-    let unchanged = || FilterOutcome {
-        display: raw.to_owned(),
-        omitted_lines: 0,
-        truncated: false,
-        applied: false,
-    };
+    let unchanged = || FilterOutcome::unchanged(raw);
     let hint = command_hint.unwrap_or_default().trim();
     if raw.is_empty() || raw.contains('\0') {
         return unchanged();
@@ -175,6 +211,7 @@ fn dispatch(
         .trim_end_matches(".cmd");
     let args: Vec<_> = words.collect();
     match program {
+        "format-table" if family == Family::OpsTable => return powershell::table(text),
         "git" => {
             let mut words = args.iter().copied();
             while let Some(word) = words.next() {

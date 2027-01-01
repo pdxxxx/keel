@@ -101,10 +101,10 @@ keel migrate cleanup --dry-run   # preview safe removal (backed up; undo with `k
 For an existing npm installation (Node.js 20+):
 
 ```sh
-npm install -g @pdxxxx/keel@5.1.0 && keel --version
+npm install -g @pdxxxx/keel@5.2.0 && keel --version
 ```
 
-For this version, confirm the output is `keel 5.1.0`. Restart persistent MCP servers and run `keel update --dry-run` to preview updated managed guidance and skills. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
+For this version, confirm the output is `keel 5.2.0`. Restart persistent MCP servers and run `keel update --dry-run` to preview updated managed guidance and skills. Hook registration is optional and requires a separate command. See [other installers, repository upgrades and an agent prompt](https://pdxxxx.github.io/keel/guide/getting-started#upgrade).
 
 ## Commands
 
@@ -134,7 +134,9 @@ Global flags include `-C, --root <PATH>` and `--json`. Repository writes require
 
 Start a new session with `keel context`. Gates can declare `env` and `os`; ignore `.keel/config.local.yaml` in Git and use it for machine-specific repo paths, jobs, and memory sources. Project memory includes sessions from sibling Git worktrees by default without rescanning their rules or tasks. Use `--no-worktrees` for this checkout only.
 
-## Compact in Keel 5.1.0
+## Compact in Keel 5.2.0
+
+With Compact enabled, `rg -n handler src | Select-Object -First 12` selects 12 original lines in PowerShell before Keel groups the matches. The same [display pipeline support](docs/compact-hooks.md#display-pipelines) covers `Get-Content`, process tables and Git diffs. Saved transcripts contain the selected text. Process tables record counts only.
 
 ```sh
 keel rewrite 'cd app && npm test'
