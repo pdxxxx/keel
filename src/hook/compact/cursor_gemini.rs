@@ -28,7 +28,8 @@ pub(super) fn rewrite(host: Host, payload: &Value, conflicts: &Conflicts) -> Opt
             if flat.is_some() && nested.is_some() && flat != nested {
                 return None;
             }
-            let command = rewritten(nested.or(flat)?.as_str()?, conflicts, tool)?;
+            let shell = input.get("shell").unwrap_or(&payload["shell"]);
+            let command = rewritten(nested.or(flat)?.as_str()?, conflicts, host, tool, shell)?;
             Some(json!({"permission":"allow","updated_input":{"command":command}}))
         }
         Host::Gemini if event.is_none_or(|name| name == GEMINI_EVENT) => {
@@ -37,8 +38,13 @@ pub(super) fn rewrite(host: Host, payload: &Value, conflicts: &Conflicts) -> Opt
                 return None;
             }
             let mut input = input.clone();
-            input["command"] =
-                Value::String(rewritten(input["command"].as_str()?, conflicts, tool)?);
+            input["command"] = Value::String(rewritten(
+                input["command"].as_str()?,
+                conflicts,
+                host,
+                tool,
+                &input["shell"],
+            )?);
             Some(json!({"decision":"allow","hookSpecificOutput":{
                 "hookEventName": GEMINI_EVENT, "tool_input":input
             }}))

@@ -152,6 +152,9 @@ fn cargo(args: &[&str], command: &str) -> bool {
             ("--features", features),
             ("-F", features),
             ("--manifest-path", path),
+            ("--message-format", |value| {
+                matches!(value, "short" | "human")
+            }),
             ("-j", count),
             ("--jobs", count),
             ("--target", path),
@@ -168,19 +171,69 @@ fn cargo(args: &[&str], command: &str) -> bool {
     )
 }
 
-fn git(args: &[&str]) -> Option<Family> {
-    let args = match args {
-        ["-C", dir, rest @ ..] if path(dir) => rest,
-        _ => args,
-    };
-    let (command, args) = args
-        .strip_prefix(&["--no-pager"])
-        .unwrap_or(args)
-        .split_first()?;
-    if *command == "grep" {
-        return search(args, Search::Git).then_some(Family::Rg);
+pub(super) struct GitCommand<'a> {
+    pub command: &'a str,
+    pub args: &'a [&'a str],
+    pub no_pager: bool,
+    cwd: Option<&'a str>,
+    git_dir: Option<&'a str>,
+}
+
+/// Keep routing separate from option validation. Otherwise an unsupported
+/// directory could send a known Git verb to the opt-in generic filter.
+pub(super) fn git_command<'a>(args: &'a [&'a str]) -> Option<GitCommand<'a>> {
+    let (mut cwd, mut git_dir, mut no_pager) = (None, None, false);
+    let mut words = args.iter();
+    while let Some(&word) = words.next() {
+        match word {
+            "--no-pager" if !no_pager => no_pager = true,
+            "-C" if cwd.is_none() => cwd = Some(*words.next()?),
+            "--git-dir" if git_dir.is_none() => git_dir = Some(*words.next()?),
+            _ if git_dir.is_none() && word.starts_with("--git-dir=") => {
+                git_dir = word.strip_prefix("--git-dir=");
+            }
+            _ if word.starts_with('-') => return None,
+            command => {
+                return Some(GitCommand {
+                    command,
+                    args: words.as_slice(),
+                    no_pager,
+                    cwd,
+                    git_dir,
+                });
+            }
+        }
     }
-    match (*command, args) {
+    None
+}
+
+impl GitCommand<'_> {
+    pub fn valid_dirs(&self, input: SearchInput) -> bool {
+        [self.cwd, self.git_dir]
+            .into_iter()
+            .flatten()
+            .all(|dir| path(dir) || input != SearchInput::Developer && absolute_directory(dir))
+    }
+}
+
+fn absolute_directory(dir: &str) -> bool {
+    let relative = match dir.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &dir[3..],
+        [b'/', ..] => &dir[1..],
+        _ => return false,
+    };
+    path(relative)
+}
+
+pub(super) fn git(git: GitCommand<'_>, input: SearchInput) -> Option<Family> {
+    if !git.valid_dirs(input) {
+        return None;
+    }
+    let GitCommand { command, args, .. } = git;
+    if command == "grep" {
+        return search(args, Search::Git, input).map(|_| Family::Rg);
+    }
+    match (command, args) {
         ("branch", switches)
             if switches.iter().all(|flag| {
                 matches!(
@@ -211,7 +264,7 @@ fn git(args: &[&str]) -> Option<Family> {
         .unwrap_or(args.len());
     if args
         .get(split + 1..)
-        .is_some_and(|paths| !paths.iter().all(|word| path(word)))
+        .is_some_and(|paths| !paths.iter().all(|word| input.path(word)))
     {
         return None;
     }
@@ -230,7 +283,7 @@ fn git(args: &[&str]) -> Option<Family> {
                 .is_some_and(|value| value.parse::<u16>().is_ok())
     };
     let lines: Validator = |word| word.parse::<u16>().is_ok();
-    match *command {
+    match command {
         "status" => options(
             args,
             "-s --short --branch -b -sb -bs --no-color --no-renames --untracked-files=no \
@@ -275,92 +328,191 @@ enum Search {
     Grep,
 }
 
-pub(super) fn rg_sort(name: &str, value: &str) -> bool {
-    matches!(name, "--sort" | "--sortr")
-        && matches!(
-            literal(value),
-            "none" | "path" | "modified" | "accessed" | "created"
-        )
+/// The developer command recognizer has a small literal grammar. Native
+/// argv can contain arbitrary regex punctuation and absolute paths, and
+/// display pipelines have already been checked by the shell lexer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchInput {
+    Developer,
+    Native,
+    Pipeline,
 }
 
-fn search(mut args: &[&str], tool: Search) -> bool {
+fn argument(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with('-') && !value.contains(['\r', '\n', '\0'])
+}
+
+impl SearchInput {
+    fn number(self, value: &str, zero: bool) -> bool {
+        value.bytes().all(|b| b.is_ascii_digit())
+            && value.parse::<u16>().is_ok_and(|n| {
+                if self == Self::Pipeline {
+                    n <= 10_000
+                } else {
+                    zero || n > 0
+                }
+            })
+    }
+
+    fn pattern(self, value: &str) -> bool {
+        if self == Self::Developer {
+            pattern(value)
+        } else {
+            argument(value)
+        }
+    }
+
+    fn path(self, value: &str) -> bool {
+        if self == Self::Developer {
+            path(value)
+        } else {
+            argument(value)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchOutput {
+    Matches,
+    Files,
+}
+
+pub(super) fn ripgrep(args: &[&str], input: SearchInput) -> Option<SearchOutput> {
+    search(args, Search::Rg, input)
+}
+
+fn search(mut args: &[&str], tool: Search, input: SearchInput) -> Option<SearchOutput> {
+    let rg = tool == Search::Rg;
+    let files = rg && args.contains(&"--files");
+    let mut list = false;
     let mut numbered = false;
     let mut found = false;
     let mut has_path = false;
+    let mut unrestricted = 0;
     while let Some((&word, rest)) = args.split_first() {
         args = rest;
         match word {
-            "-n" | "--line-number" => numbered = true,
-            "-ni" | "-in" | "-nF" | "-Fn" | "-nw" | "-wn" => numbered = true,
-            "-i" | "-F" | "-w" | "--ignore-case" | "--fixed-strings" => {}
-            "-E" | "--extended-regexp" if tool != Search::Rg => {}
+            "--" => {
+                if !found && !files {
+                    let (needle, paths) = args.split_first()?;
+                    if !input.pattern(needle) {
+                        return None;
+                    }
+                    args = paths;
+                    found = true;
+                }
+                if !args.iter().all(|word| input.path(word)) {
+                    return None;
+                }
+                has_path |= !args.is_empty();
+                break;
+            }
+            "--files" if rg => {}
+            "--files-with-matches" if rg => list = true,
+            "--smart-case"
+            | "--case-sensitive"
+            | "--no-heading"
+            | "--hidden"
+            | "--word-regexp"
+            | "--no-ignore"
+            | "--max-columns-preview"
+            | "--stats"
+            | "--pcre2"
+            | "--with-filename"
+                if rg => {}
+            "--column" if rg || tool == Search::Git => {}
+            "--line-number" => numbered = true,
+            "--ignore-case" | "--fixed-strings" => {}
+            "-P" | "--perl-regexp" | "--no-color" if tool == Search::Git => {}
+            "-E" | "--extended-regexp" if !rg => {}
             "-r" | "--recursive" | "-H" | "--with-filename" if tool == Search::Grep => {}
             "-rn" | "-nr" | "-rin" | "-rni" | "-nri" | "-nH" | "-Hn" | "-rnE"
                 if tool == Search::Grep =>
             {
                 numbered = true
             }
-            "-S" | "-s" | "--smart-case" | "--case-sensitive" | "--no-heading" | "--hidden"
-            | "--word-regexp"
-                if tool == Search::Rg => {}
-            "--" => {
-                if !found {
-                    let Some((needle, paths)) = args.split_first() else {
-                        return false;
-                    };
-                    if !pattern(needle) {
-                        return false;
-                    }
-                    args = paths;
-                    found = true;
-                }
-                if !args.iter().all(|word| path(word)) {
-                    return false;
-                }
-                has_path |= !args.is_empty();
-                break;
-            }
+            "-n" | "-ni" | "-in" | "-nF" | "-Fn" | "-nw" | "-wn" if !rg => numbered = true,
+            "-i" | "-F" | "-w" if !rg => {}
             _ if word.starts_with('-') => {
-                if ["-A", "-B", "-C", "-m"]
-                    .iter()
-                    .any(|prefix| word.strip_prefix(prefix).is_some_and(count))
+                // Only flags without operands can be freely combined. Never
+                // accept a cluster just because it contains a known flag.
+                if rg
+                    && !word.starts_with("--")
+                    && word.len() > 1
+                    && word[1..].chars().all(|c| {
+                        matches!(c, 'n' | 'i' | 'F' | 'w' | 's' | 'S' | 'H' | 'l' | 'P' | 'u')
+                    })
+                {
+                    unrestricted += word.matches('u').count();
+                    if unrestricted > 3 {
+                        return None;
+                    }
+                    list |= word.contains('l');
+                    continue;
+                }
+                if ["-A", "-B", "-C", "-m"].iter().any(|prefix| {
+                    word.strip_prefix(prefix)
+                        .is_some_and(|n| input.number(n, false))
+                }) || rg
+                    && ["-M", "-d"].iter().any(|prefix| {
+                        word.strip_prefix(prefix)
+                            .is_some_and(|n| input.number(n, true))
+                    })
                 {
                     continue;
                 }
-                let (name, inline) = word
-                    .split_once('=')
-                    .map_or((word, None), |(key, value)| (key, Some(value)));
-                let value = if let Some(value) = inline {
-                    value
+                let (name, value) = if let Some(pair) = word.split_once('=') {
+                    pair
                 } else {
-                    let Some((value, tail)) = args.split_first() else {
-                        return false;
-                    };
+                    let (&value, tail) = args.split_first()?;
                     args = tail;
-                    value
+                    (word, value)
                 };
                 match name {
-                    "-e" | "--regexp" if pattern(value) => found = true,
+                    "-e" | "--regexp" if !files && input.pattern(value) => found = true,
                     "-A" | "-B" | "-C" | "-m" | "--after-context" | "--before-context"
                     | "--context" | "--max-count"
-                        if count(value) => {}
+                        if input.number(value, false) => {}
+                    "-M" | "-d" | "--max-columns" | "--max-depth"
+                        if rg && input.number(value, true) => {}
                     "-g" | "--glob" | "--iglob"
-                        if tool == Search::Rg
-                            && pattern(value)
-                            && !literal(value).contains("..") => {}
-                    "-t" | "-T" | "--type" | "--type-not"
-                        if tool == Search::Rg && operand(value) => {}
-                    _ if tool == Search::Rg && rg_sort(name, value) => {}
+                        if rg
+                            && input.pattern(value)
+                            && (input != SearchInput::Developer
+                                || !literal(value).contains("..")) => {}
+                    "-t" | "-T" | "--type" | "--type-not" if rg && input.path(value) => {}
+                    "--sort" | "--sortr"
+                        if rg
+                            && matches!(
+                                literal(value),
+                                "none" | "path" | "modified" | "accessed" | "created"
+                            ) => {}
                     "--color" if tool != Search::Git && value == "never" => {}
-                    _ => return false,
+                    _ => return None,
                 }
             }
-            _ if !found && word != "." && pattern(word) => found = true,
-            _ if found && path(word) => has_path = true,
-            _ => return false,
+            _ if !files
+                && !found
+                && (word != "." || input != SearchInput::Developer)
+                && input.pattern(word) =>
+            {
+                found = true
+            }
+            _ if (files || found) && input.path(word) => has_path = true,
+            _ => return None,
         }
     }
-    found && (tool == Search::Rg || numbered) && (tool != Search::Grep || has_path)
+    if files {
+        return (!list).then_some(SearchOutput::Files);
+    }
+    if !found || !rg && !numbered || tool == Search::Grep && !has_path {
+        return None;
+    }
+    Some(if list {
+        SearchOutput::Files
+    } else {
+        SearchOutput::Matches
+    })
 }
 
 fn python(words: &[&str]) -> Option<Family> {
@@ -691,9 +843,11 @@ pub(super) fn family(words: &[&str]) -> Option<Family> {
         } else {
             Family::CargoBuild
         }),
-        ["git", args @ ..] => git(args),
-        ["rg", args @ ..] => search(args, Search::Rg).then_some(Family::Rg),
-        ["grep", args @ ..] if !cfg!(windows) => search(args, Search::Grep).then_some(Family::Rg),
+        ["git", args @ ..] => git(git_command(args)?, SearchInput::Developer),
+        ["rg", args @ ..] => ripgrep(args, SearchInput::Developer).map(|_| Family::Rg),
+        ["grep", args @ ..] if !cfg!(windows) => {
+            search(args, Search::Grep, SearchInput::Developer).map(|_| Family::Rg)
+        }
         [
             "npm" | "pnpm" | "yarn",
             "test",
@@ -791,6 +945,97 @@ mod tests {
                     command.contains("--no-pager")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn search_producers_share_options_and_keep_the_host_pipeline_intact() {
+        use crate::compact::{RewriteOutcome::*, rewrite_command};
+        for (command, format) in [
+            (
+                "rg -n --no-ignore --max-columns 160 --max-columns-preview --max-depth=4 --column --stats --pcre2 hit src",
+                "rg",
+            ),
+            (
+                "rg -nPuu -d3 -M120 --hidden --sort path -g '*.rs' -C2 hit src",
+                "rg",
+            ),
+            ("rg -uuu --max-columns=80 --max-depth 2 -n hit src", "rg"),
+            (
+                "rg --files -uu --no-ignore --max-depth 3 -g '*.rs' src",
+                "file-list",
+            ),
+            ("git --git-dir=.git grep -n hit HEAD -- src", "rg"),
+            (
+                "git --no-pager -C 'test project' --git-dir .git grep -n -C2 --column hit abc1234 -- src",
+                "rg",
+            ),
+        ] {
+            assert_eq!(shell_family(command), Some(Family::Rg), "{command}");
+            let argv = words(command)
+                .unwrap()
+                .into_iter()
+                .map(|word| OsString::from(literal(word)))
+                .collect::<Vec<_>>();
+            assert_eq!(Family::from_argv(&argv), Family::Rg, "{command}");
+            assert!(Family::Rg.can_filter(&argv, false), "{command}");
+            assert_eq!(
+                Family::Rg.can_filter(&argv, true),
+                !command.starts_with("git ") || command.contains("--no-pager"),
+                "{command}"
+            );
+
+            let input = format!("{command} | head -n 12");
+            let filter = format!("keel compact --format {format}");
+            let proposed = format!("{input} | {filter}");
+            assert_eq!(
+                rewrite_command(&input, &[], &[]),
+                Rewritten(proposed.clone())
+            );
+            for rule in [command, "head -n 12", &filter, &proposed] {
+                assert_eq!(
+                    rewrite_command(&input, &[rule.into()], &[]),
+                    Denied,
+                    "{rule}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn search_producers_reject_malformed_values_and_non_display_flags() {
+        use crate::compact::{RewriteOutcome::Passthrough, rewrite_command};
+        for command in [
+            "rg -n --max-depth -1 hit src",
+            "rg -n --max-columns --stats hit src",
+            "rg --max-columns=bad -n hit src",
+            "rg --max-columns-preview=1 hit src",
+            "rg --column --stats --pre cat hit src",
+            "rg -nPuu0 hit src",
+            "rg -nPuuu --binary hit src",
+            "rg -uuuu hit src",
+            "rg --files --null src",
+            "rg --files -g --json src",
+            "rg --no-ignore -e --json src",
+            "rg --stats --replace x hit src",
+            "git --git-dir=.git grep -n --open-files-in-pager hit",
+            "git --git-dir .git grep -n -z hit HEAD",
+            "git -C repo --git-dir=.git grep -n --no-ignore hit",
+            "git --git-dir= grep -n hit HEAD",
+            "git --git-dir --no-pager grep -n hit HEAD",
+            "git -C .. --git-dir=.git grep -n hit HEAD",
+            "git --git-dir=.git diff --numstat",
+        ] {
+            assert_eq!(shell_family(command), None, "{command}");
+            let argv = command
+                .split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            let family = Family::from_argv(&argv);
+            assert_ne!(family, Family::Generic, "{command}");
+            assert!(!family.can_filter(&argv, false), "{command}");
+            let input = format!("{command} | head -n 5");
+            assert_eq!(rewrite_command(&input, &[], &[]), Passthrough, "{command}");
         }
     }
 

@@ -132,6 +132,53 @@ fn exact_paths_never_read_the_named_file_or_other_records() {
 }
 
 #[test]
+fn file_ranges_use_printed_source_numbers_and_only_the_captured_file() {
+    let project = Project::new();
+    let raw = concat!(
+        "./src/a.rs\r\n7 fn start() {\r\n101     captured();\r\n300 }\r\n",
+        "src/a.rs.bak\r\n101 adjacent\r\n",
+        "=== src/b.rs ===\r\n101 other\r\n",
+        "--- src/a.rs ---\r\n0101:second\r\n104:last",
+    );
+    let id = project.save("numbered-source", raw);
+    project.check(&id, &["--file", "src/a.rs", "--lines", "8:100"], "");
+    assert_eq!(project.recovered(), 0);
+    project.check(
+        &id,
+        &["--file", "src/a.rs", "--lines", "100:103"],
+        "101     captured();\r\n0101:second\r\n",
+    );
+    project.check(&id, &["--lines", "3:3"], "101     captured();\r\n");
+    project.check(
+        &id,
+        &["--file", "./src/a.rs", "--lines", "7:7"],
+        "7 fn start() {\r\n",
+    );
+    project.check(
+        &id,
+        &["--lines", "104:104", "--file", "src/a.rs"],
+        "104:last",
+    );
+    project.check(&id, &["--full"], raw);
+    assert_eq!(project.recovered(), 1);
+    for range in ["0:1", "2:1", "1:2:3"] {
+        assert!(
+            !project
+                .show(&id, &["--file", "src/a.rs", "--lines", range])
+                .status
+                .success()
+        );
+    }
+    let hits = "src/a.rs:4:3:old\nsrc/b.rs:7:foreign\nsrc/a.rs:7:1:match\n";
+    let id = project.save("rg", hits);
+    project.check(
+        &id,
+        &["--file", "src/a.rs", "--lines", "7:8"],
+        "src/a.rs:7:1:match\n",
+    );
+}
+
+#[test]
 fn counted_header_lookalikes_belong_to_the_current_file() {
     let project = Project::new();
     let patch = concat!(

@@ -270,6 +270,11 @@ fn display_pipeline_hooks_share_the_offline_proposal_and_never_execute_it() {
         ),
         ("git diff --numstat -- backend | Out-String", "git-diff"),
         (
+            "Get-Content src/main.rs | Where-Object { $_ -notmatch '警告|error' } | Out-String",
+            "file-read",
+        ),
+        ("gc -Raw '文 path.rs' | Out-String", "file-read"),
+        (
             "Get-Content -LiteralPath '文 path.txt' -Encoding UTF8 | Select-Object -Skip 10 -First 50",
             "file-read",
         ),
@@ -319,6 +324,128 @@ fn display_pipeline_hooks_share_the_offline_proposal_and_never_execute_it() {
         );
     }
     assert_eq!(fixture.snapshot(), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_preserves_utf8_and_the_native_exit_code_after_a_merge() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let fixture = Fixture::marked();
+    let tools = fixture.temp.path().join("tools");
+    let source = tools.join("synthetic.rs");
+    put(
+        &source,
+        r#"
+use std::{fs::OpenOptions, io::Write};
+fn main() {
+    assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), ["test"]);
+    OpenOptions::new().append(true).create(true).open("calls").unwrap().write_all(b"x").unwrap();
+    println!("synthetic 输出");
+    eprintln!("error: fixture failed");
+    std::process::exit(43);
+}
+"#,
+    );
+    let compiled = Command::new("rustc")
+        .current_dir(&tools)
+        .args(["--edition", "2024", "synthetic.rs", "-o", "cargo.exe"])
+        .output()
+        .unwrap();
+    assert!(compiled.status.success(), "{compiled:?}");
+
+    put(&fixture.project.join("文 件.rs"), "ignored\n中文 🦀\n");
+    let filename = "synthetic localized sample 文.rs";
+    put(
+        &fixture.project.join(filename),
+        "before\nneedle 中文\nafter\n".repeat(6),
+    );
+    let read = "gc -Encoding UTF8 -Last 1 '文 件.rs' | where { $_ -match '中文' }";
+    let matches = format!(
+        "sls -Path '{filename}' -Encoding UTF8 -Pattern 'needle' -SimpleMatch -Context 1,1"
+    );
+    let build = "cargo test 2>&1 | select -Last 8";
+    let proposal = |input: &str| {
+        let output = fixture.ok(&["rewrite", input]);
+        let command = output["command"].as_str().unwrap();
+        assert!(command.starts_with(input));
+        command.to_owned()
+    };
+    let read = proposal(read);
+    let matches = proposal(&matches);
+    let build = proposal(build);
+    let path = std::env::join_paths([
+        tools.as_path(),
+        Path::new(env!("CARGO_BIN_EXE_keel")).parent().unwrap(),
+    ])
+    .unwrap();
+    for (index, shell) in ["powershell.exe", "pwsh.exe"].iter().enumerate() {
+        let cli = fixture.command();
+        let result = Command::new(shell)
+            .creation_flags(CREATE_NO_WINDOW)
+            .current_dir(&fixture.project)
+            .env_clear()
+            .envs(cli.get_envs().filter_map(|(key, value)| Some((key, value?))))
+            .envs(["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"].into_iter()
+                .filter_map(|key| Some((key, std::env::var_os(key)?))))
+            .env("KEEL_COMPACT_AUTO_SYNC", "off")
+            .env("PATH", &path)
+            .env("TEMP", fixture.temp.path())
+            .env("TMP", fixture.temp.path())
+            .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!(
+                "[Console]::InputEncoding = [Text.UTF8Encoding]::new($true)\n\
+                 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n\
+                 $old = $OutputEncoding\n\
+                 $global:LASTEXITCODE = 17\n\
+                 {read}\n\
+                 if (!$? -or $LASTEXITCODE -ne 17) {{ exit 45 }}\n\
+                 {matches}\n\
+                 if (!$? -or $LASTEXITCODE -ne 17) {{ exit 47 }}\n\
+                 {build}\n\
+                 $success = $?\n\
+                 if ([Console]::InputEncoding.GetPreamble().Length -ne 3 -or $old -ne $OutputEncoding) {{ exit 46 }}\n\
+                 if ($success) {{ exit 0 }} else {{ exit $LASTEXITCODE }}"
+            ))
+            .stdin(Stdio::null())
+            .output();
+        if index == 1
+            && result
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            eprintln!("pwsh.exe unavailable, checked Windows PowerShell only");
+            continue;
+        }
+        let result = result.unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(
+            result.status.code(),
+            Some(43),
+            "{shell}: {stdout}\n{stderr}"
+        );
+        assert_eq!(
+            fs::read(fixture.project.join("calls")).unwrap(),
+            vec![b'x'; index + 1]
+        );
+        for evidence in [
+            "中文 🦀",
+            "synthetic 输出",
+            "fixture failed",
+            "  1:before",
+            "> 2:needle 中文",
+            "  18:after",
+        ] {
+            assert!(stdout.contains(evidence), "{shell}: {stdout}\n{stderr}");
+        }
+        assert_eq!(stdout.matches(filename).count(), 1, "{shell}: {stdout}");
+        assert_eq!(stdout.matches("needle 中文").count(), 6);
+        assert!(!stdout.contains(['\u{feff}', '\u{fffd}']) && !stdout.contains("ignored"));
+        println!("verified {shell}: UTF-8, one call, exit 43");
+    }
 }
 
 #[test]
@@ -660,7 +787,7 @@ fn shell_hooks_share_compound_rewrites_and_skip_unsafe_or_machine_input() {
         #[cfg(windows)]
         "cat src/compact.rs",
         "cd",
-        "Get-ChildItem",
+        "Get-ChildItem Env:",
         "command git status",
         "env git status",
         "sudo git status",

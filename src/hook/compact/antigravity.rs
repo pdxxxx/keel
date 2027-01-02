@@ -95,6 +95,12 @@ pub(super) fn rewrite(payload: &Value, conflicts: &Conflicts) -> Option<Value> {
     {
         return None;
     }
-    let command = rewritten(args["CommandLine"].as_str()?, conflicts, TOOL)?;
+    let command = rewritten(
+        args["CommandLine"].as_str()?,
+        conflicts,
+        Host::Antigravity,
+        TOOL,
+        &args["Shell"],
+    )?;
     Some(json!({"overwrite":{"CommandLine":command}}))
 }

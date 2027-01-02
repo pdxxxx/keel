@@ -1,4 +1,5 @@
 use super::{UNAVAILABLE, chunks};
+use crate::compact::filters::numbered;
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use std::{
@@ -9,6 +10,13 @@ use std::{
 const BLOCK: usize = 16 * 1024;
 const INVALID: &str = "Expected one valid --file PATH, --match LITERAL or --errors selector";
 
+fn relative_spelling(mut path: &str) -> &str {
+    while let Some(rest) = path.strip_prefix("./").or_else(|| path.strip_prefix(".\\")) {
+        path = rest;
+    }
+    path
+}
+
 pub(super) enum Filter {
     File(FileRecords),
     Literal(String),
@@ -16,12 +24,23 @@ pub(super) enum Filter {
 }
 
 impl Filter {
-    pub(super) fn new(file: Option<&str>, literal: Option<&str>, errors: bool) -> Result<Self> {
+    pub(super) fn new(
+        file: Option<&str>,
+        literal: Option<&str>,
+        errors: bool,
+        range: Option<(usize, usize)>,
+    ) -> Result<Self> {
+        ensure!(range.is_none() || file.is_some(), INVALID);
         match (file, literal, errors) {
             (Some(path), None, false) => {
+                ensure!(path.len() <= 4096, INVALID);
+                let path = if range.is_some() {
+                    relative_spelling(path)
+                } else {
+                    path
+                };
                 ensure!(
-                    path.len() <= 4096
-                        && path.trim() == path
+                    path.trim() == path
                         && !path.contains([':', '"'])
                         && !path.contains(" -> ")
                         && !path.chars().any(char::is_control)
@@ -32,6 +51,7 @@ impl Filter {
                 );
                 Ok(Self::File(FileRecords {
                     path: path.to_owned(),
+                    range,
                     ..FileRecords::default()
                 }))
             }
@@ -78,15 +98,18 @@ fn diagnostic(line: &str, remaining: &mut usize) -> bool {
     false
 }
 
-fn standalone(line: &str, path: &str) -> bool {
-    if let Some((number, _)) = line
+fn hit_number(line: &str, path: &str) -> Option<usize> {
+    let (number, _) = line
         .strip_prefix(path)
         .and_then(|tail| tail.strip_prefix(':'))
-        .and_then(|tail| tail.split_once(':'))
-    {
-        return number.bytes().all(|byte| byte.is_ascii_digit())
-            && number.parse::<u64>().is_ok_and(|value| value > 0);
+        .and_then(|tail| tail.split_once(':'))?;
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    number.parse().ok().filter(|n| *n > 0)
+}
+
+fn status_record(line: &str, path: &str) -> bool {
     if let Some(columns) = line
         .strip_suffix(path)
         .and_then(|prefix| prefix.strip_suffix(' '))
@@ -116,6 +139,8 @@ fn standalone(line: &str, path: &str) -> bool {
 #[derive(Default)]
 pub(super) struct FileRecords {
     path: String,
+    range: Option<(usize, usize)>,
+    in_source: bool,
     prefix: String,
     git: Option<bool>,
     old: Option<String>,
@@ -142,6 +167,17 @@ fn preamble(line: &str) -> bool {
 }
 
 impl FileRecords {
+    fn source_record(&mut self, line: &str, complete: bool) -> Option<usize> {
+        if self.in_source
+            && let Some((number, _)) = numbered::numbered_line(line)
+        {
+            return Some(number);
+        }
+        self.in_source =
+            complete && numbered::header(line).map(relative_spelling) == Some(&self.path);
+        hit_number(line, &self.path)
+    }
+
     fn record(
         &mut self,
         raw: &str,
@@ -149,7 +185,15 @@ impl FileRecords {
         emit: &mut impl FnMut(&str) -> io::Result<()>,
     ) -> io::Result<bool> {
         let line = raw.trim_end_matches(['\r', '\n']);
+        // A range combined with --file refers to printed source numbers, not
+        // transcript offsets. Missing lines are never read from the working tree.
+        if let Some((first, last)) = self.range {
+            return Ok(self
+                .source_record(line, complete)
+                .is_some_and(|n| (first..=last).contains(&n)));
+        }
         if let Some(header) = line.strip_prefix("diff --git ") {
+            self.in_source = false;
             self.prefix.clear();
             self.hunk = None;
             self.selected = false;
@@ -162,10 +206,12 @@ impl FileRecords {
             return Ok(false);
         }
         if let Some(old) = line.strip_prefix("--- ")
+            && !line.ends_with(" ---")
             && self
                 .hunk
                 .is_none_or(|(old_remaining, _)| old_remaining == 0)
         {
+            self.in_source = false;
             let unfinished = self.hunk.is_some_and(|counts| counts != (0, 0));
             self.hunk = None;
             self.selected = false;
@@ -230,7 +276,7 @@ impl FileRecords {
             self.selected = false;
             return Ok(false);
         }
-        Ok(standalone(line, &self.path))
+        Ok(self.source_record(line, complete).is_some() || status_record(line, &self.path))
     }
 }
 

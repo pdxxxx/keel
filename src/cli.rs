@@ -82,7 +82,7 @@ enum Action {
         #[arg(
             long,
             required = true,
-            help = "cargo-test, cargo-build, git-status, git-diff, git-log, pytest, node-test, rg, file-read, file-list, ops-table, json, log or generic"
+            help = "cargo-test, cargo-build, developer, git-status, git-diff, git-log, pytest, node-test, rg, file-read, file-list, file-table, numbered-source, select-string, ops-table, gh-view, gh-source, json, log or generic"
         )]
         format: Option<String>,
     },
@@ -273,9 +273,9 @@ enum Output {
         full: bool,
         #[arg(
             long,
-            group = "selection",
+            conflicts_with_all = ["full", "literal", "errors"],
             value_name = "A:B",
-            help = "Show inclusive lines, numbered from 1"
+            help = "Show inclusive lines from 1, or original source numbers with --file"
         )]
         lines: Option<String>,
         #[arg(
@@ -709,19 +709,13 @@ impl Cli {
         ) && !self.json
             && (result.truncated || child_ok == Some(false))
         {
-            let short_id = &id[..id.len().min(8)];
-            let reason = if result.omitted_lines > 0 {
-                format!("{} lines omitted", result.omitted_lines)
-            } else if result.truncated {
-                "output truncated".to_owned()
-            } else {
-                "command failed".to_owned()
-            };
-            let newline = if result.stderr_unterminated { "\n" } else { "" };
-            let _ = writeln!(
-                io::stderr().lock(),
-                "{newline}[keel: {reason} | full: keel output show {short_id}]"
+            let hint = compact::recovery_hint(
+                &id,
+                result.omitted_lines,
+                result.truncated,
+                result.stderr_unterminated,
             );
+            let _ = io::stderr().lock().write_all(hint.as_bytes());
         }
     }
 
@@ -1123,7 +1117,7 @@ pub(crate) fn run() -> Result<()> {
             format: Some(format),
             ..
         } => {
-            cli.record_completion(compact::filter(format, capture_root)?, None);
+            cli.record_completion(compact::filter(format, capture_root, !cli.json)?, None);
             Ok(())
         }
         Action::Output(Output::List) => {
@@ -1145,6 +1139,7 @@ pub(crate) fn run() -> Result<()> {
                     file.as_deref(),
                     literal.as_deref(),
                     *errors,
+                    lines.as_deref(),
                 )?
             } else {
                 crate::compact_store::show(root, id, *full, lines.as_deref())?

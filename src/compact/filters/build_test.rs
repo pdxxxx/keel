@@ -83,7 +83,71 @@ fn recovery_notice(line: &str) -> bool {
     line.starts_with("[keel: ") && NOTICE.is_match(line)
 }
 
+// Exit reports may be prefixed with normal progress markers (npm verbose,
+// CI job names) or indented like rustfmt context.
+pub(super) fn termination(row: &str) -> bool {
+    static STATUS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i-u)\b(?:exit(?:ed)?[ _-](?:code|status)|npm (?:verbose|info) (?:exit|code)",
+            r"|terminated|killed|sig(?:kill|term|abrt|segv)|process completed)\b"
+        ))
+        .unwrap()
+    });
+    STATUS.is_match(row)
+}
+
+// rustfmt emits plain "Diff in <file>:<line>:" headers, including drive
+// letters on Windows. Only suppress unchanged context inside these hunks.
+// In particular, don't feed lines from the source through test/log rules.
+fn rustfmt_diff(text: &str) -> Option<Output> {
+    fn header(row: &str) -> bool {
+        row.strip_prefix("Diff in ")
+            .and_then(|s| s.strip_suffix(':'))
+            .and_then(|s| s.rsplit_once(':'))
+            .is_some_and(|(file, n)| !file.is_empty() && n.parse::<usize>().is_ok_and(|n| n > 0))
+    }
+    if !text.lines().any(header) {
+        return None;
+    }
+    let mut out = Output::default();
+    let mut hunk = false;
+    let (mut hunks, mut added, mut removed) = (0, 0, 0);
+    for row in text.lines() {
+        if header(row) {
+            hunk = true;
+            hunks += 1;
+        } else if hunk && row.starts_with('+') {
+            added += 1;
+        } else if hunk && row.starts_with('-') {
+            removed += 1;
+        } else if hunk
+            && row.starts_with(' ')
+            && !termination(row)
+            && !super::powershell::diagnostic(row)
+        {
+            if !is_proof_or_critical(row) {
+                out.omitted += 1;
+                continue;
+            }
+        } else {
+            hunk = false;
+        }
+        out.push(row);
+    }
+    if added + removed == 0 || out.omitted == 0 {
+        return Some(Output::default());
+    }
+    out.lines
+        .insert(0, format!("rustfmt: {hunks} hunks (+{added} -{removed})"));
+    Some(out)
+}
+
 pub(super) fn build(family: Family, text: &str, code: Option<i32>, c: &CompactConfig) -> Output {
+    if family == Family::Developer
+        && let Some(diff) = rustfmt_diff(text)
+    {
+        return diff;
+    }
     static INSTALL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"^(?:added |installed |Installed )?([0-9]+) packages?(?:, and audited [0-9]+ packages?)? in ([0-9.]+[a-z]+)"
@@ -101,7 +165,7 @@ pub(super) fn build(family: Family, text: &str, code: Option<i32>, c: &CompactCo
         let line = row.trim();
         if cargo_success && recovery_notice(line) {
             nested_notices.push(row);
-        } else if proof(line) {
+        } else if proof(line) || termination(line) || code.is_none() && is_proof_or_critical(line) {
             out.push(row);
         } else if line.starts_with("# Subtest: ")
             && rows
@@ -195,7 +259,7 @@ pub(super) fn build(family: Family, text: &str, code: Option<i32>, c: &CompactCo
         } else {
             // Unknown lines may be assertion diffs, expected/actual values,
             // failing case names or output from a compiler we haven't seen.
-            if code.is_some_and(|v| v != 0) {
+            if code != Some(0) {
                 out.push(row);
             } else {
                 out.line(row, c.max_line_chars);
@@ -236,7 +300,11 @@ pub(super) fn build(family: Family, text: &str, code: Option<i32>, c: &CompactCo
     {
         out.push(format!("[{} routine lines omitted]", out.omitted));
     }
-    out.cluster();
+    // A final display pipeline has no producer status. Repeated diagnostics
+    // can refer to distinct locations, including the actual terminating error.
+    if code.is_some() {
+        out.cluster();
+    }
     out
 }
 
@@ -279,6 +347,32 @@ fn summarize(out: &mut Output, summaries: &[&str], cargo_success: bool) {
 #[cfg(test)]
 mod tests {
     use super::super::{Family, fixture};
+
+    #[test]
+    fn rustfmt_keeps_locations_all_edits_and_indented_termination() {
+        let context = "     let otherwise_unchanged_value = current();\n".repeat(3);
+        let ending = "    Process completed with exit code 37.\n    at fixture.js:12:1\n";
+        let input = format!(
+            "Diff in C:\\src dir\\demo.rs:87:\n{context}-    let a=1;\n+    let a = 1;\n     assert!(ok);\n{context}{ending}"
+        );
+        for code in [None, Some(1)] {
+            let result = super::super::compress(
+                Family::Developer,
+                Some("cargo fmt --check"),
+                &input,
+                code,
+                &Default::default(),
+            );
+            assert_eq!(result.omitted_lines, 6);
+            assert!(
+                result
+                    .display
+                    .contains("Diff in C:\\src dir\\demo.rs:87:\n-    let a=1;\n+    let a = 1;\n")
+            );
+            assert!(result.display.contains("     assert!(ok);\n"));
+            assert!(result.display.ends_with(ending));
+        }
+    }
 
     #[test]
     fn tap_removes_passing_metadata_but_keeps_assertion_fields() {

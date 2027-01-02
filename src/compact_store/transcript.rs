@@ -54,8 +54,12 @@ impl Stream {
         }
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.root.is_some() && !self.failed
+    }
+
     pub(crate) fn push(&mut self, text: &str) {
-        if self.root.is_none() || self.failed || text.is_empty() {
+        if !self.enabled() || text.is_empty() {
             return;
         }
         if !valid(text, self.last == Some(b'\r')) || self.append(text.as_bytes()).is_err() {

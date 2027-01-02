@@ -1,4 +1,7 @@
-use super::Profile;
+use super::{
+    Profile,
+    developer::{self, SearchInput},
+};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::path::Path;
@@ -137,23 +140,8 @@ pub(super) enum Kind {
     Ordinary,
 }
 
-// Native arguments can include absolute paths and regex punctuation outside
-// the shell recognizer's operand grammar. Still validate each display option.
-fn rg_display_flag(arg: &str, next: Option<&str>) -> bool {
-    let (flag, value) = arg
-        .split_once('=')
-        .unwrap_or((arg, next.unwrap_or_default()));
-    match flag {
-        "--sort" | "--sortr" => super::developer::rg_sort(flag, value),
-        "--glob" | "--iglob" => !value.is_empty(),
-        "-A" | "-B" | "-C" | "--after-context" | "--before-context" | "--context" => {
-            super::developer::count(value)
-        }
-        _ => ["-A", "-B", "-C"].iter().any(|prefix| {
-            arg.strip_prefix(prefix)
-                .is_some_and(super::developer::count)
-        }),
-    }
+fn arguments(args: &[OsString]) -> Option<Vec<&str>> {
+    args.iter().map(|arg| arg.to_str()).collect()
 }
 
 impl Family {
@@ -235,20 +223,21 @@ impl Family {
                 Some("build" | "b" | "check" | "c" | "clippy") => Self::CargoBuild,
                 _ => Self::Generic,
             },
-            "git" => {
-                let subcommand = if first == Some("--no-pager") {
-                    args.get(1).and_then(|arg| arg.to_str())
-                } else {
-                    first
-                };
-                match subcommand {
-                    Some("status") => Self::GitStatus,
-                    Some("diff") => Self::GitDiff,
-                    Some("log" | "show") => Self::GitLog,
-                    Some("grep") => Self::Rg,
-                    _ => Self::Generic,
-                }
-            }
+            // Classify before validating options. Falling back to the opt-in
+            // generic filter on e.g. a prefixed diff --numstat would lose its
+            // machine-output bypass.
+            "git" => arguments(args)
+                .and_then(|args| {
+                    let git = developer::git_command(&args)?;
+                    Some(match git.command {
+                        "status" => Self::GitStatus,
+                        "diff" => Self::GitDiff,
+                        "log" | "show" => Self::GitLog,
+                        "grep" => Self::Rg,
+                        _ => return developer::git(git, SearchInput::Native),
+                    })
+                })
+                .unwrap_or(Self::Generic),
             "pytest" | "py.test" => Self::Pytest,
             "python" | "python3"
                 if first == Some("-m") && args.get(1).is_some_and(|arg| arg == "pytest") =>
@@ -256,7 +245,6 @@ impl Family {
                 Self::Pytest
             }
             "node" if first == Some("--test") => Self::NodeTest,
-            "rg" if args.iter().any(|arg| arg == "--files") => Self::Generic,
             "rg" => Self::Rg,
             _ => Self::Generic,
         };
@@ -276,19 +264,30 @@ impl Family {
         if matches!(self, Self::OpsTable | Self::OpsLog) {
             return !terminal;
         }
-        let pager_index = if argv.get(1).is_some_and(|arg| arg == "-C") {
-            3
-        } else {
-            1
-        };
-        if matches!(self, Self::GitDiff | Self::GitLog)
-            && terminal
-            && argv.get(pager_index).is_none_or(|arg| arg != "--no-pager")
-        {
-            return false;
+        if matches!(
+            self,
+            Self::Rg | Self::GitDiff | Self::GitLog | Self::GitStatus
+        ) {
+            let Some((name, args)) = Self::program(argv) else {
+                return false;
+            };
+            let Some(args) = arguments(args) else {
+                return false;
+            };
+            return match name {
+                "rg" => {
+                    self == Self::Rg && developer::ripgrep(&args, SearchInput::Native).is_some()
+                }
+                "git" => developer::git_command(&args).is_some_and(|git| {
+                    (!terminal || self == Self::GitStatus || git.no_pager)
+                        && developer::git(git, SearchInput::Native) == Some(self)
+                }),
+                "grep" => Self::validated(argv) == Some(self),
+                _ => false,
+            };
         }
         let args = &argv[1..];
-        args.iter().enumerate().all(|(index, arg)| {
+        args.iter().all(|arg| {
             let Some(arg) = arg.to_str() else {
                 return false;
             };
@@ -337,43 +336,11 @@ impl Family {
                         .strip_prefix("--test-threads=")
                         .is_some_and(|value| value.parse::<u16>().is_ok())
                 }
-                Self::GitStatus | Self::GitDiff | Self::GitLog => matches!(
-                    arg,
-                    "--no-pager"
-                        | "--cached"
-                        | "--staged"
-                        | "--no-color"
-                        | "--no-ext-diff"
-                        | "--no-renames"
-                        | "--oneline"
-                        | "--no-merges"
-                        | "--stat"
-                        | "--all"
-                        | "-n"
-                        | "--"
-                ),
                 Self::Pytest => matches!(
                     arg,
                     "-q" | "-v" | "-vv" | "-m" | "-k" | "-x" | "--" | "--disable-warnings"
                 ),
                 Self::NodeTest => arg == "--test",
-                Self::Rg => {
-                    matches!(
-                        arg,
-                        "-n" | "-i"
-                            | "-F"
-                            | "-g"
-                            | "-w"
-                            | "-l"
-                            | "--hidden"
-                            | "--line-number"
-                            | "--ignore-case"
-                            | "--fixed-strings"
-                            | "--no-pager"
-                            | "--"
-                    ) || matches!(Self::program(argv), Some(("rg", _)))
-                        && rg_display_flag(arg, args.get(index + 1).and_then(|s| s.to_str()))
-                }
                 _ => false,
             }
         }) || Self::validated(argv) == Some(self)

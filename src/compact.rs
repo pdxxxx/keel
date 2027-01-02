@@ -15,6 +15,21 @@ pub use reducer::{Outcome, Reducer, Summary, finish};
 pub use rewrite::{RewriteOutcome, rewrite_command};
 pub use runner::{Completion, filter, run};
 
+// Keep the display budget and the emitted notice in sync, including the
+// optional newline that separates the notice from an unterminated stderr.
+pub(crate) fn recovery_hint(id: &str, omitted: usize, truncated: bool, newline: bool) -> String {
+    let short = &id[..id.len().min(8)];
+    let reason = if omitted != 0 {
+        format!("{omitted} lines omitted")
+    } else if truncated {
+        "output truncated".to_owned()
+    } else {
+        "command failed".to_owned()
+    };
+    let prefix = if newline { "\n" } else { "" };
+    format!("{prefix}[keel: {reason} | full: keel output show {short}]\n")
+}
+
 // Internal block encoding choices. Only the adaptive strategy is used by the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Profile {

@@ -214,8 +214,10 @@ impl OutputProject {
         file: Option<&str>,
         literal: Option<&str>,
         errors: bool,
+        lines: Option<&str>,
     ) -> Result<Recovery> {
-        let filter = select::Filter::new(file, literal, errors)?;
+        let range = lines.map(line_range).transpose()?;
+        let filter = select::Filter::new(file, literal, errors, range)?;
         let mut recovery = recover(self.0, id, true, None)?;
         recovery.filter = Some(filter);
         Ok(recovery)

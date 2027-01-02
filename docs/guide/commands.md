@@ -58,6 +58,7 @@ keel run --full -- cargo test --locked
 keel compact --format cargo-test < tests.log
 keel output list --json
 keel output show <id> --lines 1:20
+keel output show <id> --file src/main.rs --lines 80:100
 keel gain --project --daily --json
 ```
 

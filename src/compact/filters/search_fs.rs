@@ -8,6 +8,33 @@ use std::{
 };
 
 pub(super) fn search(text: &str, c: &CompactConfig) -> Output {
+    with_statistics(text, |records| matches(records, c))
+}
+
+// rg --stats appends a separate paragraph. Keep the footer in place and
+// outside both budgets, even if a display stage selected only part of it.
+fn with_statistics(text: &str, render: impl FnOnce(&str) -> Output) -> Output {
+    let Some((records, stats)) = text.rsplit_once("\n\n") else {
+        return render(text);
+    };
+    let mut rows = stats.lines();
+    let mut count = |suffix: &str| {
+        rows.next()
+            .and_then(|row| row.strip_suffix(suffix))
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+    };
+    if !count(" matches") || !count(" matched lines") {
+        return render(text);
+    }
+    let mut out = render(records);
+    if !out.lines.is_empty() {
+        out.push("");
+        out.push(stats.strip_suffix('\n').unwrap_or(stats));
+    }
+    out
+}
+
+fn matches(text: &str, c: &CompactConfig) -> Output {
     let mut out = Output::default();
     let mut counts = HashMap::new();
     let mut active = None;
@@ -139,6 +166,10 @@ fn noise(path: &str) -> Option<&str> {
 }
 
 pub(super) fn list(text: &str, c: &CompactConfig) -> Output {
+    with_statistics(text, |records| entries(records, c))
+}
+
+fn entries(text: &str, c: &CompactConfig) -> Output {
     let mut out = Output::default();
     let mut groups = BTreeMap::<String, Vec<String>>::new();
     let mut counts = BTreeMap::<String, usize>::new();
@@ -266,6 +297,40 @@ pub(super) fn read(text: &str, c: &CompactConfig) -> Output {
 mod tests {
     use super::super::{Family, compress, fixture};
     use super::*;
+
+    #[test]
+    fn previews_and_statistics_survive_exhausted_match_and_list_budgets() {
+        let path = "src/long enough path/file.rs";
+        let stats = "\n9 matches\n9 matched lines\n2 files searched\n";
+        let mut raw = (1..=7)
+            .map(|n| format!("{path}:{n}:07:hit\n"))
+            .collect::<String>();
+        let markers = format!(
+            "{path}:8:07:preview [... 3 more matches]\n{path}:9:03:preview [Omitted end of long line]\n"
+        );
+        raw.push_str(&markers);
+        raw.push_str(stats);
+        let display = compress(Family::Rg, None, &raw, None, &Default::default());
+        assert_eq!(display.omitted_lines, 1);
+        assert!(
+            display
+                .display
+                .ends_with(&format!("  ... (+1 more in file)\n{markers}{stats}"))
+        );
+
+        let files = format!("{path}\nsrc/long enough path/second.rs\n{stats}");
+        let display = compress(
+            Family::Rg,
+            Some("rg --files --stats"),
+            &files,
+            None,
+            &Default::default(),
+        );
+        assert_eq!(
+            display.display,
+            format!("src/long enough path/: file.rs, second.rs\n{stats}")
+        );
+    }
 
     #[test]
     fn two_hundred_hits_group_by_path_and_budget_both_axes() {

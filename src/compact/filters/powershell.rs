@@ -1,13 +1,45 @@
-//! Final text already rendered by PowerShell. Operations have no recoverable
-//! transcript, so never sample rows, shorten identifiers or fold repetitions.
+//! Final text already rendered by PowerShell. Never sample operations rows.
 use super::Output;
 use regex::Regex;
 use std::sync::LazyLock;
 
+/// MatchInfo uses "> " for a match and "  " for its context. Keep every
+/// marker, line number and body, sharing only consecutive file prefixes.
+/// Piped text can lack locations altogether. Do not infer them from order.
+pub(super) fn matches(text: &str, _: &super::CompactConfig) -> Output {
+    static LOCATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(> |  )?((?:[a-zA-Z]:[\\/])?[^:\r\n]+):([1-9][0-9]*:.*)$").unwrap()
+    });
+    let mut out = Output::default();
+    let mut current = None;
+    let mut saved = 0;
+    for row in text.lines() {
+        if diagnostic(row) {
+            return Output::default();
+        }
+        let Some(parts) = LOCATION.captures(row) else {
+            current = None;
+            out.push(row);
+            continue;
+        };
+        let path = parts.get(2).unwrap().as_str();
+        if current != Some(path) {
+            out.push(path);
+            current = Some(path);
+        } else {
+            saved += path.chars().count() + 1;
+        }
+        let marker = parts.get(1).map_or("", |m| m.as_str());
+        out.push(format!("{marker}{}", &parts[3]));
+    }
+    // A few repeated short paths don't pay for even a recovery notice.
+    if saved < 96 { Output::default() } else { out }
+}
+
 pub(super) fn diagnostic(row: &str) -> bool {
     static DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"^[ \t]*(?:(?i-u:(?:[a-z]+-[a-z]+|gc|gci|dir|ls|cat|head|tail|rg|",
+            r"^[ \t]*(?:(?i-u:(?:[a-z]+-[a-z]+|gc|gci|sls|gps|select|sort|where|dir|ls|cat|head|tail|rg|",
             r"errors?|warnings?|fatal|exception|categoryinfo|fullyqualifiederrorid)[ \t]*:",
             r"|\+ +(?:CategoryInfo|FullyQualifiedErrorId)|At line:)|所在位置|错误[:：]|警告[:：])"
         ))
@@ -149,4 +181,49 @@ fn properties(text: &str) -> Option<String> {
         }
     }
     Some(display)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{CompactConfig, Family, pipeline};
+
+    #[test]
+    fn match_info_shares_paths_without_losing_context_diagnostics_or_crlf() {
+        let view = |input: &str| {
+            pipeline(
+                Family::Log,
+                "select-string",
+                input,
+                &CompactConfig::default(),
+            )
+        };
+        let file = r"C:\samples\long source directory\组件.rs";
+        let second = r"src\other module.rs";
+        let mut raw = String::new();
+        let mut expected = format!("{file}\r\n");
+        for (i, marker) in ["  ", "> ", "  ", "  ", "> ", "  "].into_iter().enumerate() {
+            raw.push_str(&format!(
+                "{marker}{file}:{i}:  x:y: 中文 {i}\r\n",
+                i = i + 1
+            ));
+            expected.push_str(&format!("{marker}{i}:  x:y: 中文 {i}\r\n", i = i + 1));
+        }
+        raw.push_str(&format!("{second}:91:    error: keep this\r\n"));
+        expected.push_str(&format!("{second}\r\n91:    error: keep this\r\n"));
+        let result = view(&raw);
+        assert!(result.applied && !result.truncated);
+        assert_eq!(result.omitted_lines, 0);
+        assert_eq!(result.display, expected);
+        for input in [
+            "a:1:one\na:2:two\n".to_owned(),
+            "  before\n> hit\n  after\n".repeat(100),
+            format!("{raw}sls: Cannot find path 'missing'\r\n"),
+            format!("{raw}Select-String : invalid pattern\r\n"),
+            format!("{raw}错误：无法读取\r\n"),
+        ] {
+            let result = view(&input);
+            assert!(!result.applied);
+            assert_eq!(result.display, input);
+        }
+    }
 }

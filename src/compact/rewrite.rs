@@ -2,6 +2,20 @@
 //! string. In particular, never reproduce shell quoting from a parsed argv.
 
 mod display;
+mod numbered;
+
+pub(crate) use display::powershell::filter as powershell_filter;
+
+/// Some Windows hosts use "Bash" for the system shell. An alias alone
+/// cannot tell us whether a PowerShell-only stage will parse there.
+pub(crate) fn has_powershell_stage(command: &str) -> bool {
+    lex(command).segments.iter().any(|segment| {
+        segment.words.first().is_some_and(|word| {
+            display::powershell::canonical(&word.text)
+                .is_some_and(|name| word.text.eq_ignore_ascii_case(name))
+        })
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RewriteOutcome {
@@ -55,6 +69,8 @@ struct Script {
     segments: Vec<Segment>,
     unsupported: bool,
     redirected: bool,
+    stderr_merge: Option<usize>,
+    predicate: bool,
 }
 
 fn lex(command: &str) -> Script {
@@ -136,16 +152,34 @@ fn lex(command: &str) -> Script {
                     || w.text.trim_end_matches('@').ends_with(['=', ',', ':', ']'])
             })
         {
-            script.unsupported = true;
+            if part.piped
+                && part.words.len() == 1
+                && display::powershell::is_where(&part.words[0].text)
+            {
+                // Only the full display recognizer may validate this block.
+                script.predicate = true;
+            } else {
+                script.unsupported = true;
+            }
         }
         match ch {
             '#' if word.is_none() => while chars.next_if(|&(_, c)| c != '\n').is_some() {},
             '<' | '>' => {
-                script.redirected = true;
                 let fd = word
                     .as_ref()
                     .filter(|w| !w.text.is_empty() && w.text.bytes().all(|b| b.is_ascii_digit()));
                 let stderr = fd.is_some_and(|w| w.text == "2");
+                // Keep the exact byte position of a sole, unquoted merge.
+                // A second redirect anywhere invalidates the exception.
+                script.stderr_merge = fd
+                    .filter(|w| {
+                        !script.redirected
+                            && script.segments.is_empty()
+                            && !part.words.is_empty()
+                            && command[w.start..].starts_with("2>&1")
+                    })
+                    .map(|w| w.start);
+                script.redirected = true;
                 if fd.is_some() {
                     word = None;
                 } else {
@@ -246,7 +280,7 @@ fn assignment(word: &str) -> bool {
     })
 }
 
-fn basename(program: &str) -> String {
+pub(super) fn basename(program: &str) -> String {
     let mut name = program
         .rsplit(['/', '\\'])
         .next()
@@ -264,7 +298,7 @@ fn basename(program: &str) -> String {
 
 enum Rule<'a> {
     Prefix(&'a str),
-    Glob(globset::GlobMatcher),
+    Glob(globset::GlobMatcher, &'a str),
 }
 
 impl<'a> Rule<'a> {
@@ -283,7 +317,7 @@ impl<'a> Rule<'a> {
             .strip_suffix(":*")
             .or_else(|| pattern.strip_suffix(" *"))
             .unwrap_or(pattern);
-        if !prefix.contains(['*', '?', '[', '{']) {
+        if !prefix.contains(['*', '?', '[', '{']) || prefix == "?" && pattern.ends_with(":*") {
             return Some(Self::Prefix(prefix));
         }
         Some(
@@ -292,7 +326,7 @@ impl<'a> Rule<'a> {
                 .backslash_escape(false)
                 .build()
                 .map_or(Self::Prefix(pattern), |glob| {
-                    Self::Glob(glob.compile_matcher())
+                    Self::Glob(glob.compile_matcher(), pattern)
                 }),
         )
     }
@@ -302,7 +336,8 @@ impl<'a> Rule<'a> {
             Self::Prefix(prefix) => text
                 .get(..prefix.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(prefix)),
-            Self::Glob(glob) => glob.is_match(text),
+            // A literal PowerShell predicate can also look like glob syntax.
+            Self::Glob(glob, pattern) => glob.is_match(text) || pattern.eq_ignore_ascii_case(text),
         }
     }
 }
@@ -458,7 +493,10 @@ fn interactive(name: &str, args: &[&str]) -> bool {
 fn shell_only(name: &str, program: &str) -> bool {
     // PowerShell resolves these aliases before PATH. An explicit path or
     // executable suffix still selects the external program.
-    if cfg!(windows) && matches!(name, "cat" | "ls" | "dir") && program.eq_ignore_ascii_case(name) {
+    if program.eq_ignore_ascii_case(name)
+        && (cfg!(windows) && matches!(name, "cat" | "ls" | "dir" | "sort")
+            || matches!(name, "gps" | "select" | "group" | "ft" | "?"))
+    {
         return true;
     }
     matches!(
@@ -557,6 +595,9 @@ fn shell_only(name: &str, program: &str) -> bool {
 
 fn inspect(command: &str, rules: &[Rule<'_>], extra: &[String], depth: u8) -> RewriteOutcome {
     use RewriteOutcome::*;
+    if let Some(outcome) = numbered::rewrite(command, rules, extra) {
+        return outcome;
+    }
     let mut script = lex(command);
     let mut positions = Vec::new();
     if rules.iter().any(|rule| rule.matches(command.trim())) {
@@ -594,6 +635,14 @@ fn inspect(command: &str, rules: &[Rule<'_>], extra: &[String], depth: u8) -> Re
                 .collect::<Vec<_>>()
                 .join(" ");
             if rules.iter().any(|r| r.matches(&normalized)) {
+                return Denied;
+            }
+            if display::powershell::alias_denied(
+                &name,
+                args,
+                command.get(program.start..segment.end),
+                rules,
+            ) {
                 return Denied;
             }
         }
@@ -671,12 +720,19 @@ fn inspect(command: &str, rules: &[Rule<'_>], extra: &[String], depth: u8) -> Re
         if wrapped
             || segment.skip
             || segment.redirect.is_some()
+            || script.stderr_merge.is_some_and(|at| {
+                program.start < at
+                    && command
+                        .get(at..segment.end)
+                        .is_none_or(|s| s.trim_end() != "2>&1")
+            })
             || segment.producer
             || segment.piped
             || shell_only(&name, &program.text)
             || interactive(&name, args)
             || streaming(&name, args)
             || machine_output(args)
+            || name == "gh" && !display::github_command(command, segment, args)
             || name == "git" && args.contains(&"--numstat")
             || extra.iter().any(|item| basename(item) == name)
         {
@@ -692,7 +748,7 @@ fn inspect(command: &str, rules: &[Rule<'_>], extra: &[String], depth: u8) -> Re
         }
         positions.push(program.start);
     }
-    if script.unsupported {
+    if script.unsupported || script.predicate && !positions.is_empty() {
         return Passthrough;
     }
     if positions.is_empty() {
@@ -1060,11 +1116,409 @@ mod tests {
     }
 
     #[test]
+    fn bounded_powershell_views_keep_every_original_byte() {
+        for (input, format, render) in [
+            (
+                "  GC -First 25 -LiteralPath '文 件.rs','b.rs'  ",
+                "file-read",
+                false,
+            ),
+            ("Get-Content x.rs, y.rs -Last 1", "file-read", false),
+            ("Get-Content -Raw demo.txt | Out-String", "file-read", false),
+            (
+                "gc -Raw a.txt | Out-String -Stream -Width 120",
+                "file-read",
+                false,
+            ),
+            (
+                "gc x.rs | Where-Object { $_ -notmatch '^(//|#)' } | select -First 12",
+                "file-read",
+                false,
+            ),
+            (
+                "gc x.rs | ? {$_ -MATCH '中文|🦀'} | sort -Unique",
+                "file-read",
+                false,
+            ),
+            ("Get-ChildItem", "file-table", true),
+            (
+                "gci -File -Recurse -Force -Filter '*.rs' | where Extension -eq '.rs' | sort Length -Descending | select -First 8 Name, Length",
+                "file-table",
+                true,
+            ),
+            (
+                "Get-ChildItem -File src | Sort-Object Length -Descending | Select-Object -First 45 Name,Length | Out-String -Width 240",
+                "file-table",
+                false,
+            ),
+            ("gci | select -ExpandProperty Length", "file-table", true),
+            (
+                "gci | select -ExpandProperty LastWriteTime | Out-String -Stream",
+                "file-table",
+                false,
+            ),
+            (
+                "gci | select -ExpandProperty Name | Out-String",
+                "file-list",
+                false,
+            ),
+            (
+                "gci src -Directory | where { $_.Name -notlike '*test*' } | select -ExpandProperty FullName | Sort-Object -Unique",
+                "file-list",
+                false,
+            ),
+            (
+                "gci -Path src -Name | where { $_ -like '*.rs' }",
+                "file-list",
+                false,
+            ),
+            (
+                "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne 0 } | Sort-Object -Property WorkingSetSize -Descending | Select-Object Name, ProcessId, ParentProcessId -First 10",
+                "ops-table",
+                true,
+            ),
+            (
+                "Get-CimInstance -ClassName Win32_Process | select -ExpandProperty Name | sort -Unique",
+                "ops-table",
+                false,
+            ),
+            (
+                "gps -Id 3, 4 | group Name | sort Count -Descending | ft Name, Count",
+                "ops-table",
+                true,
+            ),
+            (
+                "Select-String -Path 'src/a.rs', 'src/b.rs' -SimpleMatch -Pattern '中文' -Context 2, 3",
+                "select-string",
+                true,
+            ),
+            (
+                "sls -Pattern 'foo|bar' -LiteralPath src/a.rs | select Path, LineNumber, Line",
+                "select-string",
+                true,
+            ),
+            (
+                "gc notes.txt | sls 'x' -SimpleMatch -Context 1 | Out-String",
+                "select-string",
+                false,
+            ),
+            (
+                "gci -File -Filter '*.rs' | sls 'foo' | Select-Object -ExpandProperty Line",
+                "select-string",
+                false,
+            ),
+            (
+                "rg --files | rg 'src/.*\\.rs$' | select -First 20",
+                "file-list",
+                false,
+            ),
+            (
+                "rg --files -g '*.rs' | rg -i foo | Select-Object -Last 10",
+                "file-list",
+                false,
+            ),
+            (
+                "rg --files src | rg -F absent | Out-String",
+                "file-list",
+                false,
+            ),
+            ("rg --files | sort -Unique", "file-list", false),
+            (
+                "cargo test 2>&1 | Select-Object -Last 40",
+                "cargo-test",
+                false,
+            ),
+            (
+                "cargo check 2>&1| where { $_ -match 'error' } | select -First 3",
+                "cargo-build",
+                false,
+            ),
+            ("node --test 2>&1 | select -Last 2", "node-test", false),
+            ("pytest 2>&1 | select -Last 3", "pytest", false),
+        ] {
+            let Rewritten(proposal) = rewrite_command(input, &[], &[]) else {
+                panic!("{input}")
+            };
+            let tail = proposal.strip_prefix(input).unwrap();
+            assert_eq!(tail.starts_with(" | Out-String -Stream"), render, "{input}");
+            assert!(
+                tail.contains(&format!("{{ keel compact --format {format} }}")),
+                "{input} {tail}"
+            );
+            assert_eq!(tail.matches("keel compact ").count(), 1);
+            check(&proposal, Passthrough);
+        }
+    }
+
+    #[test]
+    fn powershell_rejects_incomplete_or_ambiguous_views_and_redirects() {
+        for input in [
+            "gc -First 0 x",
+            "gc -Last -1 x",
+            "gc -First 1 -TotalCount 2 x",
+            "gc x -Raw -Last 2 | Out-String",
+            "gc -Path a.rs,b.json",
+            "gc 'a.rs', '$env:HOME/x'",
+            "gc 'a.rs' 'b.rs'",
+            "gc a.rs,",
+            "gc a.rs,,b.rs",
+            "gc a.rs, -Wait",
+            "gc -Path x -LiteralPath y",
+            "gc -LiteralPath env:Path",
+            "gc CON",
+            "gc '\\\\.\\pipe\\name'",
+            "gc /dev/stdin",
+            "gc file.txt -Wait",
+            "gc $path",
+            "gc -Raw foo.rs | where { $_ -match 'a' } | Out-String",
+            "gci -LiteralPath *.rs",
+            "gci -Path HKCU:\\Software",
+            "gci -FollowSymlink",
+            "gci -File -Directory",
+            "gci | where { $_.Name.ToLower() -eq 'a' }",
+            "gci | where { $_.Name -like $pattern }",
+            "gc x | where { $_ -match 'x'; Write-Host x }",
+            "gc x | where { $_ -match 'x' -or $_ -ne 'y' }",
+            "gc x | where { $_ -match \"hello $env:USER\" }",
+            "gc x | ? { Invoke-Expression $_ }",
+            "gc x | Where-Object { $_ -eq 'q' } # hidden",
+            "gc x | where { $_ -match 'x' } | Set-Content o",
+            "gc x | where { $_ -match 'x' } ; git status",
+            "gc x | sort -Unique -Unique",
+            "Get-CimInstance Win32_Process",
+            "Get-CimInstance Win32_Process | Out-String",
+            "Get-CimInstance Win32_Process | select -First 1",
+            "Get-CimInstance Win32_Process | select CommandLine",
+            "Get-CimInstance Win32_Process | select -ExpandProperty ExecutablePath",
+            "Get-CimInstance Win32_Service | select Name",
+            "Get-CimInstance Win32_Process -ComputerName host | select Name",
+            "Get-CimInstance -Query query | select Name",
+            "Get-CimInstance Win32_Process | sort CommandLine | select Name",
+            "gci | select -ExpandProperty Unknown",
+            "gci | select -ExpandProperty Name,Length",
+            "sls -Pattern needle",
+            "sls -Path x",
+            "sls -Quiet needle x",
+            "sls needle x -Context 1,2,3",
+            "sls needle x -Context -1",
+            "gc x | sls y -Path z",
+            "gci | ConvertTo-Json",
+            "rg --files | rg --files | select -First 5",
+            "rg --files | rg x path | select -First 5",
+            "rg --files | rg --json x | select -First 5",
+            "rg x 2>&1 | select -Last 2",
+            "gc x 2>&1 | select -First 1",
+            "git status 2>&1 | select -Last 4",
+            "cargo test | select -First 2 2>&1",
+            "cargo test 2>&1 | select -First 2 >file",
+            "cargo test 2>&1 | unknown",
+            "cargo test 2>&1 | select -First 2 | tee out",
+            "cargo test --message-format=json 2>&1 | select -Last 2",
+        ] {
+            check(input, Passthrough);
+        }
+        for redirect in [
+            "2>&10",
+            "2>&01",
+            "2>&",
+            "2>&2",
+            "2> &1",
+            "2 >&1",
+            "2>& 1",
+            "2>&1x",
+            "2>&1 3>&1",
+            "2>&1 2>&1",
+            "2>&1 >out",
+            "2>$null 2>&1",
+            "2>log",
+            "2>>file",
+            "2>&1 <in",
+            "2>&1 --quiet",
+            "2>&1 # ignore",
+            "*>&1",
+            ">&1",
+            "1>&2",
+            "'2'>&1",
+            "2>&'1'",
+            "2>&1.0",
+            "2>&1,",
+        ] {
+            check(
+                &format!("cargo test {redirect} | select -Last 2"),
+                Passthrough,
+            );
+        }
+    }
+
+    #[test]
+    fn local_process_filters_and_raw_github_search_stay_measurement_only() {
+        for input in [
+            r#"Get-CimInstance Win32_Process -Filter "Name = 'app.exe' OR ProcessId=42" | select Name, ProcessId, ParentProcessId, CreationDate"#,
+            r#"Get-CimInstance -Filter 'Name="工具.exe" or Name="demo.exe"' -ClassName Win32_Process | sort ProcessId | select Name,ProcessId"#,
+            "Get-CimInstance Win32_Process -Filter 'ProcessId = 13 OR ParentProcessId=27' | ft Name,ProcessId",
+        ] {
+            let Rewritten(proposal) = rewrite_command(input, &[], &[]) else {
+                panic!("{input}")
+            };
+            assert!(
+                proposal.starts_with(input) && proposal.contains("keel compact --format ops-table")
+            );
+        }
+        for predicate in [
+            "CommandLine='x'",
+            "Name like '%'",
+            "Name='a' and Name='b'",
+            "Name='$var'",
+            "ProcessId=1;drop",
+            "ProcessId=-1",
+            "ProcessId=4294967296",
+            "Name='a' OR 1=1",
+            "Name='a' OR",
+            "ParentProcessId='2'",
+        ] {
+            check(
+                &format!("Get-CimInstance Win32_Process -Filter \"{predicate}\" | select Name"),
+                Passthrough,
+            );
+        }
+        for program in ["gh", "gh.exe"] {
+            let request = format!(
+                "{program} api 'repos/org/repo/contents/src/lib.rs?ref=release/v2' -H 'Accept: application/vnd.github.raw+json'"
+            );
+            let input = format!(
+                "{request} | Select-String -Pattern 'fn ' | Select-Object -First 20 | Out-String"
+            );
+            let Rewritten(proposal) = rewrite_command(&input, &[], &[]) else {
+                panic!("{input}")
+            };
+            assert!(
+                proposal.starts_with(&input)
+                    && proposal.contains("keel compact --format gh-source")
+            );
+            assert_eq!(rewrite_command(&input, &["sls *".into()], &[]), Denied);
+            assert_eq!(
+                rewrite_command(&input, &["keel compact --format gh-source".into()], &[]),
+                Denied
+            );
+            check(&request, Rewritten(format!("{WRAPPER}{request}")));
+            for original in [request, input] {
+                check(
+                    &original.replace("'repos", "repos").replace("v2'", "v2"),
+                    Passthrough,
+                );
+                check(
+                    &original.replace("?ref=release/v2", "?other=1"),
+                    Passthrough,
+                );
+                check(&original.replace("?ref=release/v2", "?ref=.."), Passthrough);
+            }
+        }
+    }
+
+    #[test]
+    fn aliases_and_original_spellings_both_veto_proposals() {
+        for (input, patterns) in [
+            (
+                "gc a | select -First 1",
+                &[
+                    "Get-Content a | select -First 1",
+                    "gc a | Select-Object -First 1",
+                    "Get-Content a | select -First 1 | *keel compact --format file-read*",
+                ][..],
+            ),
+            (
+                "gci 'a b' | where Name -eq 'x' | select Name",
+                &[
+                    "Get-ChildItem 'a b' | ? Name -eq 'x' | select Name",
+                    "gci 'a b' | ? Name -eq 'x' | Select-Object Name | Out-String -Stream | *keel compact*",
+                ],
+            ),
+            (
+                "gci -File | where { $_.Name -match 'foo' } | sort Name | select Name",
+                &[
+                    "Get-ChildItem *",
+                    "Where-Object *",
+                    "Where-Object { $_.Name -match 'foo' }",
+                    "?:*",
+                    "Sort-Object Name",
+                    "Select-Object Name",
+                    "Out-String -Stream",
+                    "keel compact --format file-table",
+                    "Get-ChildItem *Sort-Object Name*Select-Object Name",
+                    "Get-ChildItem *Select-Object Name*keel compact*",
+                ][..],
+            ),
+            (
+                "Get-Content 'a b' | Select-String -Pattern 'needle' | Select-Object -First 4",
+                &[
+                    "gc 'a b'",
+                    "gc a b",
+                    "sls -Pattern 'needle'",
+                    "select -First 4",
+                    "keel compact --format select-string",
+                ],
+            ),
+            (
+                "cargo test 2>&1 | select -Last 10",
+                &[
+                    "cargo test",
+                    "Select-Object -Last 10",
+                    "keel compact --format cargo-test",
+                ],
+            ),
+            (
+                "rg --files | rg needle | select -First 3",
+                &["rg needle", "Select-Object *", "keel compact *"],
+            ),
+        ] {
+            for p in patterns {
+                assert_eq!(
+                    rewrite_command(input, &[format!("PowerShell({p})")], &[]),
+                    Denied,
+                    "{p}: {input}"
+                );
+            }
+        }
+        for extra in [
+            "get-childitem",
+            "Where-Object",
+            "sort-object",
+            "select-object",
+            "out-string",
+            "keel",
+        ] {
+            let input = "gci | where { $_.Name -eq 'x' } | sort Name | select Name";
+            assert_eq!(rewrite_command(input, &[], &[extra.into()]), Passthrough);
+        }
+    }
+
+    #[test]
+    fn alias_combinations_are_bounded_only_when_checking_rules() {
+        let rules = ["PowerShell(unrelated:*)".into()];
+        let at_limit = format!("gc a{}", " | select -First 1".repeat(5));
+        let over_limit = format!("{at_limit} | select -First 1");
+        assert!(matches!(
+            rewrite_command(&at_limit, &rules, &[]),
+            Rewritten(_)
+        ));
+        assert!(matches!(
+            rewrite_command(&over_limit, &[], &[]),
+            Rewritten(_)
+        ));
+        assert_eq!(rewrite_command(&over_limit, &rules, &[]), Passthrough);
+    }
+
+    #[test]
     fn ambiguous_pipeline_stages_and_non_display_consumers_are_untouched() {
         for input in [
             "unknown | head -n 10",
             "rg x | head -n 2 | unknown",
             "git log | grep x | head -n 2",
+            "rg --files src | rg -i absent",
+            "rg --files | rg needle",
+            "rg.exe --files src | rg.exe -F absent",
+            "rg --files src | rg -i absent | head -n 1",
+            "rg --files src | rg -i absent | sort",
             "rg -n x src | rg -i text",
             "rg -n x src | rg -i text src | Select-Object -First 6",
             "rg -n x src | rg -i text* | Select-Object -First 6",
@@ -1116,7 +1570,8 @@ mod tests {
             "Get-Content -LiteralPath data.json",
             "Get-Content trace.log -Wait | Select-Object -Last 5",
             "Get-Content -AsByteStream demo.txt",
-            "Get-Content -Raw demo.txt | Out-String",
+            "Get-Content -Raw demo.txt",
+            "Get-Content -Raw demo.txt | Select-Object -First 2",
             "Get-Content demo.txt | ForEach-Object { $_ }",
             "Get-Process | ConvertTo-Json",
             "Get-Process | Select-Object @{n='Name';e={$_.Name}}",

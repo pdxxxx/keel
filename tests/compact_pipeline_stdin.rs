@@ -136,6 +136,42 @@ fn file_formats_use_the_existing_budgets_and_recover_literal_crlf() {
 }
 
 #[test]
+fn out_string_framing_does_not_disable_lf_source_reduction() {
+    let f = Fixture::new();
+    let source = "do_work();\n".repeat(150);
+    let input = format!("{source}\r\n\r\n");
+    let out = f.filter("file-read", input.as_bytes());
+    assert!(out.stdout.ends_with(b"do_work();\n\r\n\r\n"));
+    assert!(out.stdout.len() + out.stderr.len() < input.len());
+    let saved = f.json(&["output", "list"]);
+    let id = saved[0]["outputId"].as_str().unwrap();
+    assert_eq!(f.json(&["output", "show", id, "--full"])["text"], input);
+    let mixed = format!("{source}mixed\r\nend\n\r\n\r\n");
+    assert_eq!(
+        f.filter("file-read", mixed.as_bytes()).stdout,
+        mixed.as_bytes()
+    );
+}
+
+#[test]
+fn avoid_losing_more_to_the_recovery_hint_than_the_display_saves() {
+    let f = Fixture::new();
+    let text = "first\r\n\r\n\r\nlast\r\n";
+    let out = f.filter("file-read", text.as_bytes());
+    assert_eq!(out.stdout, text.as_bytes());
+    assert!(out.stderr.is_empty());
+    f.measured_once(text, text);
+
+    let input = format!("first\r\n{}last\r\n", "\r\n".repeat(120));
+    let out = f.filter("file-read", input.as_bytes());
+    assert!(out.stderr.starts_with(b"[keel: "));
+    assert!(out.stdout.len() + out.stderr.len() < input.len());
+    let saved = f.json(&["output", "list"]);
+    let id = saved[0]["outputId"].as_str().unwrap();
+    assert_eq!(f.json(&["output", "show", id, "--full"])["text"], input);
+}
+
+#[test]
 fn operations_preserve_each_cell_and_row_without_retaining_a_transcript() {
     let mut input = String::from(
         "\r\n   Id Name             CPU State\r\n   -- ----             --- -----\r\n",

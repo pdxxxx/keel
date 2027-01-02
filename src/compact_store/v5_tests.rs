@@ -120,7 +120,7 @@ fn prefix_scope_and_cache_eviction() {
     let c = add("error: sample\n").unwrap();
     let selected = OutputProject::open(&root)
         .unwrap()
-        .select(&c[..8], None, Some("sample"), false)
+        .select(&c[..8], None, Some("sample"), false, None)
         .unwrap();
     assert!(selected.text().contains("sample"));
     let mut small = Ledger {
@@ -189,7 +189,7 @@ fn prefix_scope_and_cache_eviction() {
     assert!(
         OutputProject::open(&root)
             .unwrap()
-            .select(&a[..8], None, Some("legacy"), false)
+            .select(&a[..8], None, Some("legacy"), false, None)
             .err()
             .unwrap()
             .to_string()

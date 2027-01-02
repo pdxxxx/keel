@@ -392,17 +392,124 @@ fn systemctl(args: &[&str]) -> Option<Family> {
     }
 }
 
-fn github(args: &[&str]) -> bool {
+fn github_id(value: &str) -> bool {
+    value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+fn github_file(endpoint: &str) -> bool {
+    let endpoint = literal(endpoint);
+    if endpoint.contains(['\'', '"']) {
+        return false;
+    }
+    let endpoint = match endpoint.split_once('?') {
+        Some((path, query)) => {
+            let Some(reference) = query.strip_prefix("ref=") else {
+                return false;
+            };
+            if reference.len() > 255
+                || reference.contains("..")
+                || !reference
+                    .split('/')
+                    .all(|part| name(part) && !part.ends_with('.') && !part.ends_with(".lock"))
+            {
+                return false;
+            }
+            path
+        }
+        None => endpoint,
+    };
+    let endpoint = endpoint.strip_prefix('/').unwrap_or(endpoint);
+    let mut parts = endpoint.split('/');
+    if !matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("repos"), Some(owner), Some(repo), Some("contents")) if name(owner) && name(repo)
+    ) {
+        return false;
+    }
+    // No placeholders, encoded separators, dotfiles or traversal.
+    if !parts.all(name) {
+        return false;
+    }
+    let file = endpoint.rsplit('/').next().unwrap_or_default();
+    matches!(file, "README" | "LICENSE" | "Makefile" | "Dockerfile")
+        || matches!(
+            file.rsplit_once('.').map(|(_, ext)| ext),
+            Some(
+                "md" | "txt"
+                    | "rst"
+                    | "rs"
+                    | "toml"
+                    | "ts"
+                    | "tsx"
+                    | "js"
+                    | "jsx"
+                    | "mjs"
+                    | "py"
+                    | "go"
+                    | "java"
+                    | "cs"
+                    | "c"
+                    | "cpp"
+                    | "h"
+                    | "hpp"
+                    | "rb"
+                    | "sh"
+                    | "ps1"
+                    | "css"
+                    | "html"
+                    | "sql"
+            )
+        )
+}
+
+fn github_raw(args: &[&str]) -> bool {
+    let mut endpoint = false;
+    let mut accept = false;
+    let mut method = false;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "-X" | "--method" if !method && args.next() == Some("GET") => method = true,
+            "--method=GET" if !method => method = true,
+            "-H" | "--header" if !accept => {
+                let Some(header) = args.next() else {
+                    return false;
+                };
+                if !matches!(
+                    literal(header),
+                    "Accept: application/vnd.github.raw"
+                        | "Accept: application/vnd.github.raw+json"
+                        | "Accept: application/vnd.github.v3.raw"
+                ) {
+                    return false;
+                }
+                accept = true;
+            }
+            path if !endpoint && github_file(path) => endpoint = true,
+            _ => return false,
+        }
+    }
+    endpoint && accept
+}
+
+// Only this subset may also produce text for a display pipeline. Keep the
+// operations family even for source files and diffs: no recoverable transcript.
+pub(super) fn github_display(args: &[&str]) -> Option<Family> {
+    if let ["api", rest @ ..] = args {
+        return github_raw(rest).then_some(Family::OpsLog);
+    }
+    if args
+        .iter()
+        .filter(|arg| matches!(arg.split('=').next(), Some("-R" | "--repo")))
+        .count()
+        > 1
+    {
+        return None;
+    }
     let args = match args {
         ["-R" | "--repo", repo, rest @ ..] if pair(repo) => rest,
         _ => args,
     };
-    let list: &[(&str, Validator)] = &[
-        ("-R", pair),
-        ("--repo", pair),
-        ("-L", limit),
-        ("--limit", limit),
-    ];
     let repo: &[(&str, Validator)] = &[("-R", pair), ("--repo", pair)];
     match args {
         ["run", "list" | "ls", rest @ ..] => options(
@@ -422,7 +529,58 @@ fn github(args: &[&str]) -> bool {
                 ("--commit", name),
             ],
             |_| false,
-        ),
+        )
+        .then_some(Family::OpsTable),
+        ["run", "view", rest @ ..] if rest.contains(&"--log-failed") => {
+            let targets = parse(
+                rest,
+                "--log-failed --exit-status",
+                &[
+                    ("-R", pair),
+                    ("--repo", pair),
+                    ("--attempt", limit),
+                    ("-j", github_id),
+                    ("--job", github_id),
+                ],
+            )?;
+            matches!(targets.as_slice(), [id] if github_id(id)).then_some(Family::OpsLog)
+        }
+        ["pr", "diff", rest @ ..] => {
+            let targets = parse(
+                rest,
+                "",
+                &[
+                    ("-R", pair),
+                    ("--repo", pair),
+                    ("--color", |v| v == "never"),
+                ],
+            )?;
+            (targets.is_empty() || matches!(targets.as_slice(), [id] if github_id(id)))
+                .then_some(Family::OpsLog)
+        }
+        [kind @ ("pr" | "issue"), "view", rest @ ..] => {
+            let targets = parse(rest, "-c --comments", repo)?;
+            (*kind == "pr" && targets.is_empty()
+                || matches!(targets.as_slice(), [id] if github_id(id)))
+            .then_some(Family::OpsLog)
+        }
+        _ => None,
+    }
+}
+
+fn github(args: &[&str]) -> bool {
+    let args = match args {
+        ["-R" | "--repo", repo, rest @ ..] if pair(repo) => rest,
+        _ => args,
+    };
+    let list: &[(&str, Validator)] = &[
+        ("-R", pair),
+        ("--repo", pair),
+        ("-L", limit),
+        ("--limit", limit),
+    ];
+    let repo: &[(&str, Validator)] = &[("-R", pair), ("--repo", pair)];
+    match args {
         ["workflow" | "release", "list" | "ls", rest @ ..] => options(rest, "", list, |_| false),
         ["pr", "status", rest @ ..] => options(rest, "", repo, |_| false),
         ["pr" | "issue", "list", rest @ ..] => options(
@@ -596,7 +754,7 @@ pub(super) fn family(words: &[&str]) -> Option<Family> {
             let files = parse(&args, "", &[("-n", limit), ("--lines", limit)])?;
             return matches!(files.as_slice(),[file] if log_file(file)).then_some(Family::OpsLog);
         }
-        "gh" => github(args),
+        "gh" => return github_display(args).or_else(|| github(args).then_some(Family::OpsTable)),
         "glab" | "aws" | "gcloud" | "az" => pipeline(words),
         "df" => options(
             args,

@@ -339,11 +339,45 @@ fn rewrite_shell_command(
     crate::compact::rewrite_command(command, deny_patterns, extra_passthrough)
 }
 
-fn rewritten(command: &str, conflicts: &Conflicts, tool: &str) -> Option<String> {
-    match rewrite_shell_command(command, &conflicts.patterns(tool), &[]) {
-        RewriteOutcome::Rewritten(command) => Some(command),
-        RewriteOutcome::Denied | RewriteOutcome::Passthrough => None,
+fn rewritten(
+    command: &str,
+    conflicts: &Conflicts,
+    host: Host,
+    tool: &str,
+    shell: &Value,
+) -> Option<String> {
+    let RewriteOutcome::Rewritten(proposal) =
+        rewrite_shell_command(command, &conflicts.patterns(tool), &[])
+    else {
+        return None;
+    };
+    let scoped = proposal.strip_prefix(command).is_some_and(|suffix| {
+        suffix.starts_with(" | & {") || suffix.starts_with(" | Out-String -Stream | & {")
+    });
+    if scoped && tool != "PowerShell" {
+        let supported = if !shell.is_null() {
+            let name = shell
+                .as_str()?
+                .rsplit(['/', '\\'])
+                .next()?
+                .to_ascii_lowercase();
+            matches!(
+                name.as_str(),
+                "powershell" | "pwsh" | "powershell.exe" | "pwsh.exe"
+            )
+        } else if tool == "Bash" {
+            // On Windows, Codex also labels native PowerShell calls Bash.
+            cfg!(windows)
+                && host == Host::Codex
+                && crate::compact::rewrite::has_powershell_stage(command)
+        } else {
+            cfg!(windows) || crate::compact::rewrite::has_powershell_stage(command)
+        };
+        if !supported {
+            return None;
+        }
     }
+    Some(proposal)
 }
 
 fn shell_rewrite(host: Host, payload: &Value, conflicts: &Conflicts) -> Option<Value> {
@@ -376,7 +410,8 @@ fn shell_rewrite(host: Host, payload: &Value, conflicts: &Conflicts) -> Option<V
     } else {
         &input["command"]
     };
-    let command = rewritten(original.as_str()?, conflicts, tool)?;
+    let shell = input.get("shell").unwrap_or(&payload["shell"]);
+    let command = rewritten(original.as_str()?, conflicts, host, tool, shell)?;
     if alias {
         input["cmd"] = Value::String(command.clone());
     }
@@ -552,6 +587,33 @@ mod tests {
     }
 
     #[test]
+    fn powershell_aliases_do_not_turn_bash_calls_into_script_blocks() {
+        let rules = Conflicts::default();
+        for host in [Host::Claude, Host::Codex] {
+            for cmd in [
+                "gc file.rs",
+                "gci src | select -First 8",
+                "rg -n word src | select -First 2",
+            ] {
+                assert!(response(host, &request("Bash", cmd), &rules).is_none());
+            }
+            assert!(
+                response(host, &request("Bash", "rg -n word src | head -n 2"), &rules).is_some()
+            );
+        }
+        assert!(response(Host::Claude, &request("PowerShell", "gc file.rs"), &rules).is_some());
+        for tool in ["exec_command", "Bash", "shell"] {
+            let mut data = request(tool, "Get-Content file.rs | Select-Object -First 30");
+            for name in ["bash", "/bin/sh", "C:\\tools\\bash.exe", "cmd.exe"] {
+                data["tool_input"]["shell"] = json!(name);
+                assert!(response(Host::Codex, &data, &rules).is_none());
+            }
+            data["tool_input"]["shell"] = json!("C:\\Tools\\pwsh.exe");
+            assert!(response(Host::Codex, &data, &rules).is_some());
+        }
+    }
+
+    #[test]
     fn claude_reads_all_three_deny_sources_without_blocking_sandbox_allow_or_ask() -> Result<()> {
         isolated(true, |root, home| {
             fs::create_dir(root.join(".claude"))?;
@@ -649,8 +711,26 @@ mod tests {
                 r#"{"userSettings":{"enableTerminalSandbox":true,"permissionGrantsV2":{"deny":["command(git)"]}}}"#,
             )?;
             let settings = conflicts(Host::Antigravity, root, None)?;
-            assert!(rewritten("git status", &settings, "run_command").is_none());
-            assert!(rewritten("cargo test", &settings, "run_command").is_some());
+            assert!(
+                rewritten(
+                    "git status",
+                    &settings,
+                    Host::Antigravity,
+                    "run_command",
+                    &Value::Null
+                )
+                .is_none()
+            );
+            assert!(
+                rewritten(
+                    "cargo test",
+                    &settings,
+                    Host::Antigravity,
+                    "run_command",
+                    &Value::Null
+                )
+                .is_some()
+            );
             Ok(())
         })
     }

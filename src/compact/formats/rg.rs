@@ -37,7 +37,7 @@ impl Hit<'_> {
 }
 
 pub(in crate::compact) fn plain_hit(row: &str) -> Option<Hit<'_>> {
-    let path = if bare_hit(row) { "" } else { hit_path(row)? };
+    let path = hit_path(row).or_else(|| bare_hit(row).then_some(""))?;
     let location = &row[path.len()..];
     let record = Numbered::parse(location, !path.is_empty())?;
     Some(Hit {
@@ -219,7 +219,13 @@ fn shorter(candidate: &str, current: &str) -> bool {
 
 pub(in crate::compact) fn can_share_path(text: &str) -> bool {
     let line = text.trim().to_ascii_lowercase();
-    if log_prefix(&line) {
+    // rg -M previews carry evidence of omitted bytes or additional matches.
+    // Keep the complete row even beyond the normal per-file match budget.
+    if log_prefix(&line)
+        || line.ends_with("[omitted end of long line]")
+        || line.ends_with(" more match]")
+        || line.ends_with(" more matches]")
+    {
         return false;
     }
     let message = line
@@ -541,19 +547,29 @@ fn safe_text(raw: &str) -> bool {
     true
 }
 
-fn drive_offset(line: &str) -> usize {
+// Keep a Git tree name in the grouping key. Only skip its colon when
+// finding the numbered location, never an arbitrary diagnostic prefix.
+fn path_offset(line: &str) -> usize {
     if matches!(
         line.as_bytes(),
         [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
     ) {
         2
+    } else if let Some((tree, _)) = line.split_once(':')
+        && (tree == "HEAD"
+            || tree
+                .strip_prefix("HEAD~")
+                .is_some_and(super::super::developer::count)
+            || (7..=64).contains(&tree.len()) && tree.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        tree.len() + 1
     } else {
         0
     }
 }
 
 fn hit_path(line: &str) -> Option<&str> {
-    let offset = drive_offset(line);
+    let offset = path_offset(line);
     let location = line[offset..].find(':')? + offset;
     let path = &line[..location];
     if !looks_like_path(path) {
@@ -568,9 +584,9 @@ fn hit_path(line: &str) -> Option<&str> {
 }
 
 fn looks_like_path(path: &str) -> bool {
-    let rest = &path[drive_offset(path)..];
+    let rest = &path[path_offset(path)..];
     !rest.is_empty()
-        && path.trim() == path
+        && rest.trim() == rest
         && rest.contains(['/', '\\', '.'])
         && !rest.contains([':', '{', '}', '[', ']', '"', '\n', '\r', '\t'])
         && !rest.chars().all(|character| character == '.')
@@ -858,6 +874,29 @@ mod tests {
         let result = compact(&raw);
         assert!(result.starts_with(&format!("{MARKER}\r\n")));
         assert_eq!(expand(&result), raw);
+    }
+
+    #[test]
+    fn tree_prefix_is_part_of_the_path_in_hits_and_selected_context() {
+        let head = "HEAD:src/long directory/file.rs";
+        let hash = "a12b34c:src/long directory/file.rs";
+        let numeric = "1234567:src/long directory/file.rs";
+        let raw = format!(
+            "{head}:10:03:x\n{head}-11-after\n{hash}:10:03:x\n{hash}-11-after\n{numeric}:10:05:x\n{numeric}-11-after\n"
+        );
+        let grouped = compact(&raw);
+        assert_eq!(expand(&grouped), raw);
+        for path in [head, hash, numeric] {
+            assert!(grouped.contains(&format!("{path}:10:")));
+            let selected = format!("{path}-20-one\n{path}-21-two\n{path}-22-three\n");
+            assert_eq!(
+                super::context_view(&selected).unwrap(),
+                format!("{MARKER}\n{path}-20-one\n-21-two\n-22-three\n")
+            );
+        }
+        for prefix in ["warning", "fatal", "rg", "not-a-tree", "HEAD:other"] {
+            assert!(super::plain_hit(&format!("{prefix}:src/file.rs:10:07:error")).is_none());
+        }
     }
 
     #[test]

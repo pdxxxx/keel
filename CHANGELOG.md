@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.3.0 - 2027-01-02
+
+- Compact recognizes more PowerShell display pipelines, including literal filters, file tables, and finite build and test output. It checks the recovery hint cost before shortening buffered text.
+- Read numbered source from supported Python and Node.js snippets. Keep file boundaries, signatures and original line numbers. Recover a specific range with `keel output show <id> --file src/main.rs --lines 40:55`.
+- Ripgrep and Git search keep columns, statistics and revision prefixes. GitHub CLI views, including supported raw file requests, record aggregate counts only. OpenCode users can refresh an existing plugin with `keel compact init --host opencode`.
+
 ## 5.2.0 - 2027-01-02
 
 - Compact now filters the final text of supported display pipelines. PowerShell applies `Select-Object` and `Out-String` first. Common `head`, `tail` and `cat` pipelines are supported too.

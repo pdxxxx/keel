@@ -1,5 +1,11 @@
 # 更新日志
 
+## 5.3.0 - 2027-01-02
+
+- Compact 支持更多 PowerShell 显示管道，包括字面量筛选、目录表格和有限的构建与测试输出。压缩缓冲文本前会计算恢复提示的开销。
+- 支持用特定的 Python 和 Node.js 模板批量读取带行号的源码，保留文件边界、声明和原始行号。用 `keel output show <id> --file src/main.rs --lines 40:55` 按文件和原行号恢复片段。
+- ripgrep 和 Git 检索保留列号、统计及版本前缀。支持的 GitHub CLI 视图和远端源码读取只记录汇总计数。已安装 OpenCode 插件的用户可以用 `keel compact init --host opencode` 更新插件。
+
 ## 5.2.0 - 2027-01-02
 
 - Compact 支持在显示管道末尾压缩文本。PowerShell 先执行 `Select-Object` 和 `Out-String`，再由 Keel 压缩最终结果。也支持常用的 `head`、`tail` 和 `cat` 显示管道。

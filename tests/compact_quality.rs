@@ -458,6 +458,152 @@ fn powershell_selects_before_compaction_and_keeps_native_failure() {
 }
 
 #[test]
+fn search_argv_and_stdin_agree_on_context_previews_stats_and_file_lists() {
+    let fixture = Fixture::new();
+    let rg = native_tool(&fixture);
+    let path = "src/long directory/模块.rs";
+    let stats = "\n8 matches\n8 matched lines\n1 files contained matches\n2 files searched\n\
+        1234 bytes printed\n5432 bytes searched\n0.000100 seconds spent searching\n0.000200 seconds\n";
+    let input = format!(
+        "{}{path}:204:07:preview [... 2 more matches]\n\
+        {path}:205:09:warning: unreadable input\n\
+        src/image.bin: binary file matches (found \"\\0\" byte around offset 4)\n{stats}",
+        rg_context(path, 100)
+    );
+    let stdin = String::from_utf8(fixture.filter("rg", input.as_bytes(), "off")).unwrap();
+    shrinks(&input, &stdin);
+    nonexpanding("search-stats", &input, &stdin);
+    assert!(stdin.ends_with(stats));
+    let mut expected = input.clone();
+    for n in (102..=172).step_by(10) {
+        expected = expected.replace(&format!("{path}-{n}-"), &format!("-{n}-"));
+    }
+    assert_eq!(stdin, format!("[rg :N: -N- = same path]\n{expected}"));
+    for flags in [
+        vec![
+            "-n",
+            "--no-ignore",
+            "--max-columns",
+            "80",
+            "--max-columns-preview",
+            "--max-depth=3",
+            "--column",
+            "--stats",
+            "--pcre2",
+            "-C1",
+        ],
+        vec![
+            "-nPuu",
+            "-M80",
+            "--max-columns-preview",
+            "-d3",
+            "--column",
+            "--stats",
+            "-C",
+            "1",
+        ],
+        vec![
+            "-uuu",
+            "-n",
+            "--max-columns=80",
+            "--max-depth",
+            "3",
+            "--column",
+            "--stats",
+            "-A1",
+            "-B1",
+        ],
+    ] {
+        let mut args = flags;
+        args.extend([
+            "hit(?=!)",
+            fixture.repo.to_str().unwrap(),
+            "-g",
+            "!**/*test.rs",
+        ]);
+        let result = run_tool(
+            &fixture,
+            &rg,
+            &args,
+            input.as_bytes(),
+            b"rg: warning: fixture\n",
+        );
+        assert_eq!(result.stdout, stdin.as_bytes(), "{args:?}");
+    }
+
+    let files = (0..12)
+        .map(|n| format!("src/long directory/module_{n}.rs\n"))
+        .collect::<String>();
+    let stdin = fixture.filter("file-list", files.as_bytes(), "off");
+    for args in [
+        &["--files", "-uu", "--no-ignore", "--max-depth", "3", "src"][..],
+        &["--files-with-matches", "hit", "src"],
+        &["-nl", "hit", "src"],
+    ] {
+        let result = run_tool(&fixture, &rg, args, files.as_bytes(), b"");
+        assert_eq!(result.stdout, stdin);
+    }
+    let display = String::from_utf8(stdin).unwrap();
+    shrinks(&files, &display);
+    ordered(
+        &display,
+        &["src/long directory/", "module_0.rs", "module_11.rs"],
+    );
+}
+
+#[test]
+fn git_grep_argv_and_stdin_keep_distinct_tree_paths_and_columns() {
+    let fixture = Fixture::new();
+    let git = fixture
+        .temporary
+        .path()
+        .join(format!("git{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(native_tool(&fixture), &git).unwrap();
+    let mut input = String::new();
+    let mut expected = String::new();
+    for tree in [
+        "HEAD",
+        "abc1234",
+        "0123456789abcdef0123456789abcdef01234567",
+    ] {
+        let path = format!("{tree}:src/file.rs");
+        expected.push_str(&format!("{path}\n"));
+        for n in 10..18 {
+            input.push_str(&format!("{path}:{n}:03:hit {n}\n"));
+            if n < 16 {
+                expected.push_str(&format!("L{n}: 03:hit {n}\n"));
+            }
+        }
+        let warning = format!("{path}:18:09:warning: still visible\n");
+        input.push_str(&warning);
+        expected.push_str(&format!("  ... (+2 more in file)\n{warning}"));
+    }
+    let stdin = fixture.filter("rg", input.as_bytes(), "off");
+    assert_eq!(stdin, expected.as_bytes());
+    nonexpanding("git-grep-trees", &input, &expected);
+    shrinks(&input, &expected);
+    for mut args in [
+        vec!["--git-dir=.git"],
+        vec!["--no-pager", "-C", "test project", "--git-dir", ".git"],
+        vec!["--git-dir", fixture.repo.to_str().unwrap(), "--no-pager"],
+    ] {
+        args.extend([
+            "grep",
+            "-n",
+            "--column",
+            "hit",
+            "HEAD",
+            "abc1234",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--",
+            "src",
+        ]);
+        let result = run_tool(&fixture, &git, &args, input.as_bytes(), b"");
+        assert_eq!(result.stdout, stdin, "{args:?}");
+    }
+}
+
+#[test]
 fn machine_command_options_bypass_human_compaction_and_measurement() {
     let fixture = Fixture::new();
     let binary = native_tool(&fixture);
@@ -472,9 +618,43 @@ fn machine_command_options_bypass_human_compaction_and_measurement() {
         (&binary, vec!["-n", "-A37", "--json", "hit", "."]),
         (&binary, vec!["--context=bad", "hit", "."]),
         (&binary, vec!["--null", "hit", "."]),
+        (&binary, vec!["-nPuu", "--json", "hit", "."]),
+        (&binary, vec!["-uuu", "--binary", "hit", "."]),
+        (&binary, vec!["--max-columns", "--column", "hit", "."]),
+        (&binary, vec!["--files", "--null", "src"]),
+        (&binary, vec!["--stats", "--pre", "other", "hit", "."]),
         (&git, vec!["status", "--porcelain=v1"]),
         (&git, vec!["status", "--porcelain=v2", "-z"]),
         (&git, vec!["diff", "--numstat"]),
+        (&git, vec!["--git-dir=.git", "diff", "--numstat"]),
+        (&git, vec!["--git-dir", "../other", "diff", "--numstat"]),
+        (
+            &git,
+            vec![
+                "-C",
+                "src",
+                "--git-dir",
+                ".git",
+                "--no-pager",
+                "diff",
+                "--numstat",
+            ],
+        ),
+        (
+            &git,
+            vec![
+                "--git-dir",
+                ".git",
+                "grep",
+                "-n",
+                "--open-files-in-pager",
+                "hit",
+            ],
+        ),
+        (
+            &git,
+            vec!["--no-pager", "--git-dir=.git", "grep", "-n", "-z", "hit"],
+        ),
         (&git, vec!["log", "--format=%H%x00%s"]),
     ] {
         let output = run_tool(
@@ -490,8 +670,10 @@ fn machine_command_options_bypass_human_compaction_and_measurement() {
         b"{\"event\":\"synthetic\"}\r\n".as_slice(),
         b"path\0record\0",
     ] {
-        let output = run_tool(&fixture, &binary, &["-n", "hit", "."], machine, b"");
-        assert_eq!(output.stdout, machine);
+        for args in [&["-n", "hit", "."][..], &["-n", "-uuu", "hit", "."]] {
+            let output = run_tool(&fixture, &binary, args, machine, b"");
+            assert_eq!(output.stdout, machine);
+        }
     }
     assert_eq!(fixture.metadata(&["output", "list"]), serde_json::json!([]));
     assert_eq!(

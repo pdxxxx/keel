@@ -92,7 +92,7 @@ $env:CI=1; Set-Location app; keel run --compact -- npm test
 
 The lexical engine inserts `keel run --compact --` before eligible programs. It preserves spelling, quoting, assignments, directory changes, `&&`, `;`, `||` and `2>&1`. PowerShell environment assignments and recognized cmdlets stay in the shell. This is a blacklist, so even unfamiliar executables can be wrapped.
 
-Keel leaves a command containing a recognized PowerShell hashtable or script block to the shell, including calculated properties in `Select-Object`. On Windows, bare `cat`, `ls` and `dir` also stay in the shell so PowerShell can resolve its aliases. An explicit executable name such as `ls.exe` or an executable path remains eligible for rewriting.
+Keel leaves calculated properties, hashtables and arbitrary script blocks to the shell. The display filter recognizes a single literal comparison in `Where-Object`. On Windows, bare `cat`, `ls` and `dir` stay in the shell so PowerShell can resolve its aliases. An explicit executable name such as `ls.exe` or an executable path remains eligible for rewriting.
 
 - **Passthrough** skips recognized interactive programs, watch or follow modes, existing `keel` and `rtk` wrappers, machine flags such as `--json` and `--porcelain`, output redirected to files and data-processing pipelines. Other segments can still change. Unsupported syntax can suppress the entire rewrite. Use `--full` for exact data.
 - **Denied** suppresses the whole proposal for recognized destructive forms such as `git reset --hard` or a matching host deny rule, including a deny on the wrapper. Neither outcome blocks the original host request. Plain CLI output is empty for both. Global `--json` distinguishes `rewritten`, `passthrough` and `denied`.
@@ -102,7 +102,11 @@ Keel leaves a command containing a recognized PowerShell hashtable or script blo
 
 Keel can append a stdin filter to a recognized display pipeline. The shell runs the original stages once. For example, `Select-Object -First 12` counts the original lines before Compact groups file names. If Keel saves an output ID, `keel output show <id> --full` recovers the text that reached the filter after selection.
 
-- PowerShell supports literal `Get-Content` paths, `Select-Object` with `-First`, `-Skip` or `-Last`, and `Out-String`. A scoped final stage sends UTF-8 text to Keel and preserves the upstream native exit code. `Get-Process` supports common projections, grouping by name and table formatting. The shell renders the objects before Keel measures the table.
+- `Get-Content` supports literal paths, including comma-separated files, `-First`, `-Last` and `-Raw` followed directly by `Out-String`. A scoped final stage sends UTF-8 text to Keel and preserves the upstream native exit code.
+- PowerShell can select rows with `Select-Object`, filter a literal with `Where-Object`, search with `Select-String` and sort with `Sort-Object`. The recognizer checks aliases such as `gc`, `gci`, `sls`, `select` and `where` against deny rules. Explicit Bash executors skip PowerShell suffixes. On Windows the Codex Bash adapter requires an explicit cmdlet to infer PowerShell when shell metadata is missing.
+- `Get-ChildItem` keeps file tables distinct from name and path lists. Local `Get-Process` and selected `Get-CimInstance Win32_Process` fields use the counts-only table view. The latter accepts simple equality tests on process names or IDs with an optional `OR`.
+- `rg` supports human-readable column numbers, statistics, PCRE2, depth and width limits, and ignore options. A second `rg` can filter `rg --files` before a PowerShell display stage. A terminal `rg` keeps its own exit status. `git grep` recognizes numbered hits with `HEAD` and commit prefixes.
+- Finite builds and tests can end in a display stage. For recognized producers such as `cargo test`, the shell may merge stderr using `2>&1` immediately before a PowerShell pipeline. `gh run view --log-failed`, pull request and issue views, and selected raw `gh api` GET requests use counts-only filters.
 - Supported search and Git views can end with `head`, non-following `tail` or `cat`. In Windows shells, use `cat.exe` for the external program. Bare `cat` stays with PowerShell.
 - `git diff --numstat -- backend | Out-String` can fold repeated directory prefixes while keeping the two count columns. Bare `--numstat` and NUL-delimited output stay untouched.
 
@@ -114,7 +118,24 @@ Preview the proposal in PowerShell with the whole command in quotes.
 keel rewrite 'rg -n "handler|dispatch" src | Select-Object -First 12'
 keel rewrite 'git diff --unified=2 --no-ext-diff -- src | Out-String'
 keel rewrite 'Get-Content -LiteralPath src/main.rs | Select-Object -Skip 20 -First 80'
+keel rewrite 'Get-ChildItem src -File | Sort-Object Length -Descending | Select-Object -First 15 Name,Length'
+keel rewrite 'cargo test --locked 2>&1 | Select-Object -Last 100'
+keel rewrite 'rg --files src | rg compact | Select-Object -First 30'
 ```
+
+For batch source inspection, the hook recognizes specific read-only Python and Node.js templates in a single-quoted PowerShell here-string. The script prints a file header and numbered lines. The hook validates the complete template, including the interpreter and final `Out-String`. It leaves other scripts to the host.
+
+```powershell
+@'
+from pathlib import Path
+for name in ["src/main.rs", "src/cli.rs"]:
+    lines = Path(name).read_text(encoding="utf8").splitlines()
+    print(name)
+    for i, line in enumerate(lines, 1): print(i, line)
+'@ | python - | Out-String -Width 300
+```
+
+The display keeps each file header, the original numbering, recognized declarations and diagnostic evidence. Use `keel output show <id> --file src/cli.rs --lines 90:110` for retained rows in that range.
 
 ### Host responses
 
@@ -126,7 +147,7 @@ The five JSON registrations call `keel hook emit --host <host> --compact`. The r
 | Antigravity | Changes only `overwrite.CommandLine` for `run_command`. Daemon and sandbox-bypass requests pass through. |
 | Cursor | Accepts a flat or nested command. The handler also accepts `preToolUse` for `Shell` or `Bash`. Only `beforeShellExecution` is registered. The response pairs `permission: "allow"` with `updated_input.command`. |
 | Gemini CLI | Accepts `run_shell_command` or `shell` and pairs `decision: "allow"` with updated `hookSpecificOutput.tool_input`. |
-| OpenCode | One plugin exposes V1 `server()` with `tool.execute.before` and V2 `setup()` with `execute.before`. For `bash` or `shell` it calls `keel rewrite --stdin` with a 250 ms timeout. A changed, single-line proposal must contain the command wrapper or append a display filter. |
+| OpenCode | One plugin exposes V1 `server()` with `tool.execute.before` and V2 `setup()` with `execute.before`. For `bash` or `shell` it calls `keel rewrite --stdin` with a 250 ms timeout. It checks the original command and inserted wrapper or exact filter suffix. Multiline proposals must use the numbered source template. |
 
 ## Operations and CI
 

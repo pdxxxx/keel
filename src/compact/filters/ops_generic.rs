@@ -11,7 +11,8 @@ pub(super) fn ops(
     c: &CompactConfig,
 ) -> Output {
     match program {
-        "gh" | "glab" => markdown(text, c),
+        "gh" => github(args, text, c),
+        "glab" => markdown(text, c),
         "journalctl" => generic(text, c),
         "systemctl" if args.iter().any(|arg| arg.starts_with("list-")) => table(text, c),
         _ if args.contains(&"logs") => generic(text, c),
@@ -29,6 +30,77 @@ pub(super) fn ops(
         }
         _ => generic(text, c),
     }
+}
+
+fn github(args: &[&str], text: &str, c: &CompactConfig) -> Output {
+    // The stdin hint distinguishes source from views, without a repository
+    // or other user arguments. Keep the operations storage policy throughout.
+    if args.first() == Some(&"api") {
+        if text.lines().any(super::build_test::termination) {
+            return Output::default();
+        }
+        return super::search_fs::read(text, c);
+    }
+    let first = text.lines().next().unwrap_or_default();
+    if first.starts_with("diff --git ") {
+        return super::git::diff(text, c);
+    }
+    let subcommand = match args {
+        ["-r" | "--repo", _, tail @ ..] => tail,
+        _ => args,
+    };
+    if matches!(subcommand, ["pr" | "issue", "view", ..])
+        || args.is_empty() && first.starts_with("title:")
+    {
+        return markdown(text, c);
+    }
+    let mut out = Output::default();
+    let mut success = 0;
+    let mut step = None;
+    let mut rows = text.lines().peekable();
+    while let Some(row) = rows.next() {
+        if github_signal(row) || rows.peek().is_none() {
+            out.push(row);
+            step = None;
+            continue;
+        }
+        // A run list contains distinct ids. Never sample by position alone:
+        // cancelled, timed_out, neutral and unknown states must all survive.
+        if let Some(fields) = row.strip_prefix("completed\tsuccess\t") {
+            success += 1;
+            step = None;
+            if success > c.max_log_entries {
+                out.omitted += 1;
+            } else {
+                out.push(format!("success\t{fields}"));
+            }
+            continue;
+        }
+        // gh run view --log-failed prefixes each message with job, step
+        // and timestamp. Keep the first prefix and every distinct message.
+        let prefix = row.split_once('\t').and_then(|(job, rest)| {
+            let (action, log) = rest.split_once('\t')?;
+            let (stamp, message) = log_parts(log);
+            (!stamp.is_empty()).then_some(((job, action), message))
+        });
+        if let Some((key, message)) = prefix {
+            if step.replace(key) == Some(key) {
+                out.push(message);
+                continue;
+            }
+        } else {
+            step = None;
+        }
+        out.push(row);
+    }
+    if out.omitted > 0 {
+        out.push(format!("(+{} successful runs)", out.omitted));
+    }
+    out
+}
+
+fn github_signal(row: &str) -> bool {
+    is_proof_or_critical(row) || row.contains("##[") || super::build_test::termination(row)
 }
 
 pub(super) fn table(text: &str, c: &CompactConfig) -> Output {
@@ -130,7 +202,7 @@ fn markdown(text: &str, c: &CompactConfig) -> Output {
                 break;
             }
         }
-        let pinned = is_proof_or_critical(row);
+        let pinned = github_signal(row);
         let body = BADGE.replace_all(visible.trim(), "");
         if !pinned {
             if body.trim().is_empty() {

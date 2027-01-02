@@ -10,6 +10,7 @@ keel output show <id>
 keel output show <id> --full
 keel output show <id> --lines 4:12 --json
 keel output show <id> --file src/lib.rs
+keel output show <id> --file src/lib.rs --lines 40:55
 keel output show <id> --match 'error[E0308]'
 keel output show <id> --errors --json
 ```
@@ -51,7 +52,13 @@ to stderr; JSON provides `text`, `partial`, `redacted`, `preview` and
 `clipped` instead. Successful JSON responses also use Keel's local root
 envelope. Do not confuse it with the upload payload.
 
-Choose one of `--full`, `--lines`, `--file`, `--match` and `--errors`. For a
+Combine `--file PATH` with `--lines A:B` to select the original source numbers
+printed under a file header or in `path:line:body` search results. The range
+includes both endpoints. Keel reads only captured rows and keeps their numbers
+and original line endings. A leading `./` or `.\` is optional for this lookup.
+With `--lines` alone, the numbers refer to the transcript from its first line.
+
+All other selectors are mutually exclusive. For a
 [display pipeline](./compact-hooks.md#display-pipelines), these selectors apply
 to the text the shell sent to the filter. After checking the entire capture, Keel
 filters original records in order and preserves duplicates, line endings

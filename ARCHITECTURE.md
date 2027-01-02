@@ -82,7 +82,7 @@ hooks:
 
 The emitter uses a nonempty `cwd` or the first nonempty `workspace_roots` entry from stdin before falling back to the working directory. Outside a Keel project it skips all task and Git work. Inside one, it lists the two newest open tasks with unresolved questions by descending ID, counts any additional tasks and shows up to five active invariant IDs matching changed files. A zero timeout disables Git. A timeout terminates the process group and drops only that signal. The host receives `{}` when there is no context. Reminder responses never contain an allow or deny decision.
 
-### Compact in Keel 5.2.0
+### Compact in Keel 5.3.0
 
 [`keel compact init`](./docs/compact-hooks.md) detects hosts in the user scope by default. `--local` selects all six repository targets unless `--host` limits the list. `keel hook install --host <host> --compact` defaults to the project. Neither command enables reminders implicitly. Explicit `--replace-rtk` on `compact init` backs up competing JSON registrations before writing. Foreign plugins remain untouched.
 

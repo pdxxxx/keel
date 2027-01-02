@@ -58,12 +58,15 @@ keel run --full -- cargo test --locked
 keel compact --format cargo-test < tests.log
 keel output list --json
 keel output show <id> --lines 1:20
+keel output show <id> --file src/main.rs --lines 80:100
 keel gain --project --daily --json
 ```
 
 [`run`](../../compact-engine.md) 在当前目录执行一次命令，默认透传重定向输出。用 `--compact` 压缩捕获的文本，用 `--full` 获取精确输出。Windows 支持 `.cmd` 和 `.bat`。`compact --format` 读取标准输入，`keel rewrite` 只离线预览改写。
 
 已启用的 Compact Hook 会在支持的[显示管道](../../compact-hooks.md#display-pipelines)末尾自动添加过滤器。例如 `rg -n handler src | Select-Object -First 12` 先由 PowerShell 选取前 12 行，再交给 Keel 压缩。`output list` 按时间倒序列出已存原文的元数据，JSON 为不含路径的数组。`output show <id> --full` 接受至少 8 位小写十六进制的唯一前缀，可恢复筛选后送入 Keel 的文本，无需重跑。运维表格只记录统计。
+
+对带文件头和源码行号的输出，可合用 `--file` 和 `--lines` 按文件和原始行号取回已捕获的行。单独使用 `--lines` 时按存档中的行序号取回。显示管道先完成 `Where-Object`、`Select-String` 或 `Select-Object` 筛选，存档只包含送入末级过滤器的文本。
 
 [本地 SQLite 缓存](../../compact-storage.md)压缩保存符合条件的输出，可能含有敏感信息。缓存自动清理，保留 24 小时、最多 1,024 条、原始数据合计 256 MiB。`keel gain --sync` 上报当前项目聚合计数，加 `--dry-run` 预览。
 
@@ -86,7 +89,7 @@ keel desktop uninstall --global --dry-run
 keel hook install --host claude-desktop-code --compact --with-reminder --global --powershell --dry-run
 ```
 
-5.2.0 默认匹配 Bash 和 PowerShell。`--powershell` 为兼容旧命令而保留，仅能与单个 Claude 宿主的 `hook install --compact` 一起使用。省略它也会注册两种工具。
+5.3.0 默认匹配 Bash 和 PowerShell。`--powershell` 为兼容旧命令而保留，仅能与单个 Claude 宿主的 `hook install --compact` 一起使用。省略它也会注册两种工具。
 
 完全退出并重新打开 Claude Desktop。在新对话中仅要求调用 `keel_context` 并核实实际返回的项目。配置文件、扩展清单或进程内自检都不能代替真实调用。[详细说明](../../claude-desktop.md)。
 

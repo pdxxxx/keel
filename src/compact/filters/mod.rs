@@ -2,6 +2,7 @@
 //! It must never be used to authorize execution or to reconstruct argv.
 mod build_test;
 mod git;
+pub(crate) mod numbered;
 mod ops_generic;
 mod powershell;
 mod search_fs;
@@ -109,8 +110,19 @@ pub(super) fn pipeline(
 ) -> FilterOutcome {
     // A literal file may contain CRs or escape sequences. Treat neither as
     // progress frames, and preserve the line endings of Windows pipelines.
-    let crlf = raw.contains("\r\n");
-    if raw.split_inclusive('\n').any(|row| {
+    // Out-String wraps the single value from Get-Content -Raw in Windows
+    // line endings even for LF-only source. Keep that framing separate.
+    let text = if hint == "get-content"
+        && let Some(body) = raw.strip_suffix("\r\n\r\n")
+        && body.contains('\n')
+        && !body.contains('\r')
+    {
+        body
+    } else {
+        raw
+    };
+    let crlf = text.contains("\r\n");
+    if text.split_inclusive('\n').any(|row| {
         let body = row.strip_suffix("\r\n").unwrap_or(row);
         body.contains('\r') || crlf && body.ends_with('\n')
     }) || family != Family::OpsTable
@@ -118,7 +130,10 @@ pub(super) fn pipeline(
     {
         return FilterOutcome::unchanged(raw);
     }
-    let mut result = compress(family, Some(hint), raw, None, config);
+    let mut result = compress(family, Some(hint), text, None, config);
+    if text.len() != raw.len() {
+        result.display.push_str(&raw[text.len()..]);
+    }
     if crlf && result.applied {
         result.display = result.display.replace('\n', "\r\n");
         if result.display.len() >= raw.len()
@@ -211,7 +226,11 @@ fn dispatch(
         .trim_end_matches(".cmd");
     let args: Vec<_> = words.collect();
     match program {
-        "format-table" if family == Family::OpsTable => return powershell::table(text),
+        "numbered-source" => return numbered::source(text, c),
+        "select-string" if family == Family::Log => return powershell::matches(text, c),
+        "format-table" if matches!(family, Family::OpsTable | Family::Log) => {
+            return powershell::table(text);
+        }
         "git" => {
             let mut words = args.iter().copied();
             while let Some(word) = words.next() {

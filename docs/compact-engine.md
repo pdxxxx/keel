@@ -44,7 +44,7 @@ Other batch files use `COMSPEC` (default `cmd.exe`) with `/e:on /v:off /d /s /c`
 
 ## Whole-output filters
 
-Each eligible stream of up to **8 MiB** is buffered independently. Compact strips supported ANSI formatting, collapses carriage-return progress and applies the built-in filter. A replacement must be nonempty and shorter in UTF-8 bytes and Unicode scalar values.
+Each eligible stream of up to **8 MiB** is buffered independently. Compact strips supported ANSI formatting, collapses carriage-return progress and applies the built-in filter. A replacement must be nonempty and shorter in UTF-8 bytes and Unicode scalar values. If a lossy reduction could trigger a recovery hint, Compact also reserves the cost of that hint before choosing the display. Failed commands can still produce a recovery hint even when the original fits.
 
 | Input | Typical display |
 | --- | --- |
@@ -55,13 +55,13 @@ Each eligible stream of up to **8 MiB** is buffered independently. Compact strip
 | Generic text | Repeated and blank line folding, line clipping and head/tail selection. Similar diagnostic signatures can share a `(+N similar)` count. |
 | Large JSON | Explicit `--format json` can sample nested arrays, limit fields and clip long strings while retaining recognized diagnostic entries. |
 
-Recognition is heuristic. Check execution evidence in the original when needed. Streams exceeding 8 MiB switch to bounded 256 KiB blocks. The `file-read`, `file-list` and `ops-table` stdin formats forward oversized streams intact because their filters need the complete input.
+Recognition is heuristic. Check execution evidence in the original when needed. Streams exceeding 8 MiB switch to bounded 256 KiB blocks. Whole-text pipeline formats such as `file-read`, `file-table` and `numbered-source` forward oversized streams intact because their filters need the complete input.
 
 ### Stdin and machine data
 
-Use `keel compact --format <name>` with `cargo-test`, `cargo-build` (aliases `cargo-check` and `cargo-clippy`), `git-status`, `git-diff`, `git-log`, `pytest`, `node-test`, `rg`, `file-read`, `file-list`, `ops-table`, `json` or `log`. Both `generic` and unknown stdin formats copy bytes unchanged without recording. The generic fallback for commands requires `run --compact`.
+Use `keel compact --format <name>` with `cargo-test`, `cargo-build` (aliases `cargo-check` and `cargo-clippy`), `developer`, `git-status`, `git-diff`, `git-log`, `pytest`, `node-test`, `rg`, `file-read`, `file-list`, `file-table`, `select-string`, `numbered-source`, `ops-table`, `gh-view`, `gh-source`, `json` or `log`. Both `generic` and unknown stdin formats copy bytes unchanged without recording. The generic fallback for commands requires `run --compact`.
 
-The [display pipeline hook](./compact-hooks.md#display-pipelines) chooses a format from the original command. `file-read` handles selected lines, `file-list` groups paths and `ops-table` records counts only. The captured text starts at the filter's stdin, so a range in the filtered display refers to the selected text.
+The [display pipeline hook](./compact-hooks.md#display-pipelines) chooses a format from the original command. `file-read` handles selected lines, `file-list` groups paths and `file-table` keeps projected columns in order. `numbered-source` budgets each file and source range separately. `ops-table`, `gh-view` and `gh-source` record counts only. The captured text starts at the filter's stdin.
 
 An initial JSON object or recognized array prefix normally bypasses filtering and measurement. Use `--format json` to explicitly request a sampled human view. The sampler retains recognized diagnostics and source coordinates.
 

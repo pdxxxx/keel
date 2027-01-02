@@ -1,3 +1,4 @@
+use super::developer::{self, SearchInput, SearchOutput};
 use super::formats::{JsonPrefix, TerminalText};
 use super::reducer::BLOCK_BYTES;
 use super::{Family, Profile, Reducer, rewrite, win_exec};
@@ -168,21 +169,35 @@ impl Capture {
     fn display(
         self,
         mut target: impl Write,
+        show_hint: bool,
         filter: impl FnOnce(&str) -> filters::FilterOutcome,
     ) -> io::Result<Option<Meter>> {
         match self {
             Self::Streamed(meter) => Ok(meter),
             Self::Buffered(raw, mut original) => {
                 let result = filter(&raw);
-                target.write_all(result.display.as_bytes())?;
+                // Each native pipe can be written independently. Reserve a full
+                // hint on a lossy reduction, even if both pipes share one ID.
+                let notice = if show_hint && result.truncated && original.enabled() {
+                    super::recovery_hint("00000000", result.omitted_lines, true, true).len()
+                } else {
+                    0
+                };
+                let input = raw.chars().count();
+                let output = result.display.chars().count();
+                let keep = result.applied
+                    && result.display.len() + notice < raw.len()
+                    && output + notice < input;
+                let display = if keep { &result.display } else { &raw };
+                target.write_all(display.as_bytes())?;
                 target.flush()?;
                 original.push(&raw);
                 Ok(Some(Meter {
-                    input: raw.chars().count() as u64,
-                    output: result.display.chars().count() as u64,
-                    omitted_lines: result.omitted_lines,
-                    truncated: result.truncated,
-                    unterminated: !result.display.is_empty() && !result.display.ends_with('\n'),
+                    input: input as u64,
+                    output: if keep { output } else { input } as u64,
+                    omitted_lines: if keep { result.omitted_lines } else { 0 },
+                    truncated: keep && result.truncated,
+                    unterminated: !display.is_empty() && !display.ends_with('\n'),
                     original,
                 }))
             }
@@ -387,11 +402,21 @@ fn transfer(
     }
 }
 
-pub fn filter(format: &str, root: Option<&Path>) -> io::Result<Option<Completion>> {
+pub fn filter(
+    format: &str,
+    root: Option<&Path>,
+    show_hint: bool,
+) -> io::Result<Option<Completion>> {
     // These hints select a renderer only. Never accept an argv or a path here.
     let (family, hint) = match format {
         "file-read" => (Family::Log, Some("get-content")),
         "file-list" => (Family::Log, Some("get-childitem")),
+        "file-table" => (Family::Log, Some("format-table")),
+        "numbered-source" => (Family::Log, Some("numbered-source")),
+        "select-string" => (Family::Log, Some("select-string")),
+        "developer" => (Family::Developer, Some("cargo")),
+        "gh-view" => (Family::OpsLog, Some("gh")),
+        "gh-source" => (Family::OpsLog, Some("gh api")),
         "ops-table" => (Family::OpsTable, Some("format-table")),
         _ => (Family::named(format), None),
     };
@@ -414,7 +439,7 @@ pub fn filter(format: &str, root: Option<&Path>) -> io::Result<Option<Completion
         },
         Stream::new(root),
     )?
-    .display(output, |raw| match hint {
+    .display(output, show_hint, |raw| match hint {
         Some(hint) => filters::pipeline(family, hint, raw, &config),
         None => filters::compress(family, None, raw, None, &config),
     })?;
@@ -452,11 +477,23 @@ pub fn run(
         return inherit(&mut command).map(|status| (status, None));
     }
 
-    let command_hint = argv
-        .iter()
-        .map(|word| word.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(" ");
+    // Preserve argv boundaries and the case of short options. A lowercase
+    // -l requests paths even inside a cluster, while -L means follow links.
+    let command_hint = if family == Family::Rg {
+        let names_only = Path::new(program).file_stem() == Some("rg".as_ref())
+            && args
+                .iter()
+                .map(|arg| arg.to_str())
+                .collect::<Option<Vec<_>>>()
+                .and_then(|words| developer::ripgrep(&words, SearchInput::Native))
+                == Some(SearchOutput::Files);
+        if names_only { "rg --files" } else { "rg" }.to_owned()
+    } else {
+        argv.iter()
+            .map(|word| word.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let input = if io::stdin().is_terminal() {
         Input::Interactive
     } else {
@@ -503,7 +540,7 @@ pub fn run(
         if bypass && let Capture::Buffered(raw, _) = capture {
             return passthrough(raw.as_bytes(), io::empty(), target);
         }
-        capture.display(target, |raw| {
+        capture.display(target, true, |raw| {
             filters::compress(family, Some(&command_hint), raw, status.code(), &config)
         })
     };
@@ -527,6 +564,15 @@ pub fn run(
 fn can_filter(family: Family, argv: &[OsString], compact: bool, terminal: bool) -> bool {
     if family != Family::Generic {
         return family.can_filter(argv, terminal);
+    }
+    // Only classified GitHub CLI views can be metered. The generic fallback
+    // would archive arbitrary API responses and authentication output.
+    if argv
+        .first()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| rewrite::basename(name) == "gh")
+    {
+        return false;
     }
     compact
         && argv[1..]
