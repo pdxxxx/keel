@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.3.1 - 2027-01-02
+
+- Compact recognizes explicit Node.js spec and TAP reporters before or after `--test`, including timeout and shard options. Custom reporters and reporter destinations retain their original output.
+- Human-readable pytest traceback and color options and Cargo/libtest pretty output now work in both the runner and display pipelines.
+
 ## 5.3.0 - 2027-01-02
 
 - Compact recognizes more PowerShell display pipelines, including literal filters, file tables, and finite build and test output. It checks the recovery hint cost before shortening buffered text.

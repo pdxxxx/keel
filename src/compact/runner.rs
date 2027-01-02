@@ -565,21 +565,19 @@ fn can_filter(family: Family, argv: &[OsString], compact: bool, terminal: bool) 
     if family != Family::Generic {
         return family.can_filter(argv, terminal);
     }
-    // Only classified GitHub CLI views can be metered. The generic fallback
-    // would archive arbitrary API responses and authentication output.
-    if argv
-        .first()
-        .and_then(|s| s.to_str())
-        .is_some_and(|name| rewrite::basename(name) == "gh")
-    {
-        return false;
-    }
+    // Never archive unclassified API responses, credentials or custom reports.
+    let name = argv.first().and_then(|s| s.to_str()).map(rewrite::basename);
     compact
+        && name.as_deref() != Some("gh")
         && argv[1..]
             .iter()
             .map(|s| s.to_str())
             .collect::<Option<Vec<_>>>()
-            .is_some_and(|args| !rewrite::machine_output(&args))
+            .is_some_and(|args| {
+                !(rewrite::machine_output(&args)
+                    || name.as_deref() == Some("node")
+                        && developer::may_emit_node_test_output(&args))
+            })
 }
 
 #[cfg(unix)]
@@ -1091,6 +1089,71 @@ mod tests {
             completion.output_chars,
             String::from_utf8(display).unwrap().chars().count() as u64
         );
+    }
+
+    #[test]
+    fn unsupported_test_options_cannot_fall_back_to_generic_compaction() {
+        for command in [
+            "node --test-reporter=./custom.mjs --test",
+            "node --test --test-reporter ./custom.mjs",
+            "node --test-reporter ./custom.mjs script.mjs",
+            "node --test script.js --test-reporter spec",
+            "node --test-reporter junit --test",
+            "node --test --test-reporter",
+            "node --test --test-reporter=",
+            "node --test-reporter spec --test --test-reporter=spec",
+            "node --test-reporter-destination=stdout --test",
+            "node --test --test-reporter tap --test-reporter-destination out",
+            "node --test --test-shard 0/2",
+            "node --test --test-shard=3/2",
+            "node --test --test-shard=1/0",
+            "node --test --test-shard=1/2/3",
+            "node --test --test-shard=+1/2",
+            "node --test --test-timeout",
+            "node --test --test-timeout -1",
+            "node --test --test-timeout=2147483648",
+            "node --test-timeout=abc --test",
+            "node --test --test-concurrency 0",
+            "node --test --unknown",
+            "pytest --tb unknown",
+            "pytest --color yes",
+            "pytest --durations=-1",
+            "cargo test --color always",
+            "cargo test --format pretty",
+            "cargo test -- --format terse",
+        ] {
+            let argv: Vec<_> = command.split_whitespace().map(OsString::from).collect();
+            let family = Family::from_argv(&argv);
+            assert!(!can_filter(family, &argv, true, false), "{command}");
+            assert_eq!(Family::for_gate(command), Family::Generic, "{command}");
+        }
+        for command in [
+            "node app.js --test",
+            "node app.js --test-reporter=./custom.mjs",
+            "node --test_reporter=./custom.mjs app.js",
+            "node -- app.js --test --test-reporter spec",
+            "node -r setup.js app.js --test",
+            "node --test-reporter spec app.js --test",
+            "node --test-only app.js --test",
+        ] {
+            let argv: Vec<_> = command.split_whitespace().map(OsString::from).collect();
+            let family = Family::from_argv(&argv);
+            assert_eq!(family, Family::Generic, "{command}");
+            assert!(!can_filter(family, &argv, true, false), "{command}");
+        }
+        let argv = ["node", "app.js", "x --test hello"].map(OsString::from);
+        assert_eq!(Family::from_argv(&argv), Family::Generic);
+        assert!(!can_filter(Family::Generic, &argv, true, false));
+        let argv = [
+            "node",
+            "--test-reporter",
+            "tap",
+            "--test",
+            "/tmp/my file.js",
+        ]
+        .map(OsString::from);
+        assert_eq!(Family::from_argv(&argv), Family::NodeTest);
+        assert!(can_filter(Family::NodeTest, &argv, true, false));
     }
 
     #[test]

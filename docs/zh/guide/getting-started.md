@@ -49,7 +49,7 @@ AGENTS.md            # 托管块（<!-- KEEL:START --> ... <!-- KEEL:END -->）
 ### 交给 AI 一键初始化（新项目）
 
 ```text
-请使用本机已安装的 `keel`（先确认 `keel --version` 为 5.3.0）为当前项目初始化 Keel。全程自主完成，不要执行 `git commit` 或 `git push`：
+请使用本机已安装的 `keel`（先确认 `keel --version` 为 5.3.1）为当前项目初始化 Keel。全程自主完成，不要执行 `git commit` 或 `git push`：
 
 1. 执行 `keel init`。
 2. 核查 `.keel/config.yaml`：对照项目构建脚本与 CI 配置补全真实有效的 `verify.gates`（Monorepo 为模块检查项加上 `paths`）。如果是刚建好的空白仓库，保持 `verify.gates: []`，不要编造假命令。如有长期文档目录（如 `docs/adr`），加入 `memory.sources`。
@@ -80,7 +80,7 @@ keel run --compact -- git status
 keel output list
 ```
 
-`keel rewrite` 只离线预览改写结果，不执行命令。`run --compact` 执行一次命令。Keel 5.3.0 用内置压缩策略生成适合阅读的摘要，需要原样输出时用 `keel run --full -- git status`。Windows 支持 `.cmd` 和 `.bat`，能识别的 npm、pnpm、yarn、npx 启动脚本由 Node 直接运行，其余批处理交给 `cmd.exe`。
+`keel rewrite` 只离线预览改写结果，不执行命令。`run --compact` 执行一次命令。Keel 5.3.1 用内置压缩策略生成适合阅读的摘要，需要原样输出时用 `keel run --full -- git status`。Windows 支持 `.cmd` 和 `.bat`，能识别的 npm、pnpm、yarn、npx 启动脚本由 Node 直接运行，其余批处理交给 `cmd.exe`。
 
 [原文恢复](../../compact-storage.md)使用本地 SQLite 压缩缓存。输出可能含有敏感信息，使用 `keel run --full -- …` 可跳过采集。用 `keel output list` 查询 ID，再用 `keel output show <id> --full` 读取。
 
@@ -96,7 +96,7 @@ keel compact init --local --host cursor --dry-run
 
 [内置策略](../../compact-engine.md)自动处理每条命令。旧的压缩设置已停用。
 
-## 升级到 Keel 5.3.0 {#upgrade}
+## 升级到 Keel 5.3.1 {#upgrade}
 
 ### 每台机器：沿用原安装方式
 
@@ -105,18 +105,18 @@ keel compact init --local --host cursor --dry-run
 **npm（Node.js 20+）**，在 PowerShell 7、Bash 或 zsh 执行：
 
 ```sh
-npm install -g @pdxxxx/keel@5.3.0 && keel --version
+npm install -g @pdxxxx/keel@5.3.1 && keel --version
 ```
 
 **Cargo（Rust 1.89+）**，按发布标签构建：
 
 ```sh
-cargo install --git https://github.com/pdxxxx/keel.git --tag v5.3.0 --locked --force && keel --version
+cargo install --git https://github.com/pdxxxx/keel.git --tag v5.3.1 --locked --force && keel --version
 ```
 
-Windows PowerShell 5.1 不支持 `&&`，请分别执行安装和版本检查。手动安装的机器从 [GitHub Release](https://github.com/pdxxxx/keel/releases/tag/v5.3.0) 下载对应平台文件，按 `SHA256SUMS.txt` 校验后替换原路径的程序。
+Windows PowerShell 5.1 不支持 `&&`，请分别执行安装和版本检查。手动安装的机器从 [GitHub Release](https://github.com/pdxxxx/keel/releases/tag/v5.3.1) 下载对应平台文件，按 `SHA256SUMS.txt` 校验后替换原路径的程序。
 
-确认输出 `keel 5.3.0`。如果仍显示旧版本，检查 PATH 顺序、npm 启动器的 `KEEL_BINARY` 和 MCP 配置中的绝对路径。重启常驻 Keel MCP 服务并刷新客户端工具列表。
+确认输出 `keel 5.3.1`。如果仍显示旧版本，检查 PATH 顺序、npm 启动器的 `KEEL_BINARY` 和 MCP 配置中的绝对路径。重启常驻 Keel MCP 服务并刷新客户端工具列表。
 
 ### 每个项目：按需更新模板
 
@@ -138,7 +138,7 @@ keel verify --plan
 ### 可复制的 AI 升级提示词
 
 ```text
-请将这台机器实际使用的 Keel 升级到 5.3.0。先检查当前版本、PATH 中所有 keel 和 MCP 引用的路径，沿用原来的 npm、Cargo 或官方二进制安装方式，不并装第二份。npm 用 npm install -g @pdxxxx/keel@5.3.0。Cargo 按 https://github.com/pdxxxx/keel.git 的 v5.3.0 标签加 --locked --force 安装。手工安装时校验发布清单。
+请将这台机器实际使用的 Keel 升级到 5.3.1。先检查当前版本、PATH 中所有 keel 和 MCP 引用的路径，沿用原来的 npm、Cargo 或官方二进制安装方式，不并装第二份。npm 用 npm install -g @pdxxxx/keel@5.3.1。Cargo 按 https://github.com/pdxxxx/keel.git 的 v5.3.1 标签加 --locked --force 安装。手工安装时校验发布清单。
 确认新终端的 keel --version 和新启动的 MCP serverInfo.version。不要中断正在工作的会话；如需重启宿主，请告诉我。
 仅在当前已初始化的仓库执行 keel update --dry-run，保护自定义内容后再更新托管模板。不要重置配置、提交或推送。运行 keel doctor、keel rules check --strict 和 keel verify --plan；确认命令可信后运行 keel verify。报告实际路径、版本、失败项和未覆盖项。
 ```

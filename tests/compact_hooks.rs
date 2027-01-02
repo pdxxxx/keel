@@ -1395,8 +1395,10 @@ fn developer_commands_are_parsed_not_prefix_matched() {
         "cargo fmt --all -- --check",
         "cargo build --target x86_64-pc-windows-msvc --features ui,cli -j4",
         "cargo test --package=core --lib -- --skip slow --test-threads 2",
+        "cargo test --color never -- --format pretty",
         "cargo check --workspace --exclude demo --profile dev",
         "pytest -q tests/test_api.py::test_ok",
+        "pytest --tb short --color no --verbose --durations=0",
         "python3 -m pytest -vv -k token",
         "python -m unittest discover -v",
         "py -m pytest --tb=short --maxfail=2 -k 'parser and not slow'",
@@ -1405,6 +1407,8 @@ fn developer_commands_are_parsed_not_prefix_matched() {
         "uv run --no-sync pytest -ra tests",
         "uv run --no-sync python -m mypy --strict src",
         "node --test npm/test.mjs",
+        "node --test --test-reporter tap",
+        "node --test-reporter=spec --test --test-timeout 5000 --test-shard=1/2",
         "node --test --test-concurrency=2 --test-name-pattern 'read file' tests/api.test.js",
         "node node_modules/typescript/bin/tsc --noEmit -p tsconfig.json",
         #[cfg(windows)]
@@ -1484,7 +1488,6 @@ fn developer_commands_are_parsed_not_prefix_matched() {
         "uv run --no-sync python -c print",
         "uv run --no-sync ruff check --fix",
         "python -m pip install demo",
-        "node --test --test-reporter tap",
         "node node_modules/typescript/bin/tsc --outDir dist",
         "node other/node_modules/typescript/bin/tsc --noEmit",
         "node node_modules/eslint/bin/eslint.js --fix src",
@@ -1558,6 +1561,55 @@ fn developer_commands_are_parsed_not_prefix_matched() {
             json!({}),
             "{command}"
         );
+    }
+}
+
+#[test]
+fn test_options_preserve_host_pipelines_and_bypass_custom_reporters() {
+    let fixture = Fixture::marked();
+    fixture.ok(CODEX_INSTALL);
+    fixture.ok(INSTALL);
+    for (source, format) in [
+        (
+            "node --test --test-reporter=tap --test-timeout 0",
+            "node-test",
+        ),
+        (
+            "node --test-reporter spec --test --test-shard 1/2",
+            "node-test",
+        ),
+        (
+            "python -m pytest --tb short --color no --verbose --durations=0",
+            "pytest",
+        ),
+        ("cargo test --color never -- --format pretty", "cargo-test"),
+    ] {
+        let command = format!("{source} | tail -n 20");
+        let expected = allowed_command(&format!("{command} | keel compact --format {format}"));
+        assert_eq!(fixture.codex(fixture.codex_request(&command)), expected);
+        assert_eq!(fixture.dispatch(payload(&command)), expected);
+    }
+    for source in [
+        "node --test --test-reporter=./custom.mjs",
+        "node --test-reporter ./custom.mjs --test",
+        "node --test-reporter ./custom.mjs script.mjs",
+        "node script.mjs --test-reporter=./custom.mjs",
+        "node script.mjs 'x --test hello'",
+        "node --test-reporter=junit --test",
+        "node --test --test-reporter spec --test-reporter-destination stdout",
+        "node --test-reporter spec --test --test-reporter=tap",
+        "node script.js --test --test-reporter spec",
+        "node --test --test-shard 0/1",
+        "node --test-timeout 2147483648 --test",
+    ] {
+        for command in [source.to_owned(), format!("{source} | tail -n 20")] {
+            assert_eq!(
+                fixture.codex(fixture.codex_request(&command)),
+                json!({}),
+                "{command}"
+            );
+            assert_eq!(fixture.dispatch(payload(&command)), json!({}), "{command}");
+        }
     }
 }
 

@@ -101,10 +101,10 @@ keel migrate cleanup --dry-run   # 预览安全清理（自动备份，可 `keel
 原来通过 npm 安装的机器（Node.js 20+）：
 
 ```sh
-npm install -g @pdxxxx/keel@5.3.0 && keel --version
+npm install -g @pdxxxx/keel@5.3.1 && keel --version
 ```
 
-确认输出为 `keel 5.3.0`，再重启常驻 MCP，运行 `keel update --dry-run` 预览新版托管指引与技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
+确认输出为 `keel 5.3.1`，再重启常驻 MCP，运行 `keel update --dry-run` 预览新版托管指引与技能。需要 Hook 时再单独安装。参阅[其他安装方式、项目升级和 AI 提示词](https://pdxxxx.github.io/keel/zh/guide/getting-started#upgrade)。
 
 ## 命令一览
 
@@ -134,7 +134,7 @@ npm install -g @pdxxxx/keel@5.3.0 && keel --version
 
 新会话可先运行 `keel context`。检查项可配置 `env` 和 `os`；机器专属的仓库路径、并发度、记忆目录放在 `.keel/config.local.yaml`，并加入 `.gitignore`。项目记忆默认包含同一仓库的其他 Git worktree 会话，不重复读取它们的规则或任务；用 `--no-worktrees` 仅看当前检出。
 
-## Keel 5.3.0 的 Compact
+## Keel 5.3.1 的 Compact
 
 启用 Compact 后，`rg -n handler src | Select-Object -First 12` 会先由 PowerShell 选出原始结果的前 12 行，再由 Keel 合并重复路径。[显示管道](docs/compact-hooks.md#display-pipelines)还支持 `Get-Content`、进程表格和 Git 差异。原文恢复以筛选后的文本为准，进程表格只记录统计。
 

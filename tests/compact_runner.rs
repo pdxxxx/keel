@@ -188,6 +188,98 @@ fn main() {
 }
 
 #[test]
+fn test_runner_options_compress_human_rows_and_forward_custom_bytes_once() {
+    let temp = compact_temp::tempdir();
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let node = native_fixture(dir, "node");
+    let pytest = dir.join(format!("pytest{}", std::env::consts::EXE_SUFFIX));
+    let cargo = dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(&node, &pytest).unwrap();
+    fs::copy(&node, &cargo).unwrap();
+    let run = |tool: &Path, args: &[&str], raw: &str| {
+        fs::write(repo.join("expected"), args.join("\n")).unwrap();
+        fs::write(repo.join("out"), raw).unwrap();
+        fs::write(repo.join("err"), "warning: stderr preserved\r\n").unwrap();
+        let before = fs::read(repo.join("calls")).unwrap_or_default().len();
+        let result = client(dir)
+            .current_dir(&repo)
+            .args(["run", "--compact", "--"])
+            .arg(tool)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(43), "{result:?}");
+        assert_eq!(fs::read(repo.join("calls")).unwrap().len(), before + 1);
+        result
+    };
+    // Deliberately compressible text catches the generic fallback as well as
+    // accidental use of the built-in TAP renderer.
+    let custom = "ok 1 - custom row 🦀\r\n".repeat(80) + "custom footer";
+    for args in [
+        "--test --test-reporter=./custom.mjs",
+        "--test-reporter ./custom.mjs --test",
+        "--test-reporter=./custom.mjs --test",
+        "--test --test-reporter ./custom.mjs",
+        "--test-reporter ./custom.mjs script.mjs",
+        "--test --test-reporter=unknown",
+        "--test_reporter=./custom.mjs script.mjs",
+        "--test-reporter=tap --test --test-reporter-destination stdout",
+        "--test-reporter tap --test --test-reporter=spec",
+        "script.js --test --test-reporter spec",
+        "script.js --test-reporter=./custom.mjs",
+    ] {
+        let result = run(&node, &args.split_whitespace().collect::<Vec<_>>(), &custom);
+        assert_eq!(result.stdout, custom.as_bytes(), "{args}");
+        assert_eq!(result.stderr, b"warning: stderr preserved\r\n", "{args}");
+    }
+    let result = run(&node, &["script.js", "x --test hello"], &custom);
+    assert_eq!(result.stdout, custom.as_bytes());
+    assert_eq!(result.stderr, b"warning: stderr preserved\r\n");
+    let gain = client(dir)
+        .current_dir(&repo)
+        .args(["gain", "--project", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&gain.stdout).unwrap()["totals"]["runs"],
+        0
+    );
+    for (tool, args, row) in [
+        (
+            &node,
+            "--test --test-reporter=tap --test-timeout 5000",
+            "ok 1 - built-in",
+        ),
+        (
+            &node,
+            "--test-reporter spec --test --test-shard=1/2",
+            "✔ built-in (1ms)",
+        ),
+        (
+            &pytest,
+            "--tb short --color no --verbose --durations=0",
+            "test_api.py::test_ok PASSED",
+        ),
+        (
+            &cargo,
+            "test --color never -- --format pretty",
+            "test example ... ok",
+        ),
+    ] {
+        let raw = format!("{row}\n").repeat(80) + "FAILED important case\n";
+        let result = run(tool, &args.split_whitespace().collect::<Vec<_>>(), &raw);
+        assert_eq!(result.stdout, b"FAILED important case\n", "{args}");
+        assert!(
+            result.stderr.starts_with(b"warning: stderr preserved"),
+            "{args}"
+        );
+    }
+}
+
+#[test]
 fn machine_json_on_either_native_stream_bypasses_measurement() {
     let temp = compact_temp::tempdir();
     let dir = temp.path();

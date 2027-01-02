@@ -1,5 +1,10 @@
 # 更新日志
 
+## 5.3.1 - 2027-01-02
+
+- Compact 支持在 `--test` 前后显式指定 Node.js 的 spec、TAP reporter，以及超时和分片选项。自定义 reporter 和显式输出目的地保留原始输出。
+- 普通命令和显示管道都能识别 pytest 回溯与颜色参数，以及 Cargo/libtest 的 pretty 输出。
+
 ## 5.3.0 - 2027-01-02
 
 - Compact 支持更多 PowerShell 显示管道，包括字面量筛选、目录表格和有限的构建与测试输出。压缩缓冲文本前会计算恢复提示的开销。

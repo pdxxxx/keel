@@ -84,6 +84,14 @@ pub(super) fn count(word: &str) -> bool {
     word.parse::<u16>().is_ok_and(|number| number > 0)
 }
 
+fn decimal(word: &str) -> Option<u32> {
+    if word.bytes().all(|b| b.is_ascii_digit()) {
+        word.parse().ok()
+    } else {
+        None
+    }
+}
+
 fn revision(word: &str) -> bool {
     path(word) || word.strip_prefix("HEAD~").is_some_and(count)
 }
@@ -132,7 +140,12 @@ fn cargo(args: &[&str], command: &str) -> bool {
                     && options(
                         extra,
                         "--nocapture --show-output --exact --ignored --include-ignored",
-                        &[("--test-threads", count), ("--skip", operand)],
+                        &[
+                            ("--test-threads", count),
+                            ("--skip", operand),
+                            ("--format", |v| v == "pretty"),
+                            ("--color", |v| v == "never"),
+                        ],
                         operand,
                     ) => {}
             _ => return false,
@@ -152,6 +165,7 @@ fn cargo(args: &[&str], command: &str) -> bool {
             ("--features", features),
             ("-F", features),
             ("--manifest-path", path),
+            ("--color", |value| value == "never"),
             ("--message-format", |value| {
                 matches!(value, "short" | "human")
             }),
@@ -542,14 +556,17 @@ fn python(words: &[&str]) -> Option<Family> {
         "flake8" if args.iter().all(|word| path(word)) => Some(Family::Developer),
         "pytest" | "py.test" => options(
             args,
-            "-q -v -vv -x -s --disable-warnings --no-header --no-summary --strict-markers \
-             --strict-config --lf --ff -ra -rs -rx --tb=short --tb=long --tb=auto \
-             --tb=line --tb=no --color=no",
+            "-q --quiet -v -vv --verbose -x -s --disable-warnings --no-header --no-summary \
+             --strict-markers --strict-config --lf --ff -ra -rs -rx",
             &[
                 ("-k", pattern),
                 ("-m", pattern),
                 ("--maxfail", count),
-                ("--durations", count),
+                ("--durations", |v| decimal(v).is_some()),
+                ("--tb", |v| {
+                    matches!(v, "short" | "long" | "auto" | "line" | "no")
+                }),
+                ("--color", |v| v == "no"),
                 ("--ignore", path),
             ],
             operand,
@@ -579,6 +596,70 @@ fn python(words: &[&str]) -> Option<Family> {
         .then_some(Family::Developer),
         _ => None,
     }
+}
+
+fn shard(value: &str) -> bool {
+    let Some((index, total)) = value.split_once('/') else {
+        return false;
+    };
+    matches!((decimal(index), decimal(total)), (Some(i), Some(n)) if i > 0 && i <= n)
+}
+
+// This is a veto only. Scripts can use reporters without --test, and the
+// generic display hint lowercases and splits even a single script argument
+// like "x --test hello". Only the argv parser below can opt into NodeTest.
+pub(super) fn may_emit_node_test_output(args: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        arg.starts_with("--test-reporter")
+            || arg.starts_with("--test_reporter")
+            || arg
+                .split_whitespace()
+                .any(|s| s.eq_ignore_ascii_case("--test"))
+    })
+}
+
+fn node_test(args: &[&str], file: Validator) -> bool {
+    let mut test = false;
+    let mut reporter = false;
+    let mut args = args.iter().copied();
+    while let Some(word) = args.next() {
+        match word {
+            "--test" if !test => {
+                test = true;
+                continue;
+            }
+            "--test-only" => continue,
+            // A positional before --test selects a script. Node stops parsing
+            // options at the first file, even when running tests.
+            _ if !word.starts_with('-') => return test && file(word) && args.all(file),
+            _ => {}
+        }
+        let (key, value) = word
+            .split_once('=')
+            .map_or_else(|| (word, args.next()), |(key, value)| (key, Some(value)));
+        let Some(value) = value else { return false };
+        let valid = match key {
+            "--test-reporter" if !reporter => {
+                reporter = true;
+                matches!(value, "spec" | "tap")
+            }
+            "--test-concurrency" => count(value),
+            "--test-name-pattern" | "--test-skip-pattern" => pattern(value),
+            "--test-timeout" => decimal(value).is_some_and(|ms| ms <= i32::MAX as u32),
+            "--test-shard" => shard(value),
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    test
+}
+
+// Native argv can include absolute paths. Display producers still use the
+// narrower literal path grammar above.
+pub(super) fn native_node_test(args: &[&str]) -> bool {
+    node_test(args, argument)
 }
 
 fn javascript(words: &[&str]) -> bool {
@@ -870,17 +951,7 @@ pub(super) fn family(words: &[&str]) -> Option<Family> {
             Some(Family::OpsTable)
         }
         ["go", "list", "-m", "all"] => Some(Family::OpsTable),
-        ["node", "--test", args @ ..] => options(
-            args,
-            "--test-only",
-            &[
-                ("--test-concurrency", count),
-                ("--test-name-pattern", pattern),
-                ("--test-skip-pattern", pattern),
-            ],
-            path,
-        )
-        .then_some(Family::NodeTest),
+        ["node", args @ ..] if node_test(args, path) => Some(Family::NodeTest),
         _ if javascript(words) || build(words) => Some(Family::Developer),
         _ => python(words).or_else(|| super::operations::family(words)),
     }
@@ -920,6 +991,36 @@ mod tests {
             (
                 "node --test --test-name-pattern 'one case'",
                 Family::NodeTest,
+            ),
+            (
+                "node --test-reporter spec --test-shard=1/2 --test --test-timeout 90000 tests/api.js",
+                Family::NodeTest,
+            ),
+            (
+                "node --test-timeout=0 --test --test-reporter=tap --test-shard 2/2 --test-only",
+                Family::NodeTest,
+            ),
+            ("node --test-reporter=tap --test", Family::NodeTest),
+            ("node --test --test-reporter spec", Family::NodeTest),
+            (
+                "node --test-timeout 2147483647 --test --test-concurrency 2 --test-skip-pattern slow",
+                Family::NodeTest,
+            ),
+            (
+                "pytest --tb short --color no --verbose --durations=0 tests/test_api.py",
+                Family::Pytest,
+            ),
+            (
+                "python -m pytest --tb=short --color=no --durations 0 -vv",
+                Family::Pytest,
+            ),
+            (
+                "cargo test --color never -- --format pretty --test-threads 2",
+                Family::CargoTest,
+            ),
+            (
+                "cargo test --color=never -- --format=pretty --color never",
+                Family::CargoTest,
             ),
             (
                 "node ./node_modules/vitest/vitest.mjs run",

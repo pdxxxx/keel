@@ -244,7 +244,9 @@ impl Family {
             {
                 Self::Pytest
             }
-            "node" if first == Some("--test") => Self::NodeTest,
+            "node" if arguments(args).is_some_and(|args| developer::native_node_test(&args)) => {
+                Self::NodeTest
+            }
             "rg" => Self::Rg,
             _ => Self::Generic,
         };
@@ -260,6 +262,9 @@ impl Family {
         }
         if self == Self::Developer {
             return true;
+        }
+        if self == Self::NodeTest {
+            return arguments(&argv[1..]).is_some_and(|args| developer::native_node_test(&args));
         }
         if matches!(self, Self::OpsTable | Self::OpsLog) {
             return !terminal;
@@ -340,7 +345,6 @@ impl Family {
                     arg,
                     "-q" | "-v" | "-vv" | "-m" | "-k" | "-x" | "--" | "--disable-warnings"
                 ),
-                Self::NodeTest => arg == "--test",
                 _ => false,
             }
         }) || Self::validated(argv) == Some(self)

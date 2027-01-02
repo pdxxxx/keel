@@ -732,6 +732,9 @@ fn inspect(command: &str, rules: &[Rule<'_>], extra: &[String], depth: u8) -> Re
             || interactive(&name, args)
             || streaming(&name, args)
             || machine_output(args)
+            || name == "node"
+                && super::developer::may_emit_node_test_output(args)
+                && !super::developer::native_node_test(args)
             || name == "gh" && !display::github_command(command, segment, args)
             || name == "git" && args.contains(&"--numstat")
             || extra.iter().any(|item| basename(item) == name)
