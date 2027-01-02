@@ -1156,6 +1156,25 @@ mod tests {
         assert!(can_filter(Family::NodeTest, &argv, true, false));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn resolved_node_exe_case_preserves_reporter_recognition() {
+        for reporter in ["spec", "tap", "./custom.mjs"] {
+            let argv = [
+                r"C:\Program Files\nodejs\NODE.EXE",
+                "--test-reporter",
+                reporter,
+                "--test",
+            ]
+            .map(OsString::from);
+            let family = Family::from_argv(&argv);
+            assert_eq!(
+                can_filter(family, &argv, true, false),
+                reporter != "./custom.mjs"
+            );
+        }
+    }
+
     #[test]
     fn terminal_prompts_and_machine_options_are_not_filtered() {
         let raw = format!("{}Password: ", "test case ... ok\n".repeat(40));

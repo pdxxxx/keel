@@ -199,6 +199,10 @@ impl Family {
     fn program(argv: &[OsString]) -> Option<(&str, &[OsString])> {
         let (program, args) = argv.split_first()?;
         let name = Path::new(program).file_name()?.to_str()?;
+        #[cfg(windows)]
+        if name.eq_ignore_ascii_case("node.exe") || name.eq_ignore_ascii_case("node") {
+            return Some(("node", args));
+        }
         Some((name.strip_suffix(".exe").unwrap_or(name), args))
     }
 
